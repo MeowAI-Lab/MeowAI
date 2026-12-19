@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Strict Zero-Example & Zero-Domain-Leak Purity Gate for the MeowAI pure template suite.
+
+Enforces two invariants across all 9 repos in MeowAI:
+1. Structural invariant: ZERO example/demo packages, ZERO sample corpora, ZERO sample .jsonl datasets.
+2. Lexical invariant: ZERO vertical-lighting terms AND ZERO fictional company / hardware demo remnants.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+FORBIDDEN_DIR_SUFFIXES = (
+    "/src/meowflow/examples",
+    "/src/meowharness/examples",
+    "/src/meowgate/examples",
+    "/src/meowvoice/demo",
+    "/src/meowhub/demo",
+    "/src/server/demo",
+)
+
+FORBIDDEN_FILE_SUFFIXES = (
+    "/data/sample_corpus.py",
+    "/rules/hardware-bus-rules.md",
+)
+
+# Encoded where useful to keep this script clean while scanning the rest of the repository
+FORBIDDEN_TERMS = (
+    # Vertical lighting domain
+    "meowlux",
+    "\u5149\u55b5",
+    "dali",
+    "\u706f\u5177",
+    "\u7167\u660e",
+    "\u9762\u677f\u706f",
+    "\u7b52\u706f",
+    "\u8f68\u9053\u5c04\u706f",
+    "\u661f\u5149\u5e7f\u573a",
+    "\u661f\u6d77\u5e7f\u573a",
+    "\u661f\u6d77\u8d2d\u7269\u4e2d\u5fc3",
+    "ML-PNL",
+    "ML-GW",
+    "ML-HB",
+    "ML-PANEL",
+    "ML-TRK",
+    "ML-SNS",
+    "ML-SEN",
+    "ERR-DALI",
+    "\u8282\u80fd\u706f",
+    "\u5e94\u6025\u706f",
+    "\u7167\u5ea6",
+    "\u5149\u6548",
+    "\u8272\u6e29",
+    "\u5907\u4ef6\u53d1\u8fd0",
+    "luminaire",
+    # Fictional company & hardware demo remnants
+    "acmetech",
+    "acmeos",
+    "acme-",
+    "orgalpha",
+    "err-bus-402",
+    "err_bus_",
+    "bus-2",
+    "\u5317\u533a\u56ed\u533a",
+    "\u4e1c\u533a\u56ed\u533a",
+    "\u5907\u4ef6\u8c03\u62e8",
+    "\u6beb\u7c73\u6ce2",
+    "\u5fae\u6ce2\u96f7\u8fbe",
+    "250mA",
+    "IEC 62386",
+    "GB 50034",
+    "bus_guard.py",
+    "\u4e03\u6298",
+    "roi-calculator",
+    "MEOW_DEMO_MODE",
+    "sample_corpus",
+    "sample_golden",
+    "sample_wiki_20q",
+    "sample_dirty_adversarial",
+    "holdout_hidden",
+    "generic-demo",
+    "generic_system1_demo",
+    "generic_codefix_demo",
+    "generic_scenarios",
+    "generic_platform_demo",
+    "generic_ontology",
+    "generic_workflow",
+)
+
+PATTERN = re.compile("|".join(re.escape(t) for t in FORBIDDEN_TERMS), re.IGNORECASE)
+SKIP_DIRS = {
+    ".venv",
+    "node_modules",
+    ".next",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".git",
+    ".meow-runtime",
+}
+CHECK_EXTS = {
+    ".py",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".md",
+    ".sql",
+    ".sh",
+    ".txt",
+    ".example",
+}
+
+
+def main() -> int:
+    self_path = Path(__file__).resolve()
+    violations: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        rel_dir = "/" + Path(dirpath).relative_to(ROOT).as_posix()
+        for bad_dir in FORBIDDEN_DIR_SUFFIXES:
+            if rel_dir.endswith(bad_dir):
+                violations.append(f"[FORBIDDEN_DIR] {Path(dirpath).relative_to(ROOT)}")
+
+        for fn in sorted(filenames):
+            p = Path(dirpath) / fn
+            if p.resolve() == self_path:
+                continue
+            rel_file = "/" + p.relative_to(ROOT).as_posix()
+
+            # Structural checks
+            for bad_file in FORBIDDEN_FILE_SUFFIXES:
+                if rel_file.endswith(bad_file):
+                    violations.append(f"[FORBIDDEN_FILE] {p.relative_to(ROOT)}")
+            if "/evals/datasets/" in rel_file and p.suffix == ".jsonl":
+                violations.append(f"[FORBIDDEN_DATASET] {p.relative_to(ROOT)}")
+
+            # Lexical checks
+            if p.suffix not in CHECK_EXTS and not fn.startswith(".env"):
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            for idx, line in enumerate(text.splitlines(), 1):
+                m = PATTERN.search(line)
+                if m:
+                    violations.append(
+                        f"[LEAK:{m.group(0)}] {p.relative_to(ROOT)}:{idx}: {line.strip()[:120]}"
+                    )
+
+    if violations:
+        print(
+            f"[FAIL] Strict Zero-Example Purity Gate found {len(violations)} violation(s) in MeowAI:",
+            file=sys.stderr,
+        )
+        for item in violations[:50]:
+            print(f"  {item}", file=sys.stderr)
+        return 1
+
+    print(
+        "[OK] Strict Zero-Example & Zero-Domain-Leak Purity Gate passed "
+        "(0 example/demo dirs, 0 sample corpora/datasets, 0 domain/brand leaks across all 9 MeowAI repos)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

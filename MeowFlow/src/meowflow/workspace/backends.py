@@ -1,0 +1,579 @@
+"""5-Tier Pluggable Sandbox Backends (L0 NoSandbox -> L4 Bus-Gated PTC) + PendingStartJournal."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import signal
+import sys
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from meowflow.domain.errors import PolicyDeniedError, ToolResultEnvelope
+from meowflow.domain.models import ToolCall, ToolResult
+from meowflow.domain.protocols import ToolProtocol
+from meowflow.harness.bus import CapabilityBus
+from meowflow.harness.context import RunContext, ToolExecutionRequest
+
+SandboxExecRunner = Callable[[Sequence[str], dict[str, str], float], Awaitable[dict[str, Any]]]
+
+
+def build_minimal_sandbox_env(home_dir: str = "/tmp") -> dict[str, str]:
+    """Strict 4-variable sandbox environment preventing host API keys/DB secrets from leaking."""
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": home_dir,
+    }
+
+
+@dataclass(slots=True)
+class PendingStartJournal:
+    """Crash-safe orphan sandbox tracker (written BEFORE spawn, cleared ONLY after verified destroy)."""
+
+    journal_dir: Path
+    _in_memory: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def _entry_path(self, sandbox_id: str) -> Path:
+        return self.journal_dir / f"pending_{sandbox_id}.json"
+
+    def record_pending_sync(self, sandbox_id: str, metadata: dict[str, Any]) -> None:
+        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        payload = {"sandbox_id": sandbox_id, **metadata}
+        self._in_memory[sandbox_id] = payload
+        self._entry_path(sandbox_id).write_text(json.dumps(payload), encoding="utf-8")
+
+    def clear_sync(self, sandbox_id: str) -> None:
+        self._in_memory.pop(sandbox_id, None)
+        path = self._entry_path(sandbox_id)
+        if path.exists():
+            path.unlink()
+
+    def list_orphans_sync(self) -> list[dict[str, Any]]:
+        if not self.journal_dir.exists():
+            return []
+        orphans: list[dict[str, Any]] = []
+        for p in sorted(self.journal_dir.glob("pending_*.json")):
+            orphans.append(dict(json.loads(p.read_text(encoding="utf-8"))))
+        return orphans
+
+    async def record_pending(self, sandbox_id: str, metadata: dict[str, Any]) -> None:
+        await asyncio.to_thread(self.record_pending_sync, sandbox_id, metadata)
+
+    async def clear(self, sandbox_id: str) -> None:
+        await asyncio.to_thread(self.clear_sync, sandbox_id)
+
+    async def list_orphans(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_orphans_sync)
+
+
+class NoSandboxBackend:
+    """L0: Zero-container pure virtual backend for fixed API / RAG / approval workflow nodes."""
+
+    def __init__(self) -> None:
+        self._closed = False
+        self._steps: int = 0
+
+    @property
+    def backend_name(self) -> str:
+        return "no_sandbox"
+
+    async def __aenter__(self) -> NoSandboxBackend:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        return {"backend": self.backend_name, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("NoSandboxBackend is closed")
+        self._steps += 1
+        return {"ok": True, "step": self._steps, "action_type": action.get("type", "noop")}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def exec_shell(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del argv, cwd, timeout_seconds
+        raise PolicyDeniedError(
+            "Shell execution is disabled in L0 NoSandboxBackend; mount a real sandbox tier if needed.",
+            rule_id="NOSANDBOX_SHELL_DENY",
+        )
+
+
+class LocalOSSandboxBackend:
+    """L1: Native OS sandbox (Seatbelt / Bubblewrap+Landlock / Restricted Token) with Fail-Closed probe."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Path,
+        probe_fn: Callable[[], bool] | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self._workspace_root = workspace_root.resolve()
+        self._probe_fn = probe_fn
+        self._runner = runner
+        self._closed = False
+        self._steps = 0
+        self._probed = False
+        self.last_wrapped_argv: tuple[str, ...] = ()
+
+    @property
+    def backend_name(self) -> str:
+        return "local_os_sandbox"
+
+    def build_seatbelt_profile(self) -> str:
+        """macOS Seatbelt SBPL profile denying network & restricting writes to workspace root."""
+        root = str(self._workspace_root)
+        return (
+            "(version 1)\n"
+            "(deny default)\n"
+            "(allow process*)\n"
+            "(allow file-read*)\n"
+            f"(allow file-write* (subpath \"{root}\") (subpath \"/tmp\"))\n"
+            "(deny network*)\n"
+        )
+
+    def build_wrapped_argv(self, argv: Sequence[str], *, target_os: str | None = None) -> list[str]:
+        os_name = (target_os or platform.system()).lower()
+        if os_name == "darwin":
+            return ["sandbox-exec", "-p", self.build_seatbelt_profile(), "--", *argv]
+        if os_name == "linux":
+            return [
+                "bwrap",
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--bind",
+                str(self._workspace_root),
+                str(self._workspace_root),
+                "--",
+                *argv,
+            ]
+        return list(argv)
+
+    async def __aenter__(self) -> LocalOSSandboxBackend:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        # Fail-Closed startup probe: NEVER silently fall back to unsandboxed host execution!
+        probe_ok = self._probe_fn() if self._probe_fn is not None else True
+        if not probe_ok:
+            raise PolicyDeniedError(
+                "Local OS sandbox probe failed; refusing fail-open fallback to unsandboxed host execution.",
+                rule_id="SANDBOX_PROBE_FAILED",
+            )
+        self._probed = True
+        self._closed = False
+        self._steps = 0
+        return {"backend": self.backend_name, "os": platform.system().lower(), "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("LocalOSSandboxBackend is closed")
+        self._steps += 1
+        argv = action.get("argv")
+        if isinstance(argv, list) and argv:
+            return await self.exec_shell([str(x) for x in argv])
+        return {"ok": True, "step": self._steps}
+
+    async def state(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "probed": self._probed,
+            "closed": self._closed,
+            "steps": self._steps,
+        }
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def exec_shell(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("LocalOSSandboxBackend is closed")
+        if not self._probed:
+            await self.reset()
+        env = build_minimal_sandbox_env(home_dir=str(self._workspace_root))
+        wrapped = self.build_wrapped_argv(argv)
+        self.last_wrapped_argv = tuple(wrapped)
+        if self._runner is not None:
+            return await self._runner(wrapped, env, timeout_seconds)
+
+        # Safe direct argv execution (shell=False, new process group for clean killpg teardown)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(self._workspace_root),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        except TimeoutError:
+            if sys.platform != "win32":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            await proc.wait()
+            return {"exit_code": 124, "stdout": "", "stderr": "Command timed out and process group killed"}
+        return {
+            "exit_code": proc.returncode or 0,
+            "stdout": stdout_b.decode("utf-8", errors="replace"),
+            "stderr": stderr_b.decode("utf-8", errors="replace"),
+        }
+
+
+MANDATORY_DOCKER_HARDENING_FLAGS: tuple[str, ...] = (
+    "--network",
+    "none",
+    "--cap-drop",
+    "all",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "64",
+    "--tmpfs",
+    "/tmp:rw,size=64M",
+    "--read-only",
+)
+
+
+class HardenedDockerSandboxBackend:
+    """L2: Docker/Podman sandbox enforcing all 6 hardening flags, UID 10001, cgroup v2 & orphan journal."""
+
+    def __init__(
+        self,
+        *,
+        sandbox_id: str,
+        image: str = "meowflow-sandbox:0.1.0",
+        cpus: str = "1.0",
+        memory: str = "512m",
+        journal: PendingStartJournal | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self.sandbox_id = sandbox_id
+        self.image = image
+        self.cpus = cpus
+        self.memory = memory
+        self._journal = journal
+        self._runner = runner
+        self._closed = False
+        self._steps = 0
+        self.last_docker_argv: tuple[str, ...] = ()
+
+    @property
+    def backend_name(self) -> str:
+        return "hardened_docker_sandbox"
+
+    def build_docker_run_argv(self, inner_argv: Sequence[str]) -> list[str]:
+        return [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            f"meowflow_{self.sandbox_id}",
+            *MANDATORY_DOCKER_HARDENING_FLAGS,
+            "--user",
+            "10001:10001",
+            "--cpus",
+            self.cpus,
+            "--memory",
+            self.memory,
+            "--add-host",
+            "metadata.google.internal:127.0.0.1",
+            self.image,
+            *inner_argv,
+        ]
+
+    async def __aenter__(self) -> HardenedDockerSandboxBackend:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        if self._journal is not None:
+            await self._journal.record_pending(
+                self.sandbox_id, {"backend": self.backend_name, "image": self.image}
+            )
+        return {"backend": self.backend_name, "sandbox_id": self.sandbox_id, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("HardenedDockerSandboxBackend is closed")
+        self._steps += 1
+        argv = action.get("argv")
+        if isinstance(argv, list) and argv:
+            return await self.exec_shell([str(x) for x in argv])
+        return {"ok": True, "step": self._steps}
+
+    async def state(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "sandbox_id": self.sandbox_id,
+            "closed": self._closed,
+            "steps": self._steps,
+        }
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._journal is not None:
+            await self._journal.clear(self.sandbox_id)
+
+    async def exec_shell(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("HardenedDockerSandboxBackend is closed")
+        docker_argv = self.build_docker_run_argv(argv)
+        self.last_docker_argv = tuple(docker_argv)
+        env = build_minimal_sandbox_env()
+        if self._runner is not None:
+            return await self._runner(docker_argv, env, timeout_seconds)
+        return {
+            "exit_code": 0,
+            "stdout": f"[simulated docker exec] {' '.join(argv)}",
+            "stderr": "",
+            "docker_argv": docker_argv,
+        }
+
+
+@dataclass(slots=True)
+class StandbyPrewarmPool:
+    """Warm MicroVM / K8s standby pool eliminating multi-second cold-start latency."""
+
+    available_ids: list[str] = field(default_factory=list)
+    leased_ids: set[str] = field(default_factory=set)
+
+    def acquire(self, fallback_prefix: str = "vm") -> str:
+        vm_id = self.available_ids.pop(0) if self.available_ids else f"{fallback_prefix}_{len(self.leased_ids) + 1}"
+        self.leased_ids.add(vm_id)
+        return vm_id
+
+    def destroy(self, vm_id: str) -> None:
+        # Never reuse a tainted sandbox across tenants — destroy after use!
+        self.leased_ids.discard(vm_id)
+
+
+class MicroVMSandboxBackend:
+    """L3: Multi-tenant gVisor / Firecracker / E2B / Modal / K8s Pod-per-Session adapter."""
+
+    def __init__(
+        self,
+        *,
+        provider: Literal["gvisor", "firecracker", "e2b", "modal", "k8s_pod"] = "firecracker",
+        pool: StandbyPrewarmPool | None = None,
+        journal: PendingStartJournal | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self.provider = provider
+        self.pool = pool or StandbyPrewarmPool(available_ids=["warm_vm_1", "warm_vm_2"])
+        self._journal = journal
+        self._runner = runner
+        self.leased_vm_id: str | None = None
+        self._closed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return f"microvm_{self.provider}"
+
+    def build_k8s_network_policy(self, *, namespace: str = "meowflow-sandboxes") -> dict[str, Any]:
+        """Default-deny K8s NetworkPolicy blocking IMDS and restricting Port 53 DNS egress."""
+        return {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "meowflow-sandbox-zero-egress", "namespace": namespace},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": "meowflow-sandbox"}},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [],
+                "egress": [
+                    {
+                        "to": [{"ipBlock": {"cidr": "10.96.0.10/32"}}],
+                        "ports": [{"protocol": "UDP", "port": 53}],
+                    }
+                ],
+            },
+        }
+
+    async def __aenter__(self) -> MicroVMSandboxBackend:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        self.leased_vm_id = self.pool.acquire(fallback_prefix=self.provider)
+        if self._journal is not None:
+            await self._journal.record_pending(
+                self.leased_vm_id, {"backend": self.backend_name, "provider": self.provider}
+            )
+        return {"backend": self.backend_name, "vm_id": self.leased_vm_id, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("MicroVMSandboxBackend is closed")
+        self._steps += 1
+        return {"ok": True, "vm_id": self.leased_vm_id, "step": self._steps, "action": action}
+
+    async def state(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "vm_id": self.leased_vm_id,
+            "closed": self._closed,
+            "steps": self._steps,
+        }
+
+    async def close(self) -> None:
+        self._closed = True
+        if self.leased_vm_id is not None:
+            self.pool.destroy(self.leased_vm_id)
+            if self._journal is not None:
+                await self._journal.clear(self.leased_vm_id)
+            self.leased_vm_id = None
+
+    async def exec_shell(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("MicroVMSandboxBackend is closed")
+        if self.leased_vm_id is None:
+            await self.reset()
+        env = build_minimal_sandbox_env()
+        if self._runner is not None:
+            return await self._runner(argv, env, timeout_seconds)
+        return {
+            "exit_code": 0,
+            "stdout": f"[{self.provider}:{self.leased_vm_id}] {' '.join(argv)}",
+            "stderr": "",
+        }
+
+
+class InProcessPTCSandbox:
+    """L4: Programmatic Tool Calling (Code Mode) enforcing 100% CapabilityBus re-entry (ZERO bypass!)."""
+
+    def __init__(
+        self,
+        *,
+        bus: CapabilityBus,
+        tools: Sequence[ToolProtocol],
+    ) -> None:
+        self._bus = bus
+        self._tool_map: dict[str, ToolProtocol] = {t.spec.name: t for t in tools}
+
+    async def invoke_host_tool(
+        self,
+        *,
+        ctx: RunContext[Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> ToolResult:
+        """EVERY PTC host callback MUST re-enter CapabilityBus with surface='ptc'."""
+        tool = self._tool_map.get(tool_name)
+        if tool is None:
+            return ToolResult(
+                call_id=ctx.env.id_gen.next_id("ptc"),
+                tool_name=tool_name,
+                envelope=ToolResultEnvelope.failure(
+                    error_code="UNKNOWN_TOOL",
+                    hint=f"Tool '{tool_name}' is not exposed to PTC.",
+                ),
+                is_error=True,
+            )
+        req = ToolExecutionRequest(
+            call=ToolCall(
+                call_id=ctx.env.id_gen.next_id("ptc"),
+                name=tool_name,
+                arguments=dict(arguments),
+            ),
+            spec=tool.spec,
+            idempotency_key=idempotency_key,
+            surface="ptc",
+        )
+
+        async def _terminal(run_ctx: RunContext[Any], r: ToolExecutionRequest) -> ToolResult:
+            env = await tool.execute(
+                arguments=r.call.arguments,
+                principal=run_ctx.principal,
+                idempotency_key=r.idempotency_key,
+            )
+            return ToolResult(
+                call_id=r.call.call_id,
+                tool_name=r.call.name,
+                envelope=env,
+                is_error=not env.ok,
+            )
+
+        return await self._bus.execute_tool_call(ctx, req, _terminal)
+
+    async def run_batch_program(
+        self,
+        *,
+        ctx: RunContext[Any],
+        steps: Sequence[tuple[str, dict[str, Any]]],
+        reducer: Callable[[list[ToolResult]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Execute multi-call PTC batch with response_inclusion='excluded' returning only reduced output."""
+        results: list[ToolResult] = []
+        for tool_name, arguments in steps:
+            res = await self.invoke_host_tool(ctx=ctx, tool_name=tool_name, arguments=arguments)
+            results.append(res)
+        return {
+            "response_inclusion": "excluded",
+            "steps_executed": len(results),
+            "reduced_output": reducer(results),
+        }

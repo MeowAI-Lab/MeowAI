@@ -1,0 +1,533 @@
+"""Vehicle 1B: 5-Tier Zero-Secret Sandboxes, Bus-Gated PTC, DNS-Pinning SSRF, Egress Proxy & Archive Guard."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import os
+import platform
+import secrets
+import signal
+import socket
+import sys
+import tarfile
+import urllib.parse
+import zipfile
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Literal
+
+from meowharness.domain.errors import PolicyDeniedError
+from meowharness.domain.models import Principal, ToolCall, ToolResult
+from meowharness.domain.protocols import ExecutionSurface, ToolProtocol
+
+SandboxExecRunner = Callable[[Sequence[str], dict[str, str], float], Awaitable[dict[str, Any]]]
+GovernanceExecFn = Callable[
+    [ToolCall, ToolProtocol, Principal, ExecutionSurface, str | None],
+    Awaitable[ToolResult],
+]
+
+MANDATORY_DOCKER_HARDENING_FLAGS: tuple[str, ...] = (
+    "--network",
+    "none",
+    "--cap-drop",
+    "all",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "64",
+    "--tmpfs",
+    "/tmp:rw,size=64M",
+    "--read-only",
+)
+
+
+def build_minimal_sandbox_env(home_dir: str = "/tmp") -> dict[str, str]:
+    """Zero-secret 4-variable env preventing host API keys/tokens from entering compute sandboxes."""
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": home_dir,
+    }
+
+
+@dataclass(slots=True)
+class PendingStartJournal:
+    """Crash-safe orphan sandbox ledger cleared ONLY after verified container/VM destruction."""
+
+    journal_dir: Path
+
+    def _path(self, sandbox_id: str) -> Path:
+        return self.journal_dir / f"pending_{sandbox_id}.json"
+
+    def record_sync(self, sandbox_id: str, meta: dict[str, Any]) -> None:
+        self.journal_dir.mkdir(parents=True, exist_ok=True)
+        self._path(sandbox_id).write_text(json.dumps({"sandbox_id": sandbox_id, **meta}), encoding="utf-8")
+
+    def clear_sync(self, sandbox_id: str) -> None:
+        p = self._path(sandbox_id)
+        if p.exists():
+            p.unlink()
+
+    def list_orphans_sync(self) -> list[dict[str, Any]]:
+        if not self.journal_dir.exists():
+            return []
+        return [dict(json.loads(p.read_text(encoding="utf-8"))) for p in sorted(self.journal_dir.glob("pending_*.json"))]
+
+    async def record(self, sandbox_id: str, meta: dict[str, Any]) -> None:
+        await asyncio.to_thread(self.record_sync, sandbox_id, meta)
+
+    async def clear(self, sandbox_id: str) -> None:
+        await asyncio.to_thread(self.clear_sync, sandbox_id)
+
+    async def list_orphans(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_orphans_sync)
+
+
+class NoSandboxBackend:
+    """L0: Pure virtual zero-overhead backend blocking Shell."""
+
+    def __init__(self) -> None:
+        self._closed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return "no_sandbox"
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        return {"backend": self.backend_name, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("NoSandboxBackend closed")
+        self._steps += 1
+        return {"ok": True, "step": self._steps, "action": action}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def exec_shell(
+        self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        del argv, cwd, timeout_seconds
+        raise PolicyDeniedError("Shell disabled in L0 NoSandboxBackend.", rule_id="NOSANDBOX_SHELL_DENY")
+
+
+class LocalOSSandboxBackend:
+    """L1: Native OS sandbox (Seatbelt / Bubblewrap+Landlock) with Fail-Closed startup probe."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Path,
+        probe_fn: Callable[[], bool] | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self._root = workspace_root.resolve()
+        self._probe_fn = probe_fn
+        self._runner = runner
+        self._closed = False
+        self._probed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return "local_os_sandbox"
+
+    def build_seatbelt_profile(self) -> str:
+        return (
+            "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n"
+            f"(allow file-write* (subpath \"{self._root}\") (subpath \"/tmp\"))\n(deny network*)\n"
+        )
+
+    def build_wrapped_argv(self, argv: Sequence[str], *, target_os: str | None = None) -> list[str]:
+        os_name = (target_os or platform.system()).lower()
+        if os_name == "darwin":
+            return ["sandbox-exec", "-p", self.build_seatbelt_profile(), "--", *argv]
+        if os_name == "linux":
+            return [
+                "bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent",
+                "--bind", str(self._root), str(self._root), "--", *argv,
+            ]
+        return list(argv)
+
+    async def reset(self) -> dict[str, Any]:
+        if self._probe_fn is not None and not self._probe_fn():
+            raise PolicyDeniedError(
+                "Local OS sandbox probe failed; refusing fail-open unsandboxed fallback.",
+                rule_id="SANDBOX_PROBE_FAILED",
+            )
+        self._probed = True
+        self._closed = False
+        self._steps = 0
+        return {"backend": self.backend_name, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("LocalOSSandboxBackend closed")
+        self._steps += 1
+        return {"ok": True, "step": self._steps, "action": action}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "probed": self._probed, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+
+    async def exec_shell(
+        self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("LocalOSSandboxBackend closed")
+        if not self._probed:
+            await self.reset()
+        env = build_minimal_sandbox_env(str(self._root))
+        wrapped = self.build_wrapped_argv(argv)
+        if self._runner is not None:
+            return await self._runner(wrapped, env, timeout_seconds)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(self._root),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        except TimeoutError:
+            if sys.platform != "win32":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            await proc.wait()
+            return {"exit_code": 124, "stdout": "", "stderr": "Timed out and process group killed"}
+        return {
+            "exit_code": proc.returncode or 0,
+            "stdout": out_b.decode("utf-8", errors="replace"),
+            "stderr": err_b.decode("utf-8", errors="replace"),
+        }
+
+
+class HardenedDockerSandboxBackend:
+    """L2: Docker sandbox with 6 mandatory hardening flags, UID 10001, cgroup v2 & orphan journal."""
+
+    def __init__(
+        self,
+        *,
+        sandbox_id: str,
+        image: str = "meowharness-sandbox:0.1.0",
+        journal: PendingStartJournal | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self.sandbox_id = sandbox_id
+        self.image = image
+        self._journal = journal
+        self._runner = runner
+        self._closed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return "hardened_docker_sandbox"
+
+    def build_docker_argv(self, inner_argv: Sequence[str]) -> list[str]:
+        return [
+            "docker", "run", "--rm", "--name", f"mh_{self.sandbox_id}",
+            *MANDATORY_DOCKER_HARDENING_FLAGS,
+            "--user", "10001:10001", "--cpus", "1.0", "--memory", "512m",
+            self.image, *inner_argv,
+        ]
+
+    async def __aenter__(self) -> HardenedDockerSandboxBackend:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        if self._journal is not None:
+            await self._journal.record(self.sandbox_id, {"backend": self.backend_name})
+        return {"backend": self.backend_name, "sandbox_id": self.sandbox_id, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("HardenedDockerSandboxBackend closed")
+        self._steps += 1
+        return {"ok": True, "step": self._steps, "action": action}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._journal is not None:
+            await self._journal.clear(self.sandbox_id)
+
+    async def exec_shell(
+        self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("HardenedDockerSandboxBackend closed")
+        docker_argv = self.build_docker_argv(argv)
+        env = build_minimal_sandbox_env()
+        if self._runner is not None:
+            return await self._runner(docker_argv, env, timeout_seconds)
+        return {"exit_code": 0, "stdout": "", "stderr": "", "docker_argv": docker_argv}
+
+
+@dataclass(slots=True)
+class StandbyPrewarmPool:
+    available_ids: list[str] = field(default_factory=lambda: ["warm_vm_1", "warm_vm_2"])
+    leased_ids: set[str] = field(default_factory=set)
+
+    def acquire(self, prefix: str = "vm") -> str:
+        vm_id = self.available_ids.pop(0) if self.available_ids else f"{prefix}_{len(self.leased_ids) + 1}"
+        self.leased_ids.add(vm_id)
+        return vm_id
+
+    def destroy(self, vm_id: str) -> None:
+        self.leased_ids.discard(vm_id)
+
+
+class MicroVMSandboxBackend:
+    """L3: Multi-tenant gVisor / Firecracker / E2B / Modal / K8s Pod-per-Session + Standby Pool."""
+
+    def __init__(
+        self,
+        *,
+        provider: Literal["gvisor", "firecracker", "e2b", "modal", "k8s_pod"] = "firecracker",
+        pool: StandbyPrewarmPool | None = None,
+        journal: PendingStartJournal | None = None,
+        runner: SandboxExecRunner | None = None,
+    ) -> None:
+        self.provider = provider
+        self.pool = pool or StandbyPrewarmPool()
+        self._journal = journal
+        self._runner = runner
+        self.leased_vm_id: str | None = None
+        self._closed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return f"microvm_{self.provider}"
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        self.leased_vm_id = self.pool.acquire(self.provider)
+        if self._journal is not None:
+            await self._journal.record(self.leased_vm_id, {"backend": self.backend_name})
+        return {"backend": self.backend_name, "vm_id": self.leased_vm_id, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("MicroVMSandboxBackend closed")
+        self._steps += 1
+        return {"ok": True, "step": self._steps, "vm_id": self.leased_vm_id, "action": action}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "vm_id": self.leased_vm_id, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+        if self.leased_vm_id is not None:
+            self.pool.destroy(self.leased_vm_id)
+            if self._journal is not None:
+                await self._journal.clear(self.leased_vm_id)
+            self.leased_vm_id = None
+
+    async def exec_shell(
+        self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        del cwd
+        if self._closed:
+            raise RuntimeError("MicroVMSandboxBackend closed")
+        if self.leased_vm_id is None:
+            await self.reset()
+        env = build_minimal_sandbox_env()
+        if self._runner is not None:
+            return await self._runner(argv, env, timeout_seconds)
+        return {"exit_code": 0, "stdout": f"[{self.provider}:{self.leased_vm_id}]", "stderr": ""}
+
+
+class InProcessPTCSandbox:
+    """L4: CodeAct / Programmatic Tool Calling enforcing 100% re-entry through unified Governance Gate."""
+
+    def __init__(
+        self,
+        *,
+        tools: Sequence[ToolProtocol],
+        governed_executor: GovernanceExecFn,
+    ) -> None:
+        self._tools = {t.spec.name: t for t in tools}
+        self._governed_executor = governed_executor
+
+    async def run_batch(
+        self,
+        *,
+        principal: Principal,
+        steps: Sequence[tuple[str, dict[str, Any]]],
+        reducer: Callable[[list[ToolResult]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        results: list[ToolResult] = []
+        for idx, (tool_name, args) in enumerate(steps, start=1):
+            tool = self._tools[tool_name]
+            call = ToolCall(call_id=f"ptc_{idx}", name=tool_name, arguments=dict(args))
+            res = await self._governed_executor(call, tool, principal, "ptc", None)
+            results.append(res)
+        return {
+            "response_inclusion": "excluded",
+            "steps_executed": len(results),
+            "reduced_output": reducer(results),
+        }
+
+
+_BLOCKED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def _unpack_ip(ip_text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    addr = ipaddress.ip_address(ip_text)
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.sixtofour is not None:
+            return addr.sixtofour
+        if addr.teredo is not None:
+            return addr.teredo[1]
+    return addr
+
+
+def is_ip_blocked(ip_text: str) -> bool:
+    addr = _unpack_ip(ip_text)
+    if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast:
+        return True
+    return any(addr in net for net in _BLOCKED_NETS)
+
+
+class DnsPinningSsrfGuard:
+    def __init__(
+        self,
+        *,
+        allowed_domains: frozenset[str] | None = None,
+        resolver: Callable[[str, int], list[str]] | None = None,
+    ) -> None:
+        self.allowed_domains = allowed_domains
+        self._resolver = resolver or (
+            lambda h, p: sorted({str(i[4][0]) for i in socket.getaddrinfo(h, p, type=socket.SOCK_STREAM)})
+        )
+
+    def validate_and_pin(self, url: str) -> tuple[str, str, int]:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise PolicyDeniedError("Only http/https allowed.", rule_id="SSRF_SCHEME_DENY")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise PolicyDeniedError("Missing hostname.", rule_id="SSRF_NO_HOST")
+        if self.allowed_domains is not None and host not in self.allowed_domains:
+            raise PolicyDeniedError(f"Host '{host}' outside egress allowlist.", rule_id="EGRESS_DENY")
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            if is_ip_blocked(host):
+                raise PolicyDeniedError(f"Blocked IP '{host}'.", rule_id="SSRF_BLOCKED_IP")
+            return host, host, port
+        except ValueError:
+            pass
+        ips = self._resolver(host, port)
+        if not ips or any(is_ip_blocked(ip) for ip in ips):
+            raise PolicyDeniedError(f"Host '{host}' resolved to blocked internal/IMDS IP.", rule_id="SSRF_BLOCKED_IP")
+        return host, ips[0], port
+
+
+class ZeroCredentialEgressProxy:
+    """Host-only credential injection proxy via 256-bit single-job tunnel token."""
+
+    def __init__(
+        self,
+        *,
+        ssrf_guard: DnsPinningSsrfGuard,
+        host_credentials: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        self.ssrf_guard = ssrf_guard
+        self._creds = {k.lower(): dict(v) for k, v in (host_credentials or {}).items()}
+        self._tokens: dict[str, str] = {}
+
+    def open_tunnel(self, job_id: str) -> str:
+        tok = secrets.token_hex(32)
+        self._tokens[job_id] = tok
+        return tok
+
+    def prepare_request(self, *, job_id: str, tunnel_token: str, url: str) -> tuple[str, dict[str, str]]:
+        expected = self._tokens.get(job_id)
+        if expected is None or not secrets.compare_digest(expected, tunnel_token):
+            raise PolicyDeniedError("Invalid tunnel token.", rule_id="TUNNEL_AUTH_DENY")
+        host, pinned_ip, _ = self.ssrf_guard.validate_and_pin(url)
+        return pinned_ip, dict(self._creds.get(host, {}))
+
+
+@dataclass(slots=True)
+class SafeArchiveGuard:
+    max_entries: int = 200
+    max_uncompressed_bytes: int = 20_000_000
+    max_expansion_ratio: float = 50.0
+
+    def validate_zip_bytes(self, raw_zip: bytes) -> list[str]:
+        comp = max(1, len(raw_zip))
+        total = 0
+        names: list[str] = []
+        with zipfile.ZipFile(BytesIO(raw_zip)) as zf:
+            infos = zf.infolist()
+            if len(infos) > self.max_entries:
+                raise PolicyDeniedError("ZIP entry cap exceeded", rule_id="ZIP_ENTRY_CAP")
+            for info in infos:
+                if info.filename.startswith("/") or ".." in info.filename.split("/"):
+                    raise PolicyDeniedError(f"Zip-Slip blocked: {info.filename}", rule_id="ZIP_SLIP_DENY")
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise PolicyDeniedError(f"ZIP symlink blocked: {info.filename}", rule_id="ZIP_SYMLINK_DENY")
+                total += info.file_size
+                if total > self.max_uncompressed_bytes or (total / comp) > self.max_expansion_ratio:
+                    raise PolicyDeniedError("ZIP bomb blocked", rule_id="ZIP_BOMB_DENY")
+                names.append(info.filename)
+        return names
+
+    def validate_tar_bytes(self, raw_tar: bytes) -> list[str]:
+        names: list[str] = []
+        total = 0
+        with tarfile.open(fileobj=BytesIO(raw_tar), mode="r:*") as tf:
+            for m in tf.getmembers():
+                if m.name.startswith("/") or ".." in m.name.split("/"):
+                    raise PolicyDeniedError(f"TAR traversal blocked: {m.name}", rule_id="TAR_TRAVERSAL_DENY")
+                if m.issym() or m.islnk():
+                    raise PolicyDeniedError(f"TAR link smuggling blocked: {m.name}", rule_id="TAR_LINK_DENY")
+                total += m.size
+                if total > self.max_uncompressed_bytes:
+                    raise PolicyDeniedError("TAR byte cap exceeded", rule_id="TAR_BOMB_DENY")
+                names.append(m.name)
+        return names

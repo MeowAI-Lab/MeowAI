@@ -1,0 +1,894 @@
+"""Pregel Superstep StateGraph, @workflow/@step facade, Send fan-out, Subgraph & Double Texting."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from meowflow.domain.errors import MeowFlowError, WorkflowBlockedError
+from meowflow.domain.models import RunEvent
+from meowflow.domain.ports import DeterministicEnv, sha256_hex
+from meowflow.graph.durable.base import (
+    CheckpointRecord,
+    DurabilityMode,
+    DurableExecutionBackend,
+    PendingWriteRecord,
+)
+from meowflow.graph.durable.sqlite_journal import SQLiteCheckpointer
+from meowflow.graph.fencing import EffectLedger, GenerationFence, ToolEffectRecord
+from meowflow.graph.hitl import (
+    InterruptSignal,
+    ResumeCommand,
+    TimeTravelGuard,
+    ZeroSideEffectGateViolationError,
+)
+from meowflow.graph.state import DeltaChannel, DeltaSnapshot, StateSchema
+
+START = "__start__"
+END = "__end__"
+
+
+class DoubleTextingStrategy(StrEnum):
+    """4 concurrency strategies when a new request arrives on an actively running thread."""
+
+    REJECT = "reject"
+    INTERRUPT = "interrupt"
+    ROLLBACK = "rollback"
+    ENQUEUE = "enqueue"
+
+
+@dataclass(frozen=True, slots=True)
+class Send:
+    """Dynamic Map-Reduce fan-out task targeting a node with an explicit payload & executor ID."""
+
+    node: str
+    payload: dict[str, Any]
+    task_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Command:
+    """Explicit node return directive combining state updates with dynamic routing / Send fan-out."""
+
+    update: dict[str, Any] = field(default_factory=dict)
+    goto: str | Sequence[str | Send] | None = None
+
+
+class GraphRunResult(BaseModel):
+    """Structured outcome returned by CompiledGraph.ainvoke / aresume / atime_travel."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str
+    run_id: str
+    status: str  # "completed" | "interrupted" | "aborted"
+    step: int
+    checkpoint_id: str
+    state: dict[str, Any]
+    pending_interrupt: dict[str, Any] | None = None
+    events: list[RunEvent] = Field(default_factory=list)
+
+
+NodeFn = Callable[
+    [dict[str, Any], "NodeContext"],
+    Awaitable[dict[str, Any] | Command | None] | dict[str, Any] | Command | None,
+]
+RouterFn = Callable[[dict[str, Any]], str | Sequence[str | Send]]
+
+
+@dataclass(slots=True)
+class NodeContext:
+    """Per-node deterministic execution context injected by the Pregel superstep engine."""
+
+    thread_id: str
+    run_id: str
+    step: int
+    generation: int
+    node_name: str
+    task_id: str
+    env: DeterministicEnv
+    runtime: DurableExecutionBackend
+    effect_ledger: EffectLedger
+    resume_command: ResumeCommand | None = None
+    send_payload: dict[str, Any] | None = None
+    _events: list[RunEvent] = field(default_factory=list)
+    _side_effects_in_node: int = 0
+
+    def emit_event(self, event_type: str, payload: dict[str, Any] | None = None) -> RunEvent:
+        evt = RunEvent(
+            seq=len(self._events) + 1,
+            run_id=self.run_id,
+            event_type=event_type,
+            timestamp_utc=self.env.clock.now_utc(),
+            payload={
+                "executor_id": self.task_id,
+                "node_name": self.node_name,
+                **(payload or {}),
+            },
+        )
+        self._events.append(evt)
+        return evt
+
+    def record_side_effect(
+        self,
+        *,
+        tool_name: str,
+        idempotency_key: str,
+        arguments: dict[str, Any],
+    ) -> ToolEffectRecord:
+        self._side_effects_in_node += 1
+        effect_id = self.env.id_gen.next_id("eff")
+        return self.effect_ledger.begin_effect(
+            effect_id=effect_id,
+            run_id=self.run_id,
+            thread_id=self.thread_id,
+            step=self.step,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+            arguments=arguments,
+        )
+
+    def interrupt(
+        self,
+        payload: dict[str, Any],
+        *,
+        action_digest: str | None = None,
+    ) -> ResumeCommand:
+        """Pause execution at a zero-side-effect gate node; return ResumeCommand on resume."""
+        if self._side_effects_in_node > 0:
+            raise ZeroSideEffectGateViolationError(self.node_name, self._side_effects_in_node)
+        if self.resume_command is not None:
+            cmd = self.resume_command
+            self.resume_command = None
+            return cmd
+        digest = action_digest or sha256_hex(payload)
+        ticket_id = self.env.id_gen.next_id("int")
+        raise InterruptSignal(payload=dict(payload), ticket_id=ticket_id, action_digest=digest)
+
+    async def patched(self, change_id: str) -> bool:
+        """Temporal-style replay-safe version marker."""
+        if await self.runtime.has_patch(thread_id=self.thread_id, change_id=change_id):
+            return True
+        await self.runtime.record_patch(thread_id=self.thread_id, change_id=change_id)
+        return True
+
+
+@dataclass(slots=True)
+class _ActiveThreadRun:
+    run_id: str
+    cancel_event: asyncio.Event
+    done_event: asyncio.Event
+    rollback_checkpoint_id: str | None = None
+
+
+class StateGraph:
+    """Declarative deterministic state graph builder compiling to Pregel superstep execution."""
+
+    def __init__(self, schema: StateSchema) -> None:
+        self._schema = schema
+        self._nodes: dict[str, NodeFn] = {}
+        self._edges: dict[str, list[str]] = {}
+        self._conditional_edges: dict[str, RouterFn] = {}
+
+    def add_node(self, name: str, fn: NodeFn) -> StateGraph:
+        if name in (START, END):
+            raise ValueError(f"Reserved node name '{name}'")
+        if name in self._nodes:
+            raise ValueError(f"Node '{name}' already registered")
+        self._nodes[name] = fn
+        return self
+
+    def add_edge(self, source: str, target: str) -> StateGraph:
+        if source != START and source not in self._nodes:
+            raise KeyError(f"Unknown source node '{source}'")
+        if target != END and target not in self._nodes:
+            raise KeyError(f"Unknown target node '{target}'")
+        self._edges.setdefault(source, []).append(target)
+        return self
+
+    def add_conditional_edges(self, source: str, router: RouterFn) -> StateGraph:
+        if source != START and source not in self._nodes:
+            raise KeyError(f"Unknown source node '{source}'")
+        self._conditional_edges[source] = router
+        return self
+
+    def add_subgraph(
+        self,
+        name: str,
+        subgraph: CompiledGraph,
+        *,
+        input_mapper: Callable[[dict[str, Any]], dict[str, Any]],
+        output_mapper: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+    ) -> StateGraph:
+        """Mount a compiled child graph with strict private state isolation."""
+
+        async def _run_subgraph(state: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
+            sub_thread = f"{ctx.thread_id}::sub::{name}::{ctx.step}"
+            child_input = input_mapper(copy.deepcopy(state))
+            sub_result = await subgraph.ainvoke(child_input, thread_id=sub_thread)
+            return output_mapper(copy.deepcopy(state), sub_result.state)
+
+        return self.add_node(name, _run_subgraph)
+
+    def compile(
+        self,
+        *,
+        runtime: DurableExecutionBackend | None = None,
+        env: DeterministicEnv | None = None,
+        durability: DurabilityMode = DurabilityMode.SYNC,
+        effect_ledger: EffectLedger | None = None,
+        generation_fence: GenerationFence | None = None,
+    ) -> CompiledGraph:
+        if START not in self._edges and START not in self._conditional_edges:
+            raise ValueError("StateGraph must define at least one edge from START")
+        resolved_env = env or DeterministicEnv()
+        resolved_runtime = runtime or SQLiteCheckpointer(":memory:", clock=resolved_env.clock)
+        return CompiledGraph(
+            schema=self._schema,
+            nodes=dict(self._nodes),
+            edges={k: list(v) for k, v in self._edges.items()},
+            conditional_edges=dict(self._conditional_edges),
+            runtime=resolved_runtime,
+            env=resolved_env,
+            durability=durability,
+            effect_ledger=effect_ledger or EffectLedger(clock=resolved_env.clock),
+            generation_fence=generation_fence or GenerationFence(clock=resolved_env.clock),
+        )
+
+
+@dataclass(slots=True)
+class _ScheduledTask:
+    task_id: str
+    node_name: str
+    send_payload: dict[str, Any] | None = None
+
+
+class CompiledGraph:
+    """Durable Pregel superstep runtime with partial-write replay, HITL, Time-Travel & Fork."""
+
+    def __init__(
+        self,
+        *,
+        schema: StateSchema,
+        nodes: dict[str, NodeFn],
+        edges: dict[str, list[str]],
+        conditional_edges: dict[str, RouterFn],
+        runtime: DurableExecutionBackend,
+        env: DeterministicEnv,
+        durability: DurabilityMode,
+        effect_ledger: EffectLedger,
+        generation_fence: GenerationFence,
+    ) -> None:
+        self._schema = schema
+        self._nodes = nodes
+        self._edges = edges
+        self._conditional_edges = conditional_edges
+        self._runtime = runtime
+        self._env = env
+        self._durability = durability
+        self._effect_ledger = effect_ledger
+        self._generation_fence = generation_fence
+        self._active_runs: dict[str, _ActiveThreadRun] = {}
+        self._thread_locks: dict[str, asyncio.Lock] = {}
+
+        flat_edges = [(src, dst) for src, dsts in edges.items() for dst in dsts]
+        self.topology_hash = TimeTravelGuard.compute_topology_hash(
+            nodes=list(nodes.keys()),
+            edges=flat_edges,
+            conditional_sources=list(conditional_edges.keys()),
+        )
+
+    @property
+    def runtime(self) -> DurableExecutionBackend:
+        return self._runtime
+
+    @property
+    def effect_ledger(self) -> EffectLedger:
+        return self._effect_ledger
+
+    def _get_lock(self, thread_id: str) -> asyncio.Lock:
+        lock = self._thread_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[thread_id] = lock
+        return lock
+
+    async def _reconstruct_state(
+        self,
+        *,
+        thread_id: str,
+        checkpoint: CheckpointRecord,
+    ) -> dict[str, Any]:
+        restored = self._schema.restore_from_checkpoint(checkpoint.state)
+        for ch_name, ch in self._schema.channels.items():
+            if not isinstance(ch, DeltaChannel):
+                continue
+            raw_val = restored.get(ch_name)
+            if isinstance(raw_val, dict) and raw_val.get("__delta_ref__") is True:
+                base_step = int(raw_val["base_step"])
+                base_items = tuple(raw_val.get("base_snapshot", []))
+                deltas_with_steps = await self._runtime.load_deltas(
+                    thread_id=thread_id,
+                    channel_name=ch_name,
+                    after_step=base_step,
+                )
+                delta_batches = [
+                    items for step_num, items in deltas_with_steps if step_num <= checkpoint.step
+                ]
+                restored[ch_name] = DeltaChannel.reconstruct_from_deltas(
+                    DeltaSnapshot(step=base_step, items=base_items),
+                    delta_batches,
+                )
+        return restored
+
+    async def _persist_checkpoint(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_id: str,
+        parent_checkpoint_id: str | None,
+        step: int,
+        state: dict[str, Any],
+        next_nodes: tuple[str, ...],
+        pending_interrupt: dict[str, Any] | None,
+        generation: int,
+        delta_writes: dict[str, list[Any]],
+        base_snapshots: dict[str, tuple[int, list[Any]]],
+    ) -> CheckpointRecord:
+        serialized = self._schema.serialize_for_checkpoint(state)
+        for ch_name, ch in self._schema.channels.items():
+            if not isinstance(ch, DeltaChannel):
+                continue
+            step_delta = delta_writes.get(ch_name)
+            if step_delta:
+                await self._runtime.append_delta(
+                    thread_id=thread_id,
+                    channel_name=ch_name,
+                    step=step,
+                    delta_items=step_delta,
+                )
+            if step == 0 or (step % ch.snapshot_frequency == 0):
+                full_list = list(state.get(ch_name, []))
+                base_snapshots[ch_name] = (step, copy.deepcopy(full_list))
+                serialized[ch_name] = full_list
+            else:
+                base_step, base_items = base_snapshots.get(ch_name, (0, []))
+                serialized[ch_name] = {
+                    "__delta_ref__": True,
+                    "base_step": base_step,
+                    "base_snapshot": copy.deepcopy(base_items),
+                }
+
+        record = CheckpointRecord(
+            thread_id=thread_id,
+            checkpoint_id=checkpoint_id,
+            parent_checkpoint_id=parent_checkpoint_id,
+            step=step,
+            state=serialized,
+            next_nodes=next_nodes,
+            topology_hash=self.topology_hash,
+            pending_interrupt=pending_interrupt,
+            generation=generation,
+            created_at_utc=self._env.clock.now_utc(),
+        )
+        await self._runtime.save_checkpoint_record(record)
+        return record
+
+    def _resolve_next_tasks(
+        self,
+        *,
+        completed_nodes: Sequence[str],
+        explicit_gotos: Sequence[str | Send],
+        state: dict[str, Any],
+        step: int,
+    ) -> list[_ScheduledTask]:
+        targets: list[str | Send] = list(explicit_gotos)
+        if not targets:
+            for node_name in completed_nodes:
+                if node_name in self._conditional_edges:
+                    routed = self._conditional_edges[node_name](copy.deepcopy(state))
+                    if isinstance(routed, (str, Send)):
+                        targets.append(routed)
+                    else:
+                        targets.extend(routed)
+                elif node_name in self._edges:
+                    targets.extend(self._edges[node_name])
+
+        scheduled: list[_ScheduledTask] = []
+        seen_static: set[str] = set()
+        for idx, target in enumerate(targets):
+            if isinstance(target, Send):
+                if target.node == END:
+                    continue
+                if target.node not in self._nodes:
+                    raise KeyError(f"Send targeted unknown node '{target.node}'")
+                tid = target.task_id or f"step{step}:{target.node}:send_{idx}:{sha256_hex(target.payload)[:8]}"
+                scheduled.append(
+                    _ScheduledTask(task_id=tid, node_name=target.node, send_payload=dict(target.payload))
+                )
+            else:
+                if target == END or target in seen_static:
+                    continue
+                if target not in self._nodes:
+                    raise KeyError(f"Edge targeted unknown node '{target}'")
+                seen_static.add(target)
+                scheduled.append(_ScheduledTask(task_id=f"step{step}:{target}", node_name=target))
+        return scheduled
+
+    async def ainvoke(
+        self,
+        input_state: dict[str, Any] | None = None,
+        *,
+        thread_id: str,
+        owner_id: str = "worker_1",
+        recursion_limit: int = 25,
+        double_texting: DoubleTextingStrategy = DoubleTextingStrategy.REJECT,
+    ) -> GraphRunResult:
+        existing = self._active_runs.get(thread_id)
+        rollback_target: str | None = None
+        if existing is not None and not existing.done_event.is_set():
+            if double_texting == DoubleTextingStrategy.REJECT:
+                raise WorkflowBlockedError(
+                    f"Double texting rejected: thread '{thread_id}' already running ({existing.run_id})"
+                )
+            if double_texting == DoubleTextingStrategy.INTERRUPT:
+                existing.cancel_event.set()
+                await existing.done_event.wait()
+            elif double_texting == DoubleTextingStrategy.ROLLBACK:
+                rollback_target = existing.rollback_checkpoint_id
+                existing.cancel_event.set()
+                await existing.done_event.wait()
+            elif double_texting == DoubleTextingStrategy.ENQUEUE:
+                await existing.done_event.wait()
+
+        async with self._get_lock(thread_id):
+            blocked, reason = await self._runtime.is_lineage_blocked(thread_id=thread_id)
+            if blocked:
+                raise WorkflowBlockedError(f"Thread '{thread_id}' lineage blocked: {reason}")
+            self._effect_ledger.assert_safe_to_advance(thread_id)
+
+            latest = (
+                await self._runtime.load_checkpoint_record(
+                    thread_id=thread_id, checkpoint_id=rollback_target
+                )
+                if rollback_target
+                else await self._runtime.load_latest_record(thread_id=thread_id)
+            )
+            if latest is not None and latest.next_nodes and latest.pending_interrupt is None:
+                # Resume mid-run crash recovery from latest checkpoint!
+                state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
+                if input_state:
+                    state = self._schema.apply_writes(
+                        state, {k: [v] for k, v in input_state.items()}
+                    )
+                start_tasks = [
+                    _ScheduledTask(task_id=f"step{latest.step}:{n}", node_name=n)
+                    for n in latest.next_nodes
+                ]
+                return await self._execute_loop(
+                    thread_id=thread_id,
+                    owner_id=owner_id,
+                    state=state,
+                    tasks=start_tasks,
+                    start_step=latest.step,
+                    parent_checkpoint_id=latest.checkpoint_id,
+                    recursion_limit=recursion_limit,
+                    resume_command=None,
+                    recover_checkpoint_id=latest.checkpoint_id,
+                )
+
+            base_state = (
+                await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
+                if latest is not None
+                else self._schema.initial_state()
+            )
+            state = (
+                self._schema.apply_writes(base_state, {k: [v] for k, v in input_state.items()})
+                if input_state
+                else base_state
+            )
+            initial_step = (latest.step + 1) if latest is not None else 0
+            start_tasks = self._resolve_next_tasks(
+                completed_nodes=[START],
+                explicit_gotos=[],
+                state=state,
+                step=initial_step,
+            )
+            return await self._execute_loop(
+                thread_id=thread_id,
+                owner_id=owner_id,
+                state=state,
+                tasks=start_tasks,
+                start_step=initial_step,
+                parent_checkpoint_id=latest.checkpoint_id if latest is not None else None,
+                recursion_limit=recursion_limit,
+                resume_command=None,
+                recover_checkpoint_id=None,
+            )
+
+    async def aresume(
+        self,
+        resume_command: ResumeCommand,
+        *,
+        thread_id: str,
+        owner_id: str = "worker_1",
+        recursion_limit: int = 25,
+    ) -> GraphRunResult:
+        async with self._get_lock(thread_id):
+            blocked, reason = await self._runtime.is_lineage_blocked(thread_id=thread_id)
+            if blocked:
+                raise WorkflowBlockedError(f"Thread '{thread_id}' lineage blocked: {reason}")
+            self._effect_ledger.assert_safe_to_advance(thread_id)
+
+            latest = await self._runtime.load_latest_record(thread_id=thread_id)
+            if latest is None or latest.pending_interrupt is None:
+                raise WorkflowBlockedError(f"Thread '{thread_id}' has no pending interrupt to resume")
+            if latest.pending_interrupt.get("ticket_id") != resume_command.ticket_id:
+                raise WorkflowBlockedError(
+                    f"Resume ticket mismatch: expected {latest.pending_interrupt.get('ticket_id')}, "
+                    f"got {resume_command.ticket_id}"
+                )
+
+            state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
+            gate_node = str(latest.pending_interrupt["node_name"])
+            start_tasks = [_ScheduledTask(task_id=f"step{latest.step}:{gate_node}", node_name=gate_node)]
+            return await self._execute_loop(
+                thread_id=thread_id,
+                owner_id=owner_id,
+                state=state,
+                tasks=start_tasks,
+                start_step=latest.step,
+                parent_checkpoint_id=latest.checkpoint_id,
+                recursion_limit=recursion_limit,
+                resume_command=resume_command,
+                recover_checkpoint_id=None,
+            )
+
+    async def atime_travel(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_id: str,
+        state_patch: dict[str, Any] | None = None,
+        owner_id: str = "worker_1",
+        recursion_limit: int = 25,
+    ) -> GraphRunResult:
+        async with self._get_lock(thread_id):
+            blocked, _ = await self._runtime.is_lineage_blocked(thread_id=thread_id)
+            record = await self._runtime.load_checkpoint_record(
+                thread_id=thread_id,
+                checkpoint_id=checkpoint_id,
+            )
+            if record is None:
+                raise KeyError(f"Checkpoint '{checkpoint_id}' not found in thread '{thread_id}'")
+            TimeTravelGuard.assert_time_travel_matches_snapshot(
+                current_topology_hash=self.topology_hash,
+                snapshot_topology_hash=record.topology_hash,
+                lineage_blocked=blocked,
+                thread_id=thread_id,
+            )
+            state = await self._reconstruct_state(thread_id=thread_id, checkpoint=record)
+            if state_patch:
+                state = self._schema.apply_writes(
+                    state, {k: [v] for k, v in state_patch.items()}
+                )
+            start_tasks = (
+                [
+                    _ScheduledTask(task_id=f"step{record.step + 1}:{n}", node_name=n)
+                    for n in record.next_nodes
+                ]
+                if record.next_nodes
+                else self._resolve_next_tasks(
+                    completed_nodes=[START],
+                    explicit_gotos=[],
+                    state=state,
+                    step=record.step + 1,
+                )
+            )
+            return await self._execute_loop(
+                thread_id=thread_id,
+                owner_id=owner_id,
+                state=state,
+                tasks=start_tasks,
+                start_step=record.step + 1,
+                parent_checkpoint_id=record.checkpoint_id,
+                recursion_limit=recursion_limit,
+                resume_command=None,
+                recover_checkpoint_id=None,
+            )
+
+    async def afork(
+        self,
+        *,
+        source_thread_id: str,
+        target_thread_id: str,
+        up_to_checkpoint_id: str | None = None,
+    ) -> str:
+        self._effect_ledger.assert_safe_to_advance(source_thread_id)
+        return await self._runtime.copy_thread(
+            source_thread_id=source_thread_id,
+            target_thread_id=target_thread_id,
+            up_to_checkpoint_id=up_to_checkpoint_id,
+        )
+
+    async def _execute_loop(
+        self,
+        *,
+        thread_id: str,
+        owner_id: str,
+        state: dict[str, Any],
+        tasks: list[_ScheduledTask],
+        start_step: int,
+        parent_checkpoint_id: str | None,
+        recursion_limit: int,
+        resume_command: ResumeCommand | None,
+        recover_checkpoint_id: str | None,
+    ) -> GraphRunResult:
+        run_id = self._env.id_gen.next_id("run")
+        generation = self._generation_fence.acquire(thread_id=thread_id, owner_id=owner_id)
+        active = _ActiveThreadRun(
+            run_id=run_id,
+            cancel_event=asyncio.Event(),
+            done_event=asyncio.Event(),
+            rollback_checkpoint_id=parent_checkpoint_id,
+        )
+        self._active_runs[thread_id] = active
+        events: list[RunEvent] = []
+        base_snapshots: dict[str, tuple[int, list[Any]]] = {}
+        current_cp_id = parent_checkpoint_id or self._env.id_gen.next_id("cp")
+        step = start_step
+        pending_resume = resume_command
+        steps_executed = 0
+
+        try:
+            # Persist initial pre-superstep checkpoint if starting fresh so mid-step writes have an anchor.
+            if parent_checkpoint_id is None:
+                await self._persist_checkpoint(
+                    thread_id=thread_id,
+                    checkpoint_id=current_cp_id,
+                    parent_checkpoint_id=None,
+                    step=step,
+                    state=state,
+                    next_nodes=tuple(t.node_name for t in tasks),
+                    pending_interrupt=None,
+                    generation=generation,
+                    delta_writes={},
+                    base_snapshots=base_snapshots,
+                )
+
+            while tasks:
+                if active.cancel_event.is_set():
+                    return GraphRunResult(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        status="aborted",
+                        step=step,
+                        checkpoint_id=current_cp_id,
+                        state=copy.deepcopy(state),
+                        events=events,
+                    )
+                if steps_executed >= recursion_limit:
+                    raise MeowFlowError(
+                        f"Graph exceeded recursion_limit={recursion_limit} on thread '{thread_id}'",
+                        error_code="RECURSION_LIMIT_EXCEEDED",
+                        hint="Inspect cyclic edges or increase recursion_limit intentionally.",
+                    )
+
+                self._generation_fence.assert_valid(
+                    thread_id=thread_id, owner_id=owner_id, generation=generation
+                )
+                step_anchor_cp = recover_checkpoint_id or current_cp_id
+                prior_by_task: dict[str, PendingWriteRecord] = {}
+                if recover_checkpoint_id is not None:
+                    # Load partial writes persisted before a prior crash to skip already-finished branches.
+                    prior_writes = await self._runtime.load_writes(
+                        thread_id=thread_id,
+                        checkpoint_id=recover_checkpoint_id,
+                    )
+                    prior_by_task = {w.task_id: w for w in prior_writes}
+                    recover_checkpoint_id = None
+
+                async def _run_single(
+                    task: _ScheduledTask,
+                    *,
+                    anchor_cp: str = step_anchor_cp,
+                    step_num: int = step,
+                    res_cmd: ResumeCommand | None = pending_resume,
+                    cached_writes: dict[str, PendingWriteRecord] = prior_by_task,
+                    step_state: dict[str, Any] = state,
+                ) -> tuple[_ScheduledTask, dict[str, Any], list[str | Send]]:
+                    if task.task_id in cached_writes:
+                        cached = cached_writes[task.task_id]
+                        return task, copy.deepcopy(cached.writes), []
+                    node_fn = self._nodes[task.node_name]
+                    ctx = NodeContext(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        step=step_num,
+                        generation=generation,
+                        node_name=task.node_name,
+                        task_id=task.task_id,
+                        env=self._env,
+                        runtime=self._runtime,
+                        effect_ledger=self._effect_ledger,
+                        resume_command=res_cmd,
+                        send_payload=task.send_payload,
+                        _events=events,
+                    )
+                    ctx.emit_event("node_started", {"step": step_num})
+                    raw_out = node_fn(copy.deepcopy(step_state), ctx)
+                    out = await raw_out if inspect.isawaitable(raw_out) else raw_out
+                    writes: dict[str, Any] = {}
+                    gotos: list[str | Send] = []
+                    if isinstance(out, Command):
+                        writes = dict(out.update)
+                        if isinstance(out.goto, (str, Send)):
+                            gotos = [out.goto]
+                        elif out.goto is not None:
+                            gotos = list(out.goto)
+                    elif isinstance(out, dict):
+                        writes = dict(out)
+                    await self._runtime.put_writes(
+                        PendingWriteRecord(
+                            thread_id=thread_id,
+                            checkpoint_id=anchor_cp,
+                            task_id=task.task_id,
+                            node_name=task.node_name,
+                            writes=writes,
+                            created_at_utc=self._env.clock.now_utc(),
+                        )
+                    )
+                    ctx.emit_event("node_completed", {"step": step_num})
+                    return task, writes, gotos
+
+                pending_resume = None
+                results = await asyncio.gather(
+                    *[_run_single(t) for t in tasks],
+                    return_exceptions=True,
+                )
+
+                # Surface InterruptSignal or real errors after all sibling writes have flushed.
+                interrupt_hit: tuple[_ScheduledTask, InterruptSignal] | None = None
+                first_error: BaseException | None = None
+                writes_by_channel: dict[str, list[Any]] = {}
+                delta_writes: dict[str, list[Any]] = {}
+                explicit_gotos: list[str | Send] = []
+                completed_nodes: list[str] = []
+
+                for task_obj, item in zip(tasks, results, strict=True):
+                    if isinstance(item, InterruptSignal):
+                        interrupt_hit = (task_obj, item)
+                    elif isinstance(item, BaseException):
+                        if first_error is None:
+                            first_error = item
+                    else:
+                        done_task, node_writes, node_gotos = item
+                        completed_nodes.append(done_task.node_name)
+                        explicit_gotos.extend(node_gotos)
+                        for ch_name, val in node_writes.items():
+                            writes_by_channel.setdefault(ch_name, []).append(val)
+                            if isinstance(self._schema.channels.get(ch_name), DeltaChannel):
+                                batch = val if isinstance(val, list) else [val]
+                                delta_writes.setdefault(ch_name, []).extend(batch)
+
+                if first_error is not None:
+                    raise first_error
+
+                if interrupt_hit is not None:
+                    int_task, sig = interrupt_hit
+                    interrupt_cp = self._env.id_gen.next_id("cp")
+                    pending_int = {
+                        "ticket_id": sig.ticket_id,
+                        "action_digest": sig.action_digest,
+                        "node_name": int_task.node_name,
+                        "payload": sig.payload,
+                    }
+                    await self._persist_checkpoint(
+                        thread_id=thread_id,
+                        checkpoint_id=interrupt_cp,
+                        parent_checkpoint_id=current_cp_id,
+                        step=step,
+                        state=state,
+                        next_nodes=(int_task.node_name,),
+                        pending_interrupt=pending_int,
+                        generation=generation,
+                        delta_writes={},
+                        base_snapshots=base_snapshots,
+                    )
+                    return GraphRunResult(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        status="interrupted",
+                        step=step,
+                        checkpoint_id=interrupt_cp,
+                        state=copy.deepcopy(state),
+                        pending_interrupt=pending_int,
+                        events=events,
+                    )
+
+                state = self._schema.apply_writes(state, writes_by_channel)
+                step += 1
+                steps_executed += 1
+                next_tasks = self._resolve_next_tasks(
+                    completed_nodes=completed_nodes,
+                    explicit_gotos=explicit_gotos,
+                    state=state,
+                    step=step,
+                )
+                state = self._schema.finalize_superstep(state)
+
+                next_cp_id = self._env.id_gen.next_id("cp")
+                if self._durability != DurabilityMode.EXIT or not next_tasks:
+                    await self._persist_checkpoint(
+                        thread_id=thread_id,
+                        checkpoint_id=next_cp_id,
+                        parent_checkpoint_id=current_cp_id,
+                        step=step,
+                        state=state,
+                        next_nodes=tuple(t.node_name for t in next_tasks),
+                        pending_interrupt=None,
+                        generation=generation,
+                        delta_writes=delta_writes,
+                        base_snapshots=base_snapshots,
+                    )
+                    current_cp_id = next_cp_id
+                tasks = next_tasks
+
+            return GraphRunResult(
+                thread_id=thread_id,
+                run_id=run_id,
+                status="completed",
+                step=step,
+                checkpoint_id=current_cp_id,
+                state=copy.deepcopy(state),
+                events=events,
+            )
+        finally:
+            self._generation_fence.release(
+                thread_id=thread_id, owner_id=owner_id, generation=generation
+            )
+            active.done_event.set()
+            if self._active_runs.get(thread_id) is active:
+                self._active_runs.pop(thread_id, None)
+
+
+_STEP_REGISTRY: dict[int, str] = {}
+
+
+def step(name: str | None = None) -> Callable[[NodeFn], NodeFn]:
+    """Functional @step decorator tagging a workflow step for compilation into StateGraph."""
+
+    def _decorator(fn: NodeFn) -> NodeFn:
+        _STEP_REGISTRY[id(fn)] = name or str(getattr(fn, "__name__", "step"))
+        return fn
+
+    return _decorator
+
+
+def workflow(
+    steps: Sequence[NodeFn],
+    *,
+    schema: StateSchema,
+    runtime: DurableExecutionBackend | None = None,
+    env: DeterministicEnv | None = None,
+    durability: DurabilityMode = DurabilityMode.SYNC,
+) -> CompiledGraph:
+    """Compile an ordered sequence of @step functions onto the exact same Pregel StateGraph."""
+    if not steps:
+        raise ValueError("workflow() requires at least one step function")
+    graph = StateGraph(schema)
+    prev = START
+    for idx, fn in enumerate(steps):
+        step_name = _STEP_REGISTRY.get(id(fn), getattr(fn, "__name__", f"step_{idx}"))
+        graph.add_node(step_name, fn)
+        graph.add_edge(prev, step_name)
+        prev = step_name
+    graph.add_edge(prev, END)
+    return graph.compile(runtime=runtime, env=env, durability=durability)

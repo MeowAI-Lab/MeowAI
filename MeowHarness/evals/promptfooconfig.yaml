@@ -1,0 +1,10 @@
+description: MeowHarness Pure-Harness Offline Template Promptfoo Config
+prompts:
+  - "Inspect workspace status in read-only mode."
+providers:
+  - id: exec:uv run meowharness info
+tests:
+  - description: "Pure template CLI reports pure_template metadata"
+    assert:
+      - type: contains
+        value: '"mode": "pure_template"'

@@ -1,0 +1,442 @@
+"""Vehicle 7: Exact Fraction 5-Window USD Budget, Doom-Loop, 4-Layer Resilience & 7-Tier Router."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from fractions import Fraction
+from typing import Any
+
+from meowharness.domain.errors import (
+    ApprovalRequiredError,
+    BudgetExceededError,
+    CircuitOpenError,
+    ErrorClass,
+    LoopDetectedError,
+    MeowHarnessError,
+    TransientInfraError,
+    UnpricedModelError,
+)
+from meowharness.domain.models import Message, ModelResponse, StopReason, UsageMetrics
+from meowharness.domain.ports import ClockPort, RngPort, SystemClock, SystemRng, sha256_hex
+
+ONE_MILLION = Fraction(1_000_000)
+
+
+@dataclass(frozen=True, slots=True)
+class ModelPrice:
+    input_per_m: Fraction
+    output_per_m: Fraction
+    cache_read_per_m: Fraction
+    cache_write_per_m: Fraction
+    batch_discount: Fraction = Fraction(1, 2)
+
+    def calculate_cost(self, usage: UsageMetrics, *, is_batch: bool = False) -> Fraction:
+        """Exact rational USD cost NEVER double-counting reasoning_tokens inside output_tokens."""
+        if usage.reasoning_tokens > usage.output_tokens:
+            raise ValueError("reasoning_tokens cannot exceed output_tokens")
+        cost = (
+            Fraction(usage.input_tokens) * self.input_per_m
+            + Fraction(usage.cache_read_tokens) * self.cache_read_per_m
+            + Fraction(usage.cache_write_tokens) * self.cache_write_per_m
+            + Fraction(usage.output_tokens) * self.output_per_m
+        ) / ONE_MILLION
+        return cost * self.batch_discount if is_batch else cost
+
+    def worst_case_cost(self, *, estimated_input_tokens: int, max_output_tokens: int) -> Fraction:
+        return (
+            Fraction(max(0, estimated_input_tokens)) * self.input_per_m
+            + Fraction(max(0, max_output_tokens)) * self.output_per_m
+        ) / ONE_MILLION
+
+
+class ModelPricingRegistry:
+    def __init__(self, prices: dict[str, ModelPrice] | None = None) -> None:
+        self._prices = dict(prices or {})
+
+    def get(self, model: str) -> ModelPrice:
+        if model not in self._prices:
+            raise UnpricedModelError(model)
+        return self._prices[model]
+
+    @classmethod
+    def default(cls) -> ModelPricingRegistry:
+        frontier = ModelPrice(Fraction(3, 1), Fraction(15, 1), Fraction(3, 10), Fraction(15, 4))
+        small = ModelPrice(Fraction(1, 4), Fraction(1, 1), Fraction(1, 40), Fraction(5, 16))
+        return cls(
+            {
+                "frontier-default": frontier,
+                "plan-reasoner": frontier,
+                "act-coder": frontier,
+                "fallback-frontier": frontier,
+                "small-default": small,
+                "system1-jev": ModelPrice(Fraction(42, 1000), Fraction(0, 1), Fraction(42, 1000), Fraction(42, 1000)),
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetWindowLimits:
+    run_usd: Fraction | None = Fraction(2, 1)
+    session_usd: Fraction | None = Fraction(10, 1)
+    day_usd: Fraction | None = Fraction(50, 1)
+    month_usd: Fraction | None = Fraction(500, 1)
+    total_usd: Fraction | None = None
+
+
+@dataclass(slots=True)
+class BudgetReservation:
+    reservation_id: str
+    model: str
+    reserved_usd: Fraction
+    window_keys: dict[str, str]
+    settled: bool = False
+    locked_on_failure: bool = False
+
+
+class PerRunBudgetController:
+    """Fail-Closed 5-window Fraction USD + 4D engine limits (steps/tokens/USD/wall_seconds) + WrapUp."""
+
+    def __init__(
+        self,
+        *,
+        pricing: ModelPricingRegistry | None = None,
+        limits: BudgetWindowLimits | None = None,
+        clock: ClockPort | None = None,
+        max_steps: int = 12,
+        max_total_tokens: int = 200_000,
+        max_wall_seconds: float = 180.0,
+    ) -> None:
+        self.pricing = pricing or ModelPricingRegistry.default()
+        self.limits = limits or BudgetWindowLimits()
+        self._clock = clock or SystemClock()
+        self._lock = asyncio.Lock()
+        self._started = self._clock.monotonic_seconds()
+        self._spent: dict[str, Fraction] = {}
+        self._held: dict[str, Fraction] = {}
+        self.blocked = False
+        self.block_reason = ""
+        self.steps_used = 0
+        self.tokens_used = 0
+        self.settled_usd = Fraction(0)
+        self.locked_hold_usd = Fraction(0)
+        self.auxiliary_usd = Fraction(0)
+        self.max_steps = max_steps
+        self.max_total_tokens = max_total_tokens
+        self.max_wall_seconds = max_wall_seconds
+
+    def _cap(self, win: str) -> Fraction | None:
+        return {
+            "run": self.limits.run_usd,
+            "session": self.limits.session_usd,
+            "day": self.limits.day_usd,
+            "month": self.limits.month_usd,
+            "total": self.limits.total_usd,
+        }[win]
+
+    def check_4d(self) -> None:
+        if self.blocked:
+            raise BudgetExceededError(f"Budget locked fail-closed: {self.block_reason}")
+        if self.steps_used >= self.max_steps:
+            raise BudgetExceededError("max_steps exceeded", error_code="MAX_STEPS")
+        if self.tokens_used >= self.max_total_tokens:
+            raise BudgetExceededError("max_total_tokens exceeded", error_code="MAX_TOKENS")
+        if (self._clock.monotonic_seconds() - self._started) > self.max_wall_seconds:
+            raise BudgetExceededError("max_wall_seconds exceeded", error_code="MAX_WALL")
+
+    def is_in_wrap_up_window(self) -> bool:
+        step_ratio = Fraction(self.steps_used, max(1, self.max_steps))
+        cap = self.limits.run_usd
+        cost_ratio = ((self.settled_usd + self.locked_hold_usd) / cap) if (cap and cap > 0) else Fraction(0)
+        return step_ratio >= Fraction(9, 10) or cost_ratio >= Fraction(9, 10)
+
+    async def reserve(
+        self,
+        *,
+        reservation_id: str,
+        model: str,
+        estimated_input_tokens: int,
+        max_output_tokens: int,
+        window_keys: dict[str, str],
+    ) -> BudgetReservation:
+        self.check_4d()
+        worst = self.pricing.get(model).worst_case_cost(
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+        )
+        async with self._lock:
+            for win, key in window_keys.items():
+                cap = self._cap(win)
+                used = self._spent.get(key, Fraction(0)) + self._held.get(key, Fraction(0))
+                if cap is not None and (used + worst) > cap:
+                    raise BudgetExceededError(
+                        f"Window '{win}' cap exceeded (requested hold ${float(worst):.4f})",
+                        error_code=f"BUDGET_{win.upper()}_EXCEEDED",
+                    )
+            for key in window_keys.values():
+                self._held[key] = self._held.get(key, Fraction(0)) + worst
+            return BudgetReservation(reservation_id, model, worst, dict(window_keys))
+
+    async def settle(self, res: BudgetReservation, usage: UsageMetrics) -> Fraction:
+        actual = self.pricing.get(res.model).calculate_cost(usage)
+        async with self._lock:
+            if res.settled or res.locked_on_failure:
+                return actual
+            for key in res.window_keys.values():
+                self._held[key] = max(Fraction(0), self._held.get(key, Fraction(0)) - res.reserved_usd)
+                self._spent[key] = self._spent.get(key, Fraction(0)) + actual
+            res.settled = True
+            self.steps_used += 1
+            self.tokens_used += usage.total_tokens
+            self.settled_usd += actual
+            return actual
+
+    async def block_fail_closed(self, res: BudgetReservation, reason: str) -> None:
+        """Retain worst-case hold permanently on failure/timeout."""
+        async with self._lock:
+            if not res.settled:
+                res.locked_on_failure = True
+                self.locked_hold_usd += res.reserved_usd
+            self.blocked = True
+            self.block_reason = reason
+
+
+@dataclass(slots=True)
+class DoomLoopDetector:
+    soft_repeat: int = 3
+    hard_repeat: int = 5
+    mistake_hitl: int = 6
+    _last_sig: str | None = None
+    _repeats: int = 0
+    _err_streak: int = 0
+
+    def observe_tool(self, *, tool_name: str, arguments: dict[str, Any], is_error: bool) -> str | None:
+        sig = sha256_hex({"tool": tool_name, "arguments": arguments})
+        if sig == self._last_sig:
+            self._repeats += 1
+        else:
+            self._last_sig = sig
+            self._repeats = 1
+        self._err_streak = (self._err_streak + 1) if is_error else 0
+
+        if self._repeats >= self.hard_repeat:
+            raise LoopDetectedError(f"Tool '{tool_name}' repeated {self._repeats} times identically.")
+        if self._err_streak >= self.mistake_hitl:
+            raise ApprovalRequiredError(
+                f"Consecutive tool error streak reached {self._err_streak}.",
+                ticket_id=f"err_streak_{tool_name}",
+                action_digest=sig,
+            )
+        if self._repeats >= self.soft_repeat:
+            return f"Soft loop warning: '{tool_name}' repeated {self._repeats}x. Change strategy."
+        return None
+
+
+class ModelSlot(StrEnum):
+    LLM = "llm"
+    EMBEDDING = "embedding"
+    RERANK = "rerank"
+    STT = "stt"
+    TTS = "tts"
+
+
+class ModelSlotRegistry:
+    def __init__(self) -> None:
+        self._slots: dict[ModelSlot, tuple[str, str, bool]] = {}
+
+    def bind(self, slot: ModelSlot, provider: str, model: str, *, is_reasoning: bool = False) -> None:
+        if slot == ModelSlot.EMBEDDING and is_reasoning:
+            raise ValueError(f"Reasoning model '{model}' cannot be bound to EMBEDDING slot")
+        self._slots[slot] = (provider, model, is_reasoning)
+
+    def get(self, slot: ModelSlot) -> tuple[str, str]:
+        p, m, _ = self._slots[slot]
+        return p, m
+
+
+def has_unterminated_string(text: str) -> bool:
+    in_str = False
+    esc = False
+    for ch in text:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+    return in_str
+
+
+def safe_json_repair(text: str) -> dict[str, Any]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.IGNORECASE | re.DOTALL)
+    if has_unterminated_string(cleaned):
+        raise ValueError("Refusing repair on truncated JSON with unterminated string literal")
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        fixed = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r"\\\\", cleaned)
+        parsed = json.loads(fixed)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object")
+    return parsed
+
+
+_VENDOR_CACHE_KEYS = frozenset(
+    {"cache_control", "cache_breakpoints", "cache_point_indices", "ttl_order", "prompt_cache_key", "prompt_cache_retention", "single_chunk_filler"}
+)
+
+
+def clean_for_cross_provider_fallback(
+    *,
+    messages: Sequence[Message],
+    provider_options: dict[str, Any],
+    target_provider: str,
+) -> tuple[list[Message], dict[str, Any]]:
+    """Strip incompatible cache headers & foreign encrypted reasoning blocks before failover."""
+    opts = {k: copy.deepcopy(v) for k, v in provider_options.items() if k not in _VENDOR_CACHE_KEYS}
+    clean_msgs = [
+        m.model_copy(
+            update={
+                "reasoning_blocks": tuple(
+                    rb for rb in m.reasoning_blocks if rb.provider == target_provider and not rb.redacted
+                )
+            }
+        )
+        if m.reasoning_blocks
+        else m
+        for m in messages
+    ]
+    return clean_msgs, opts
+
+
+class SevenTierRouter:
+    """7-tier router with System-1 fast path and classifier conflict gate (<0.15 -> human_review)."""
+
+    def route(
+        self,
+        *,
+        query: str,
+        override: str | None = None,
+        classifier_scores: Sequence[tuple[str, float]] | None = None,
+    ) -> tuple[str, bool]:
+        if override:
+            return override, False
+        if re.match(r"^(?:ping|status|health)\b", query.strip(), flags=re.IGNORECASE):
+            return "small-default", False
+        if classifier_scores:
+            ranked = sorted(classifier_scores, key=lambda x: x[1], reverse=True)
+            top1_lbl, top1 = ranked[0]
+            top2 = ranked[1][1] if len(ranked) > 1 else 0.0
+            if top1 < 0.40 or (top1 - top2) < 0.15:
+                return "frontier-default", True
+            if top1_lbl in ("faq", "lookup"):
+                return "system1-jev", False
+        return "frontier-default", False
+
+
+@dataclass(slots=True)
+class ToolCircuitBreaker:
+    threshold: int = 3
+    cooldown_seconds: float = 300.0
+    clock: ClockPort = field(default_factory=SystemClock)
+    _fails: dict[str, int] = field(default_factory=dict)
+    _open_until: dict[str, float] = field(default_factory=dict)
+
+    def assert_closed(self, tool_name: str) -> None:
+        until = self._open_until.get(tool_name, 0.0)
+        now = self.clock.monotonic_seconds()
+        if until > now:
+            raise CircuitOpenError(tool_name, until - now)
+
+    def record(self, tool_name: str, *, failed: bool) -> bool:
+        if not failed:
+            self._fails[tool_name] = 0
+            self._open_until.pop(tool_name, None)
+            return False
+        self._fails[tool_name] = self._fails.get(tool_name, 0) + 1
+        if self._fails[tool_name] >= self.threshold:
+            self._open_until[tool_name] = self.clock.monotonic_seconds() + self.cooldown_seconds
+            return True
+        return False
+
+
+class GatewayResilienceEngine:
+    """4-layer nested fault recovery: transient backoff, 2x 529 cross-provider failover & max_tokens 2-stage."""
+
+    def __init__(
+        self,
+        *,
+        max_retries: int = 3,
+        base_delay_seconds: float = 0.0,
+        fallback_provider: str = "openai",
+        fallback_model: str = "fallback-frontier",
+        rng: RngPort | None = None,
+    ) -> None:
+        self.max_retries = max_retries
+        self.base_delay_seconds = base_delay_seconds
+        self.fallback_provider = fallback_provider
+        self.fallback_model = fallback_model
+        self._rng = rng or SystemRng()
+
+    async def execute_with_recovery(
+        self,
+        *,
+        model: str,
+        messages: Sequence[Message],
+        provider_options: dict[str, Any],
+        max_tokens: int,
+        call_fn: Callable[[str, list[Message], dict[str, Any], int], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        attempts = 0
+        streak_529 = 0
+        used_fallback = False
+        escalated_max = False
+        cur_model = model
+        cur_msgs = list(messages)
+        cur_opts = copy.deepcopy(provider_options)
+        cur_max = max_tokens
+
+        while True:
+            try:
+                resp = await call_fn(cur_model, cur_msgs, cur_opts, cur_max)
+            except TransientInfraError as exc:
+                attempts += 1
+                streak_529 = (streak_529 + 1) if exc.status_code == 529 else 0
+                if streak_529 >= 2 and not used_fallback:
+                    cur_msgs, cur_opts = clean_for_cross_provider_fallback(
+                        messages=messages,
+                        provider_options=provider_options,
+                        target_provider=self.fallback_provider,
+                    )
+                    cur_model = self.fallback_model
+                    used_fallback = True
+                    continue
+                if attempts > self.max_retries:
+                    raise
+                delay = (
+                    min(exc.retry_after_seconds, 32.0)
+                    if exc.retry_after_seconds is not None
+                    else min(self.base_delay_seconds * (2 ** (attempts - 1)), 32.0) * self._rng.random()
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+            except MeowHarnessError as exc:
+                if exc.error_class in (ErrorClass.TERMINAL_BUSINESS, ErrorClass.FATAL_SECURITY):
+                    raise
+                raise
+
+            if resp.stop_reason == StopReason.REFUSAL:
+                return resp
+            if resp.stop_reason == StopReason.MAX_TOKENS and not escalated_max:
+                escalated_max = True
+                cur_max = min(cur_max * 2, 16_384)
+                continue
+            return resp

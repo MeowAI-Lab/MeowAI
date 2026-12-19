@@ -1,0 +1,16 @@
+services:
+  opa:
+    image: openpolicyagent/opa:latest
+    command: ["run", "--server", "--addr=:8181"]
+    ports:
+      - "8181:8181"
+
+  meowharness:
+    build: .
+    depends_on:
+      - opa
+    environment:
+      MEOWHARNESS_OPA_URL: http://opa:8181/v1/data/meowharness/authz
+      MEOWHARNESS_OPA_MODE: shadow
+    ports:
+      - "8020:8020"

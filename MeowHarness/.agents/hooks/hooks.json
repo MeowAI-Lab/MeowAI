@@ -1,0 +1,23 @@
+{
+  "version": "1.0",
+  "on_failure": "block",
+  "stop_hook_block_cap": 3,
+  "hooks": [
+    {
+      "event": "PreToolUse",
+      "id": "block-protected-files",
+      "deny_globs": [".env", ".env.*", "**/.git/**", "**/*.pem", "**/id_rsa*"],
+      "bypass_immune": true
+    },
+    {
+      "event": "PostToolUse",
+      "id": "large-output-warning",
+      "warn_chars_threshold": 100000
+    },
+    {
+      "event": "Stop",
+      "id": "mandatory-verifier-gate",
+      "require_verification_after_mutation": true
+    }
+  ]
+}

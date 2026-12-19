@@ -1,0 +1,170 @@
+# MeowAI Unified Multi-Service Orchestration Compose
+#
+# Launch only the business kit you need via Docker Compose profiles:
+#   docker compose --profile infra --profile kb up --build       # Knowledge Kit (RAG + Wiki + Console + PG/Redis/MinIO)
+#   docker compose --profile sop up --build                      # SOP Kit (Gate + Flow + RAG + Wiki + Console)
+#   docker compose --profile harness up --build                  # Pure Harness Kit (Harness + Gate + Wiki + Console)
+#   docker compose --profile voice up --build                    # Realtime Voice Kit (Voice + RAG + Wiki + Flow + Console)
+#   docker compose --profile hub up --build                      # Multi-Harness Platform Kit (Hub + Proxy + Harness + Console)
+#   docker compose --profile all up --build                      # Full Enterprise Suite
+
+services:
+  # ============================================================================
+  # Shared Production Infrastructure (PostgreSQL 16 pgvector + Redis 8 + MinIO)
+  # ============================================================================
+  postgres:
+    image: pgvector/pgvector:pg16
+    profiles: ["infra", "all"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-meowai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowai-dev-password}
+      POSTGRES_DB: ${POSTGRES_DB:-meowai}
+    ports:
+      - "5432:5432"
+    volumes:
+      - meowai_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-meowai} -d ${POSTGRES_DB:-meowai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:8-alpine
+    profiles: ["infra", "all"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["infra", "all"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meowai}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-meowai-minio-secret}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - meowai_minio:/data
+
+  # ============================================================================
+  # Layer 4 · Knowledge Plane (MeowRAG :8000 + MeowWiki :8020)
+  # ============================================================================
+  meowrag:
+    build:
+      context: .
+      dockerfile: MeowRAG/Dockerfile
+    profiles: ["kb", "sop", "voice", "all"]
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-}
+      MEOWWIKI_URL: http://meowwiki:8020
+
+  meowwiki:
+    build:
+      context: .
+      dockerfile: MeowWiki/Dockerfile
+    profiles: ["kb", "sop", "harness", "voice", "all"]
+    ports:
+      - "8020:8020"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-}
+      REDIS_URL: ${REDIS_URL:-}
+
+  # ============================================================================
+  # Layer 3 · Routing & Execution (MeowGate :8095 + MeowFlow :8010 + MeowHarness :8090)
+  # ============================================================================
+  meowgate:
+    build:
+      context: .
+      dockerfile: MeowGate/Dockerfile
+    profiles: ["gate", "sop", "harness", "all"]
+    ports:
+      - "8095:8095"
+
+  meowflow:
+    build:
+      context: .
+      dockerfile: MeowFlow/Dockerfile
+    profiles: ["sop", "voice", "all"]
+    ports:
+      - "8010:8010"
+
+  meowharness:
+    build:
+      context: .
+      dockerfile: MeowHarness/Dockerfile
+    profiles: ["harness", "hub", "all"]
+    ports:
+      - "8090:8090"
+
+  # ============================================================================
+  # Layer 1-2 · Realtime Voice (:8030) & Multi-Harness Hosting Gateway (:8040/:8041)
+  # ============================================================================
+  meowvoice:
+    build:
+      context: .
+      dockerfile: MeowVoice/Dockerfile
+    profiles: ["voice", "all"]
+    ports:
+      - "8030:8030"
+    environment:
+      MEOWRAG_URL: http://meowrag:8000
+      MEOWWIKI_URL: http://meowwiki:8020
+      MEOWFLOW_URL: http://meowflow:8010
+
+  meowhub:
+    build:
+      context: .
+      dockerfile: MeowHub/Dockerfile
+    profiles: ["hub", "all"]
+    ports:
+      - "8040:8040"
+    environment:
+      MEOWHARNESS_URL: http://meowharness:8090
+
+  meowhub-proxy:
+    build:
+      context: .
+      dockerfile: MeowHub/Dockerfile
+    profiles: ["hub", "all"]
+    command: ["serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
+    ports:
+      - "8041:8041"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8041/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  # ============================================================================
+  # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000 / :3001)
+  # ============================================================================
+  meowconsole:
+    build:
+      context: ./MeowConsole
+      dockerfile: Dockerfile
+    profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
+    ports:
+      - "3000:3000"
+      - "3001:3001"
+    environment:
+      MEOWRAG_URL: http://meowrag:8000
+      MEOWWIKI_URL: http://meowwiki:8020
+      MEOWFLOW_URL: http://meowflow:8010
+      MEOWHARNESS_URL: http://meowharness:8090
+      MEOWGATE_URL: http://meowgate:8095
+      MEOWVOICE_URL: http://meowvoice:8030
+      MEOWHUB_URL: http://meowhub:8040
+
+volumes:
+  meowai_pgdata:
+  meowai_minio:

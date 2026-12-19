@@ -1,0 +1,281 @@
+"""DBOS / PostgreSQL 16 native durable execution adapter & production RLS schema."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import struct
+from typing import Any
+
+from meowflow.domain.errors import WorkflowBlockedError
+from meowflow.domain.ports import ClockPort, SystemClock
+from meowflow.graph.durable.base import CheckpointRecord, PendingWriteRecord
+
+DBOS_PG16_SCHEMA_SQL = """
+-- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with RLS + Advisory Locks)
+CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    thread_id TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    step INTEGER NOT NULL,
+    state_json JSONB NOT NULL,
+    next_nodes_json JSONB NOT NULL,
+    topology_hash TEXT NOT NULL,
+    pending_interrupt_json JSONB,
+    generation BIGINT NOT NULL DEFAULT 1,
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    seq BIGSERIAL PRIMARY KEY,
+    UNIQUE(thread_id, checkpoint_id)
+);
+
+CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    thread_id TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    node_name TEXT NOT NULL,
+    writes_json JSONB NOT NULL,
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY(thread_id, checkpoint_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    thread_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    delta_json JSONB NOT NULL,
+    seq BIGSERIAL PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS meowflow_outbox_idempotency (
+    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    idempotency_key TEXT PRIMARY KEY,
+    action_digest TEXT NOT NULL,
+    result_json JSONB NOT NULL,
+    committed_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS meowflow_thread_blocks (
+    thread_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS meowflow_patched_markers (
+    thread_id TEXT NOT NULL,
+    change_id TEXT NOT NULL,
+    PRIMARY KEY(thread_id, change_id)
+);
+
+ALTER TABLE meowflow_checkpoints ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints;
+CREATE POLICY meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints
+    USING (tenant_id = current_setting('app.current_tenant_id', true));
+"""
+
+
+def pg_advisory_lock_key(thread_id: str) -> int:
+    """Deterministic signed 64-bit key for PostgreSQL pg_advisory_xact_lock(key)."""
+    digest = hashlib.sha256(thread_id.encode("utf-8")).digest()[:8]
+    return int(struct.unpack(">q", digest)[0])
+
+
+class DBOSPostgresRuntime:
+    """PG16/DBOS-compatible durable runtime adapter with offline contract-test emulator."""
+
+    def __init__(
+        self,
+        *,
+        dsn: str | None = None,
+        clock: ClockPort | None = None,
+    ) -> None:
+        self._dsn = dsn
+        self._clock = clock or SystemClock()
+        self._checkpoints: dict[str, list[CheckpointRecord]] = {}
+        self._writes: dict[tuple[str, str], dict[str, PendingWriteRecord]] = {}
+        self._deltas: dict[tuple[str, str], list[tuple[int, list[Any]]]] = {}
+        self._blocked: dict[str, str] = {}
+        self._patches: dict[str, set[str]] = {}
+        self.advisory_locks_acquired: list[int] = []
+
+    @property
+    def backend_name(self) -> str:
+        return "dbos_postgres"
+
+    @property
+    def schema_sql(self) -> str:
+        return DBOS_PG16_SCHEMA_SQL
+
+    @property
+    def dsn(self) -> str | None:
+        return self._dsn
+
+    def _record_lock(self, thread_id: str) -> int:
+        lock_key = pg_advisory_lock_key(thread_id)
+        self.advisory_locks_acquired.append(lock_key)
+        return lock_key
+
+    async def save_checkpoint(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_id: str,
+        step: int,
+        state: dict[str, Any],
+        parent_checkpoint_id: str | None = None,
+    ) -> None:
+        await self.save_checkpoint_record(
+            CheckpointRecord(
+                thread_id=thread_id,
+                checkpoint_id=checkpoint_id,
+                parent_checkpoint_id=parent_checkpoint_id,
+                step=step,
+                state=copy.deepcopy(state),
+                created_at_utc=self._clock.now_utc(),
+            )
+        )
+
+    async def load_latest_checkpoint(self, *, thread_id: str) -> dict[str, Any] | None:
+        rec = await self.load_latest_record(thread_id=thread_id)
+        return copy.deepcopy(rec.state) if rec is not None else None
+
+    async def save_checkpoint_record(self, record: CheckpointRecord) -> None:
+        self._record_lock(record.thread_id)
+        bucket = self._checkpoints.setdefault(record.thread_id, [])
+        bucket = [c for c in bucket if c.checkpoint_id != record.checkpoint_id]
+        bucket.append(record.model_copy(deep=True))
+        self._checkpoints[record.thread_id] = bucket
+
+    async def load_latest_record(self, *, thread_id: str) -> CheckpointRecord | None:
+        bucket = self._checkpoints.get(thread_id)
+        if not bucket:
+            return None
+        return bucket[-1].model_copy(deep=True)
+
+    async def load_checkpoint_record(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_id: str,
+    ) -> CheckpointRecord | None:
+        for rec in self._checkpoints.get(thread_id, []):
+            if rec.checkpoint_id == checkpoint_id:
+                return rec.model_copy(deep=True)
+        return None
+
+    async def list_history(self, *, thread_id: str) -> list[CheckpointRecord]:
+        return [rec.model_copy(deep=True) for rec in self._checkpoints.get(thread_id, [])]
+
+    async def put_writes(self, record: PendingWriteRecord) -> None:
+        self._record_lock(record.thread_id)
+        bucket = self._writes.setdefault((record.thread_id, record.checkpoint_id), {})
+        bucket[record.task_id] = record.model_copy(deep=True)
+
+    async def load_writes(
+        self,
+        *,
+        thread_id: str,
+        checkpoint_id: str,
+    ) -> list[PendingWriteRecord]:
+        bucket = self._writes.get((thread_id, checkpoint_id), {})
+        return [bucket[k].model_copy(deep=True) for k in sorted(bucket.keys())]
+
+    async def append_delta(
+        self,
+        *,
+        thread_id: str,
+        channel_name: str,
+        step: int,
+        delta_items: list[Any],
+    ) -> None:
+        self._record_lock(thread_id)
+        self._deltas.setdefault((thread_id, channel_name), []).append(
+            (step, copy.deepcopy(delta_items))
+        )
+
+    async def load_deltas(
+        self,
+        *,
+        thread_id: str,
+        channel_name: str,
+        after_step: int = -1,
+    ) -> list[tuple[int, list[Any]]]:
+        rows = self._deltas.get((thread_id, channel_name), [])
+        return [(step, copy.deepcopy(items)) for step, items in rows if step > after_step]
+
+    async def copy_thread(
+        self,
+        *,
+        source_thread_id: str,
+        target_thread_id: str,
+        up_to_checkpoint_id: str | None = None,
+    ) -> str:
+        self._record_lock(source_thread_id)
+        if source_thread_id in self._blocked:
+            raise WorkflowBlockedError(
+                f"Cannot fork blocked thread '{source_thread_id}': {self._blocked[source_thread_id]}"
+            )
+        source = self._checkpoints.get(source_thread_id)
+        if not source:
+            raise KeyError(f"Source thread '{source_thread_id}' has no checkpoints")
+
+        selected: list[CheckpointRecord] = []
+        found = up_to_checkpoint_id is None
+        for rec in source:
+            selected.append(rec)
+            if up_to_checkpoint_id is not None and rec.checkpoint_id == up_to_checkpoint_id:
+                found = True
+                break
+        if not found:
+            raise KeyError(
+                f"Checkpoint '{up_to_checkpoint_id}' not found in thread '{source_thread_id}'"
+            )
+
+        id_map: dict[str, str] = {}
+        copied: list[CheckpointRecord] = []
+        for idx, rec in enumerate(selected, start=1):
+            new_cp = f"{target_thread_id}_cp_{idx:04d}"
+            id_map[rec.checkpoint_id] = new_cp
+            new_parent = (
+                id_map.get(rec.parent_checkpoint_id) if rec.parent_checkpoint_id is not None else None
+            )
+            copied.append(
+                rec.model_copy(
+                    deep=True,
+                    update={
+                        "thread_id": target_thread_id,
+                        "checkpoint_id": new_cp,
+                        "parent_checkpoint_id": new_parent,
+                        "generation": 1,
+                    },
+                )
+            )
+        self._checkpoints[target_thread_id] = copied
+
+        max_step = selected[-1].step
+        for (tid, ch_name), items in list(self._deltas.items()):
+            if tid == source_thread_id:
+                self._deltas[(target_thread_id, ch_name)] = [
+                    (step, copy.deepcopy(delta)) for step, delta in items if step <= max_step
+                ]
+        return copied[-1].checkpoint_id
+
+    async def mark_lineage_blocked(self, *, thread_id: str, reason: str) -> None:
+        self._blocked[thread_id] = reason
+
+    async def is_lineage_blocked(self, *, thread_id: str) -> tuple[bool, str]:
+        if thread_id in self._blocked:
+            return True, self._blocked[thread_id]
+        return False, ""
+
+    async def record_patch(self, *, thread_id: str, change_id: str) -> bool:
+        bucket = self._patches.setdefault(thread_id, set())
+        if change_id in bucket:
+            return False
+        bucket.add(change_id)
+        return True
+
+    async def has_patch(self, *, thread_id: str, change_id: str) -> bool:
+        return change_id in self._patches.get(thread_id, set())

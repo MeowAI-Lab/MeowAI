@@ -1,0 +1,15 @@
+# External MCP Host Security Policy (Anti-Rug-Pull & Zero-Trust Remote Tool Governance)
+default_action: confirm  # Never auto-trust remote readOnlyHint
+max_tool_name_length: 64
+fence_remote_descriptions: true
+
+allowed_servers: []
+# Example entry:
+# - name: erp_inventory
+#   transport: streamable_http
+#   url: https://erp-mcp.internal.example/mcp
+#   require_oauth_aud: https://erp-mcp.internal.example/mcp
+#   pinned_tools:
+#     get_sku_inventory:
+#       schema_sha256: "<64-hex-sha256>"
+#       action: allow

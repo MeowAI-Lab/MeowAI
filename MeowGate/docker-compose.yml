@@ -1,0 +1,26 @@
+services:
+  meowgate:
+    build: .
+    ports:
+      - "8095:8095"
+    environment:
+      - MEOWGATE_MODE=production
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://meowgate:meowgate@postgres:5432/meowgate
+    depends_on:
+      - redis
+      - postgres
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      - POSTGRES_USER=meowgate
+      - POSTGRES_PASSWORD=meowgate
+      - POSTGRES_DB=meowgate
+    ports:
+      - "5432:5432"

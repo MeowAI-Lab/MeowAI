@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meowcore.selfdev-ai.local/contracts/agui_wire.schema.json",
+  "title": "MeowCore Standard Wire Contract (AG-UI 1.0 + Standard Ops Routes)",
+  "type": "object",
+  "definitions": {
+    "HealthzResponse": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "healthy", "degraded"] },
+        "service": { "type": "string" },
+        "version": { "type": "string" },
+        "kill_switch": {
+          "type": "string",
+          "enum": ["normal", "degraded_read_only", "degraded_audio_only", "tool_shedding", "global_kill"]
+        }
+      }
+    },
+    "KillSwitchRequest": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["normal", "degraded_read_only", "degraded_audio_only", "tool_shedding", "global_kill"]
+        },
+        "active": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "updated_by": { "type": "string" }
+      },
+      "anyOf": [
+        { "required": ["level"] },
+        { "required": ["active"] }
+      ]
+    },
+    "AgUiEventFrame": {
+      "type": "object",
+      "required": ["type", "timestamp"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "RUN_STARTED",
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "TEXT_MESSAGE_END",
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "STATE_DELTA",
+            "CUSTOM",
+            "RUN_FINISHED",
+            "RUN_ERROR"
+          ]
+        },
+        "timestamp": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "runId": { "type": "string" },
+        "threadId": { "type": "string" },
+        "delta": { "type": "string" }
+      }
+    },
+    "MeowErrorEnvelope": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "retryable": { "type": "boolean" },
+        "trace_id": { "type": ["string", "null"] },
+        "details": { "type": "object" }
+      }
+    }
+  }
+}

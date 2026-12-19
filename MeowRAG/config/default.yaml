@@ -1,0 +1,66 @@
+# MeowRAG Release Bundle Baseline (Immutable per deployment — pin exact model snapshots, never use "latest")
+service:
+  name: meowrag
+  version: "0.1.0"
+  environment: local-offline  # local-offline | staging | production
+
+storage:
+  mode: memory  # memory (zero-Docker dev/CI) | sqlite | postgres-redis-minio
+  spill_threshold_bytes: 30720  # 30KB tool output spill-to-blob threshold
+  spill_ttl_days: 7
+
+models:
+  # 5 physically isolated capability slots (Ch 20)
+  llm:
+    provider: mock
+    model_id: mock-lighting-v1  # Production: pin exact snapshot e.g. claude-sonnet-4-20250514
+    max_retries: 0  # Mandatory: zero implicit SDK retries
+    max_output_tokens: 1024
+  embedding:
+    provider: mock
+    model_id: mock-embed-64d-v1
+    dimension: 64
+    asymmetric_roles_required: true
+  rerank:
+    provider: mock
+    model_id: mock-rerank-v1
+  stt:
+    enabled: false
+  tts:
+    enabled: false
+
+budget:
+  default_per_run_usd: "0.25"  # Parsed via fractions.Fraction
+  soft_warn_ratio: "0.80"
+  fail_closed_on_error: true
+
+harness:
+  max_turns: 5
+  wrap_up_ratio: 0.90
+  tool_strike_limit: 3
+  compaction_high_watermark: 0.80
+  compaction_low_watermark: 0.50
+  enable_readonly_subagent: false
+  subagent_max_depth: 1
+
+retrieval:
+  rrf_k: 60
+  top_k: 6
+  score_floor: 0.15
+  recency_half_life_days: 365
+  verbatim_citation_required: true
+
+optional_plugins:
+  llm_wiki: false
+  graph_rag: false
+  page_index: false
+  sql_track: true
+  heavy_pdf_parser: false
+
+security:
+  pii_redaction_mode: fail_closed
+  allow_external_markdown_images: false
+  mcp_stateless_http: true
+  mcp_chunk_timeout_seconds: 50
+  mcp_max_response_bytes: 32768
+  otel_content_mode: metadata_only

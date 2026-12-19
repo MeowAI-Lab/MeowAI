@@ -1,0 +1,26 @@
+services:
+  meowwiki:
+    build: .
+    ports:
+      - "8020:8020"
+    environment:
+      - MEOWWIKI_MODE=production
+      - DATABASE_URL=postgresql://meowwiki:meowwiki@postgres:5432/meowwiki
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      - postgres
+      - redis
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=meowwiki
+      - POSTGRES_PASSWORD=meowwiki
+      - POSTGRES_DB=meowwiki
+    ports:
+      - "5433:5432"
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6380:6379"

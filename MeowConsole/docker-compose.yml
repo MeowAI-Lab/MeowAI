@@ -1,0 +1,28 @@
+services:
+  meowconsole:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN=http://127.0.0.1:3001
+      - MEOWRAG_URL=http://host.docker.internal:8000
+      - MEOWWIKI_URL=http://host.docker.internal:8020
+      - MEOWFLOW_URL=http://host.docker.internal:8010
+      - MEOWHARNESS_URL=http://host.docker.internal:8090
+      - MEOWGATE_URL=http://host.docker.internal:8095
+    depends_on:
+      - sandbox-proxy
+    restart: unless-stopped
+
+  sandbox-proxy:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./sandbox-proxy:/app/sandbox-proxy:ro
+    command: ["node", "sandbox-proxy/server.mjs"]
+    environment:
+      - SANDBOX_PROXY_HOST=0.0.0.0
+      - SANDBOX_PROXY_PORT=3001
+    ports:
+      - "3001:3001"
+    restart: unless-stopped

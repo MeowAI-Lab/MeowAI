@@ -1,0 +1,44 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local Runtime PIDs, Logs & Secrets
+.env
+.env.local
+.env.*.local
+.meow-runtime/
+*.log
+*.pid
+
+# Python Virtualenvs, Caches & Build Artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Node / Next.js (MeowConsole)
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# Local SQLite / Ephemeral Dev Stores
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3

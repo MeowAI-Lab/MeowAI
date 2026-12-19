@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowgate
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowgate
+  template:
+    metadata:
+      labels:
+        app: meowgate
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: meowgate
+          image: meowgate:0.1.0
+          ports:
+            - containerPort: 8095
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8095
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+---
+# Scale on in-flight concurrency / queue depth / P95 latency — NEVER CPU HPA for I/O-bound LLM workers!
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: meowgate-concurrency-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: meowgate
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: meowgate_inflight_requests
+        target:
+          type: AverageValue
+          averageValue: "12"

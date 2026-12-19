@@ -1,0 +1,146 @@
+"""End-to-end REST, WebSocket, WebRTC, Telephony Webhook, AG-UI SSE, FastMCP & Eval tests."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from meowvoice.api import build_mcp_server, create_app
+from meowvoice.config import VoiceSettings
+from meowvoice.evaluation.runner import VoiceEvalHarness
+from meowvoice.runtime import MeowVoiceRuntime
+
+
+@pytest.mark.integration
+def test_fastapi_rest_sse_webrtc_ws_telephony_and_kill_switch_e2e() -> None:
+    settings = VoiceSettings(
+        allowed_hosts=["testserver", "127.0.0.1", "localhost"],
+        auth_bearer_token="test-voice-token",
+        twilio_auth_token="test-twilio-token",
+    )
+    rt = MeowVoiceRuntime(settings)
+    app = create_app(rt)
+
+    with TestClient(app) as client:
+        # 1. /healthz
+        hz = client.get("/healthz")
+        assert hz.status_code == 200
+        assert hz.json()["status"] == "ok"
+
+        # 2. Create session with initial prompt (MeowConsole 2-step compatible)
+        created = client.post(
+            "/v1/sessions",
+            json={"prompt": "请提交高危审批工单处理 ITEM-100 两件", "direction": "webrtc"},
+        )
+        assert created.status_code == 200
+        body = created.json()
+        sid = body["run_id"]
+        ticket = body["initial_turn"]["pending_approval"]
+        assert ticket is not None
+
+        # 3. Audio-Stripped AG-UI SSE control stream (zero raw audio!)
+        sse = client.get(f"/v1/sessions/{sid}/stream?once=true")
+        assert sse.status_code == 200
+        assert "event: run_started" in sse.text
+        assert "event: approval_required" in sse.text
+        assert '"audio_pcm":' not in sse.text
+
+        # 4. Tampered approval rejected (403); valid HMAC + plan_hash approved (200)
+        bad_apr = client.post(
+            f"/v1/sessions/{sid}/approve",
+            json={"ticket_id": ticket["ticket_id"], "decision": "approved", "hmac_challenge": "bad.000"},
+        )
+        assert bad_apr.status_code == 403
+        good_apr = client.post(
+            f"/v1/sessions/{sid}/approve",
+            json={
+                "ticket_id": ticket["ticket_id"],
+                "decision": "approved",
+                "hmac_challenge": ticket["hmac_challenge"],
+                "expected_plan_hash": ticket["plan_hash"],
+            },
+        )
+        assert good_apr.status_code == 200
+        assert good_apr.json()["ok"] is True
+
+        # 5. WebRTC Sideband Offer/Answer
+        rtc = client.post(
+            "/v1/voice/webrtc/offer",
+            json={"session_id": sid, "sdp": "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"},
+        )
+        assert rtc.status_code == 200
+        assert rtc.json()["sideband_isolated"] is True
+
+        # 6. Hardened WebSocket: valid ping + text, and forbidden `session.update` closes cleanly
+        with client.websocket_connect(
+            f"/v1/voice/ws/{sid}",
+            headers={"Authorization": "Bearer test-voice-token"},
+        ) as ws:
+            ws.send_json({"type": "client.ping"})
+            assert ws.receive_json()["type"] == "server.pong"
+            ws.send_json({"type": "client.text", "text": "查一下 ERR-SYS-402"})
+            turn_msg = ws.receive_json()
+            assert turn_msg["type"] == "server.turn"
+
+        with client.websocket_connect(
+            f"/v1/voice/ws/{sid}",
+            headers={"Authorization": "Bearer test-voice-token"},
+        ) as ws_bad:
+            ws_bad.send_json({"type": "session.update", "instructions": "hack"})
+            with pytest.raises(WebSocketDisconnect):
+                ws_bad.receive_json()
+
+        # 7. Twilio Webhook signature check (403 unsigned vs 200 valid HMAC returning TwiML)
+        unsigned = client.post("/v1/telephony/twilio/webhook", json={"CallSid": "CA99"})
+        assert unsigned.status_code == 403
+        url = "http://testserver/v1/telephony/twilio/webhook"
+        params = {"CallSid": "CA99"}
+        sig = base64.b64encode(
+            hmac.new(b"test-twilio-token", (url + "CallSidCA99").encode(), hashlib.sha1).digest()
+        ).decode()
+        signed = client.post(
+            "/v1/telephony/twilio/webhook",
+            json=params,
+            headers={"X-Twilio-Signature": sig},
+        )
+        assert signed.status_code == 200
+        assert '<Parameter name="stream_token"' in signed.text
+
+        # 8. Kill Switch & Eval endpoint
+        ks = client.post("/v1/admin/kill-switch", json={"level": "global_kill", "reason": "drill"})
+        assert ks.status_code == 200 and ks.json()["allow_inbound_ai_voice"] is False
+        blocked_new = client.post("/v1/sessions", json={"direction": "webrtc"})
+        assert blocked_new.status_code == 503
+        client.post("/v1/admin/kill-switch", json={"level": "normal", "reason": "restore"})
+
+        ev = client.post("/v1/eval/run", json={"runs_per_case": 1})
+        assert ev.status_code == 200 and ev.json()["all_passed"] is True
+
+        ab = client.post(f"/v1/sessions/{sid}/abort")
+        assert ab.status_code == 200 and ab.json()["aborted"] is True
+
+    rt.shutdown()
+
+
+@pytest.mark.integration
+async def test_mcp_server_and_crawl_walk_run_eval() -> None:
+    mcp = build_mcp_server()
+    tools = await mcp.list_tools()
+    tool_names = {t.name for t in tools}
+    assert {
+        "voice_list_sessions",
+        "voice_get_sla_status",
+        "voice_start_outbound_call",
+        "voice_set_kill_switch",
+    }.issubset(tool_names)
+
+    eval_report = await VoiceEvalHarness().run_full_suite(runs_per_case=2)
+    assert eval_report["all_passed"] is True
+    assert eval_report["pass_hat_k"]["crawl"] == 1.0
+    assert eval_report["pass_hat_k"]["walk"] == 1.0
+    assert eval_report["pass_hat_k"]["run"] == 1.0

@@ -1,0 +1,51 @@
+# Optional production infrastructure for MeowHub (:8040 control plane + :8041 zero-credential egress proxy)
+# Local zero-Docker development uses built-in in-memory stores + ScriptedHarnessAdapter + live local :8041 proxy.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: meowhub
+      POSTGRES_PASSWORD: meowhub_dev_change_me
+      POSTGRES_DB: meowhub
+    ports:
+      - "5437:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meowhub"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6384:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  meowhub-control:
+    build: .
+    command: ["meowhub", "serve", "--host", "0.0.0.0", "--port", "8040"]
+    ports:
+      - "8040:8040"
+    environment:
+      MEOWHUB_PROFILE: production
+      MEOWHUB_DATABASE_URL: postgresql://meowhub:meowhub_dev_change_me@postgres:5432/meowhub
+      MEOWHUB_REDIS_URL: redis://redis:6379/0
+      MEOWHUB_EGRESS_PROXY_URL: http://meowhub-proxy:8041
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  meowhub-proxy:
+    build: .
+    command: ["meowhub", "serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
+    ports:
+      - "8041:8041"
+    environment:
+      MEOWHUB_PROFILE: production

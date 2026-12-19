@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: meowflow
+      POSTGRES_USER: meowflow
+      POSTGRES_PASSWORD: change-me-in-prod
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meowflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+
+  opa:
+    image: openpolicyagent/opa:latest
+    command: ["run", "--server", "--addr=:8181"]
+    ports:
+      - "8181:8181"
+
+  meowflow:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      opa:
+        condition: service_started
+    environment:
+      MEOWFLOW_PG_DSN: postgresql://meowflow:change-me-in-prod@postgres:5432/meowflow
+      MEOWFLOW_REDIS_URL: redis://redis:6379/0
+      MEOWFLOW_OPA_URL: http://opa:8181/v1/data/meowflow/authz
+      MEOWFLOW_OPA_MODE: shadow
+    ports:
+      - "8010:8010"

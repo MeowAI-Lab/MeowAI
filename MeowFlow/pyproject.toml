@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meowflow"
+version = "0.1.0"
+description = "Enterprise Orchestration Framework + Pluggable Harness Universal Service Template"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0,<3.0.0",
+    "pyyaml>=6.0.2",
+    "meowcore",
+]
+
+[project.optional-dependencies]
+server = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "fastmcp>=2.0.0",
+    "httpx>=0.27.0",
+]
+durable = [
+    "psycopg[binary,pool]>=3.2.0",
+    "redis>=5.2.0",
+]
+temporal = [
+    "temporalio>=1.7.0",
+]
+security = [
+    "cryptography>=43.0.0",
+]
+observability = [
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+]
+
+[project.scripts]
+meowflow = "meowflow.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meowflow"]
+
+[tool.uv]
+# 7-day supply chain cooldown window against newly published compromised packages
+exclude-newer = "7 days"
+
+[tool.uv.sources]
+meowcore = { path = "../MeowCore", editable = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "unit: fast offline unit tests",
+    "contract: cross-backend durable runtime and sandbox conformance tests",
+    "security: security, policy, taint, receipt, and injection regression tests",
+    "eval_gate: harness-aware evaluation and verifier probe gates",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+mypy_path = "src"
+packages = ["meowflow"]
+
+[[tool.mypy.overrides]]
+module = ["yaml", "temporalio", "temporalio.*"]
+ignore_missing_imports = true

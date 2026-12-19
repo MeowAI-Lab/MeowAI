@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowwiki
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowwiki
+  template:
+    metadata:
+      labels:
+        app: meowwiki
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: meowwiki
+          image: meowwiki:0.1.0
+          ports:
+            - containerPort: 8020
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8020
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"

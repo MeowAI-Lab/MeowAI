@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowconsole
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowconsole
+  template:
+    metadata:
+      labels:
+        app: meowconsole
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: app
+          image: meowai/meowconsole:0.1.0
+          ports:
+            - containerPort: 3000
+          env:
+            - name: NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN
+              value: "https://sandbox.meowconsole.local"
+          readinessProbe:
+            httpGet:
+              path: /api/ops/health
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/ops/health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowconsole-sandbox-proxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowconsole-sandbox-proxy
+  template:
+    metadata:
+      labels:
+        app: meowconsole-sandbox-proxy
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: proxy
+          image: meowai/meowconsole:0.1.0
+          command: ["node", "sandbox-proxy/server.mjs"]
+          ports:
+            - containerPort: 3001
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3001
+            initialDelaySeconds: 3
+            periodSeconds: 10

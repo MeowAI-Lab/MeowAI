@@ -1,0 +1,125 @@
+"""Event-driven triggers: Webhook HMAC dedup, DurableStreamQueue (+DLQ) & Always-On Cron dual guard."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from meowflow.domain.errors import PolicyDeniedError
+from meowflow.domain.models import PermissionTier
+from meowflow.domain.ports import ClockPort, SystemClock
+
+
+class WebhookHmacVerifier:
+    """Constant-time HMAC-SHA256 webhook verifier with persistent (turn_id, call_id) dedup."""
+
+    def __init__(self, *, secret: str) -> None:
+        self._secret = secret.encode("utf-8")
+        self._seen_keys: set[tuple[str, str]] = set()
+
+    def sign(self, raw_body: bytes) -> str:
+        return hmac.new(self._secret, raw_body, hashlib.sha256).hexdigest()
+
+    def verify_and_dedup(
+        self,
+        *,
+        raw_body: bytes,
+        signature_hex: str,
+        turn_id: str,
+        call_id: str,
+    ) -> bool:
+        expected = self.sign(raw_body)
+        if not hmac.compare_digest(expected, signature_hex.strip().lower()):
+            raise PolicyDeniedError(
+                "Webhook HMAC-SHA256 signature verification failed.",
+                rule_id="WEBHOOK_HMAC_INVALID",
+            )
+        dedup_key = (turn_id, call_id)
+        if dedup_key in self._seen_keys:
+            return False  # duplicate delivery safely ignored
+        self._seen_keys.add(dedup_key)
+        return True
+
+
+@dataclass(slots=True)
+class StreamMessage:
+    event_id: str
+    payload: dict[str, Any]
+    attempts: int = 0
+
+
+class DurableStreamQueue:
+    """Kafka / Redis Streams consumer-group queue (XREADGROUP/XACK + DLQ; NEVER Pub/Sub)."""
+
+    def __init__(self, *, max_delivery_attempts: int = 3) -> None:
+        self.max_delivery_attempts = max_delivery_attempts
+        self._seen_event_ids: set[str] = set()
+        self._pending: deque[StreamMessage] = deque()
+        self._in_flight: dict[str, StreamMessage] = {}
+        self.acked_ids: list[str] = []
+        self.dlq: list[StreamMessage] = []
+
+    def publish(self, *, event_id: str, payload: dict[str, Any]) -> bool:
+        if event_id in self._seen_event_ids:
+            return False
+        self._seen_event_ids.add(event_id)
+        self._pending.append(StreamMessage(event_id=event_id, payload=dict(payload)))
+        return True
+
+    def read_next(self) -> StreamMessage | None:
+        if not self._pending:
+            return None
+        msg = self._pending.popleft()
+        msg.attempts += 1
+        self._in_flight[msg.event_id] = msg
+        return msg
+
+    def ack(self, event_id: str) -> None:
+        if event_id in self._in_flight:
+            del self._in_flight[event_id]
+            self.acked_ids.append(event_id)
+
+    def nack(self, event_id: str) -> bool:
+        """Re-enqueue up to max_delivery_attempts; route poison pills to DLQ."""
+        msg = self._in_flight.pop(event_id, None)
+        if msg is None:
+            return False
+        if msg.attempts >= self.max_delivery_attempts:
+            self.dlq.append(msg)
+            return True  # moved to DLQ
+        self._pending.append(msg)
+        return False
+
+
+@dataclass(slots=True)
+class AlwaysOnCronGuard:
+    """Always-On dual delivery guard: default dry_run=True & L2 mutations forbidden unattended."""
+
+    server_credentials_configured: bool = False
+    clock: ClockPort = field(default_factory=SystemClock)
+    last_fired_at: dict[str, float] = field(default_factory=dict)
+
+    def evaluate_job(
+        self,
+        *,
+        job_id: str,
+        tier: PermissionTier,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        if tier in (PermissionTier.L2_HIGH_RISK_WRITE, PermissionTier.L3_FORBIDDEN):
+            raise PolicyDeniedError(
+                f"Unattended cron job '{job_id}' cannot execute {tier.value} mutations.",
+                rule_id="CRON_L2_FORBIDDEN",
+            )
+        self.last_fired_at[job_id] = self.clock.monotonic_seconds()
+        if dry_run:
+            return {"job_id": job_id, "executed_real_send": False, "dry_run": True}
+        if not self.server_credentials_configured:
+            raise PolicyDeniedError(
+                f"Cron job '{job_id}' requested dry_run=False without verified server credentials.",
+                rule_id="CRON_MISSING_SERVER_CREDS",
+            )
+        return {"job_id": job_id, "executed_real_send": True, "dry_run": False}

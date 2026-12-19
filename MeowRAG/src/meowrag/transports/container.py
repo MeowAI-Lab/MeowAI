@@ -1,0 +1,368 @@
+"""Shared zero-lock-in ServiceContainer, SessionStore (with fork_session), and Abort/Steer registry.
+
+Both REST+SSE and Standard MCP Server share a single ServiceContainer instance
+so retrieval, budget, security, memory, and control-plane state are 100% unified.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from meowrag.data.seeding import DEFAULT_TENANT_ID, seed_documents
+from meowrag.domain.context import RequestContext
+from meowrag.domain.models import Citation, Document, QueryRequest, QueryResponse
+from meowrag.domain.protocols import (
+    BlobSpillStore,
+    DocumentStore,
+    EmbeddingProvider,
+    EventStore,
+    ModelProvider,
+    RerankerProvider,
+    VectorIndex,
+)
+from meowrag.gateway.mock_provider import (
+    MockEmbeddingProvider,
+    MockLLMProvider,
+    MockRerankerProvider,
+)
+from meowrag.harness.loop import AgenticRAGHarness
+from meowrag.harness.router import System1Router
+from meowrag.ingestion.chunking import chunk_markdown_document
+from meowrag.ingestion.parsers.hybrid_parser import HybridDocumentParser
+from meowrag.ingestion.worker import IngestionWorker, TenantIsolatedTaskQueue
+from meowrag.integrations.wiki_client import RemoteWikiHotBrainClient
+from meowrag.memory.store import PersistentMemoryStore
+from meowrag.plugins import OptionalPluginRegistry
+from meowrag.retrieval.explorer import SafeDocumentExplorer
+from meowrag.retrieval.rerank import SixStepRerankPipeline
+from meowrag.retrieval.sql_track import SafeReadOnlySQLTrack
+from meowrag.security.approval import ApprovalManager, PinnedKeyRegistry
+from meowrag.security.kill_switch import RuntimeControlPlane
+from meowrag.security.pii import DualEndPIIGateway
+from meowrag.storage.adapters.graph_rag import LightweightGraphRAGRetriever
+from meowrag.storage.adapters.page_index import PageIndexTreeRetriever
+from meowrag.storage.memory_store import (
+    InMemoryBlobSpillStore,
+    InMemoryEventStore,
+    InMemoryKnowledgeStore,
+)
+from meowrag.storage.sqlite_store import SQLiteKnowledgeStore
+
+
+class SessionTurn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: str = Field(default_factory=lambda: f"turn_{uuid4().hex[:10]}")
+    question: str
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    run_id: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class SessionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(default_factory=lambda: f"sess_{uuid4().hex[:12]}")
+    tenant_id: str
+    owner_id: str
+    title: str = "新会话"
+    parent_session_id: str | None = None
+    forked_at_turn: int | None = None
+    deleted: bool = False
+    turns: list[SessionTurn] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class SessionStore:
+    """In-memory tenant-scoped Session Browser store supporting lossless `fork_session` (Ch 18)."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[tuple[str, str], SessionRecord] = {}
+
+    def get_or_create(self, ctx: RequestContext, session_id: str | None = None, *, title: str = "新会话") -> SessionRecord:
+        if session_id:
+            existing = self._sessions.get((ctx.tenant_id, session_id))
+            if existing is not None and not existing.deleted and existing.owner_id == ctx.user_id:
+                return existing
+        rec = SessionRecord(
+            session_id=session_id or f"sess_{uuid4().hex[:12]}",
+            tenant_id=ctx.tenant_id,
+            owner_id=ctx.user_id,
+            title=title[:80],
+        )
+        self._sessions[(ctx.tenant_id, rec.session_id)] = rec
+        return rec
+
+    def append_turn(self, ctx: RequestContext, session_id: str, turn: SessionTurn) -> SessionRecord:
+        rec = self.get_or_create(ctx, session_id, title=turn.question[:40])
+        rec.turns.append(turn)
+        rec.updated_at = datetime.now(UTC)
+        return rec
+
+    def list_sessions(self, ctx: RequestContext, *, limit: int = 20, offset: int = 0) -> list[SessionRecord]:
+        items = [
+            s
+            for s in self._sessions.values()
+            if s.tenant_id == ctx.tenant_id and s.owner_id == ctx.user_id and not s.deleted
+        ]
+        items.sort(key=lambda s: s.updated_at, reverse=True)
+        return items[offset : offset + limit]
+
+    def get_session(self, ctx: RequestContext, session_id: str) -> SessionRecord | None:
+        rec = self._sessions.get((ctx.tenant_id, session_id))
+        if rec is None or rec.deleted or rec.owner_id != ctx.user_id:
+            return None
+        return rec
+
+    def fork_session(self, ctx: RequestContext, session_id: str, *, up_to_turn: int | None = None) -> SessionRecord | None:
+        """Lossless `fork_session` branching without mutating the source session."""
+        src = self.get_session(ctx, session_id)
+        if src is None:
+            return None
+        cut = len(src.turns) if up_to_turn is None else max(0, min(len(src.turns), up_to_turn))
+        forked = SessionRecord(
+            tenant_id=ctx.tenant_id,
+            owner_id=ctx.user_id,
+            title=f"{src.title} (分支)",
+            parent_session_id=src.session_id,
+            forked_at_turn=cut,
+            turns=[t.model_copy(deep=True) for t in src.turns[:cut]],
+        )
+        self._sessions[(ctx.tenant_id, forked.session_id)] = forked
+        return forked
+
+
+class ActiveRunRegistry:
+    """Tracks in-flight runs for dual-track Hard Abort & Interactive Steer (Ch 18)."""
+
+    def __init__(self) -> None:
+        self._cancelled: set[str] = set()
+        self._steer_queues: dict[str, list[str]] = {}
+        self._continuation_tasks: dict[str, asyncio.Task[QueryResponse]] = {}
+
+    def request_abort(self, run_id: str) -> None:
+        self._cancelled.add(run_id)
+        task = self._continuation_tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def is_aborted(self, run_id: str) -> bool:
+        return run_id in self._cancelled
+
+    def push_steer(self, run_id: str, instruction: str) -> int:
+        q = self._steer_queues.setdefault(run_id, [])
+        q.append(instruction)
+        return len(q)
+
+    def drain_steers(self, run_id: str) -> list[str]:
+        return self._steer_queues.pop(run_id, [])
+
+    def register_task(self, token: str, task: asyncio.Task[QueryResponse]) -> None:
+        self._continuation_tasks[token] = task
+
+    def get_task(self, token: str) -> asyncio.Task[QueryResponse] | None:
+        return self._continuation_tasks.get(token)
+
+    def pop_task(self, token: str) -> asyncio.Task[QueryResponse] | None:
+        return self._continuation_tasks.pop(token, None)
+
+
+class ServiceContainer:
+    """Unified dependency container shared by REST+SSE and Standard MCP Server."""
+
+    def __init__(
+        self,
+        *,
+        doc_store: DocumentStore,
+        vector_index: VectorIndex,
+        spill_store: BlobSpillStore,
+        event_store: EventStore,
+        llm: ModelProvider,
+        embedding: EmbeddingProvider,
+        reranker: RerankerProvider,
+        memory_store: PersistentMemoryStore,
+        control_plane: RuntimeControlPlane,
+        approval_manager: ApprovalManager,
+        sql_track: SafeReadOnlySQLTrack,
+        plugins: OptionalPluginRegistry,
+        default_mcp_ctx: RequestContext | None = None,
+        mcp_chunk_timeout_seconds: float = 50.0,
+    ) -> None:
+        self.doc_store = doc_store
+        self.vector_index = vector_index
+        self.spill_store = spill_store
+        self.event_store = event_store
+        self.llm = llm
+        self.embedding = embedding
+        self.reranker = reranker
+        self.memory_store = memory_store
+        self.control_plane = control_plane
+        self.approval_manager = approval_manager
+        self.sql_track = sql_track
+        self.plugins = plugins
+        self.pii_gateway = DualEndPIIGateway()
+        self.router = System1Router()
+        self.explorer = SafeDocumentExplorer(doc_store)
+        self.rerank_pipeline = SixStepRerankPipeline(reranker)
+        self.sessions = SessionStore()
+        self.active_runs = ActiveRunRegistry()
+        self.ingestion_queue = TenantIsolatedTaskQueue()
+        self.ingestion_worker = IngestionWorker(
+            queue=self.ingestion_queue,
+            parser=HybridDocumentParser(),
+            embedding=embedding,
+            doc_store=doc_store,
+            vector_index=vector_index,
+        )
+        self.harness = AgenticRAGHarness(
+            llm=llm,
+            embedding=embedding,
+            reranker=reranker,
+            doc_store=doc_store,
+            vector_index=vector_index,
+            spill_store=spill_store,
+            event_store=event_store,
+            plugins=plugins,
+            control_plane=control_plane,
+        )
+        self.default_mcp_ctx = default_mcp_ctx or RequestContext(
+            tenant_id=DEFAULT_TENANT_ID,
+            user_id="mcp_client",
+            acl_roles=frozenset({"public", "engineer", "support"}),
+        )
+        self.mcp_chunk_timeout_seconds = mcp_chunk_timeout_seconds
+        self.ready: bool = True
+        self.corpus_version: str = "v1"
+
+    @classmethod
+    async def create_local_offline(
+        cls,
+        *,
+        storage_mode: Literal["memory", "sqlite"] = "memory",
+        sqlite_path: str | Path = ":memory:",
+        initial_documents: list[Document] | None = None,
+        initial_sku_rows: list[dict[str, Any]] | None = None,
+        llm: ModelProvider | None = None,
+        mcp_chunk_timeout_seconds: float = 50.0,
+        aux_retriever: Literal["none", "graph_rag", "page_index", "wiki_hot_brain"] = "none",
+        remote_wiki_client: RemoteWikiHotBrainClient | None = None,
+        wiki_base_url: str | None = None,
+        wiki_service_token: str | None = None,
+    ) -> ServiceContainer:
+        """Build a zero-Docker, zero-API-cost container (empty by default; inject docs/rows explicitly)."""
+        doc_store: DocumentStore
+        vector_index: VectorIndex
+        event_store: EventStore
+        if storage_mode == "sqlite":
+            sq = SQLiteKnowledgeStore(sqlite_path)
+            doc_store = sq
+            vector_index = sq
+            event_store = sq
+        else:
+            mem = InMemoryKnowledgeStore()
+            doc_store = mem
+            vector_index = mem
+            event_store = InMemoryEventStore()
+
+        embedding = MockEmbeddingProvider()
+        reranker = MockRerankerProvider()
+        model = llm or MockLLMProvider()
+        control = RuntimeControlPlane()
+        sql_track = SafeReadOnlySQLTrack(seed_rows=initial_sku_rows or [])
+        aux: Any = None
+        if aux_retriever == "graph_rag":
+            aux = LightweightGraphRAGRetriever()
+        elif aux_retriever == "page_index":
+            aux = PageIndexTreeRetriever()
+        elif aux_retriever == "wiki_hot_brain":
+            aux = remote_wiki_client or RemoteWikiHotBrainClient(
+                wiki_base_url=wiki_base_url,
+                service_token=wiki_service_token,
+            )
+        plugins = OptionalPluginRegistry(
+            wiki_compiler=None,
+            graph_or_tree_retriever=aux,
+            heavy_document_parser=HybridDocumentParser(),
+            sql_track=sql_track,
+        )
+        container = cls(
+            doc_store=doc_store,
+            vector_index=vector_index,
+            spill_store=InMemoryBlobSpillStore(),
+            event_store=event_store,
+            llm=model,
+            embedding=embedding,
+            reranker=reranker,
+            memory_store=PersistentMemoryStore(":memory:"),
+            control_plane=control,
+            approval_manager=ApprovalManager(registry=PinnedKeyRegistry(), control_plane=control),
+            sql_track=sql_track,
+            plugins=plugins,
+            mcp_chunk_timeout_seconds=mcp_chunk_timeout_seconds,
+        )
+        docs_to_seed: list[Document] = list(initial_documents) if initial_documents is not None else []
+        if docs_to_seed:
+            await seed_documents(
+                doc_store=container.doc_store,
+                vector_index=container.vector_index,
+                embedding=container.embedding,
+                documents=docs_to_seed,
+            )
+            if aux is not None and not isinstance(aux, RemoteWikiHotBrainClient):
+                for doc in docs_to_seed:
+                    doc_ctx = RequestContext(
+                        tenant_id=doc.tenant_id,
+                        user_id="system_seeder",
+                        acl_roles=doc.acl_roles | {"public"},
+                    )
+                    await aux.index_document(doc_ctx, doc, chunk_markdown_document(doc))
+        return container
+
+    async def execute_query(self, ctx: RequestContext, req: QueryRequest) -> QueryResponse:
+        """Unified query execution shared by REST sync, REST SSE, and MCP `kb_ask`."""
+        self.control_plane.assert_service_available()
+        route = self.router.route(ctx, req.question, corpus_version=self.corpus_version)
+
+        # 0-Token Entity-Guarded Public FAQ Short-Circuit
+        if route.route == "faq_cache_hit" and route.matched_faq is not None:
+            await self.event_store.append(ctx.run_id, "plan_updated", {"route": "faq_cache_hit"})
+            await self.event_store.append(ctx.run_id, "completed", {"turns_used": 0, "refused": False})
+            events = await self.event_store.replay_since(ctx.run_id, 0)
+            return QueryResponse(
+                run_id=ctx.run_id,
+                answer=route.matched_faq.answer,
+                citations=list(route.matched_faq.citations),
+                refused=False,
+                route="faq_cache_hit",
+                turns_used=0,
+                cost_usd_exact="0",
+                evidence_count=len(route.matched_faq.citations),
+                events=events,
+            )
+
+        from meowrag.domain.context import bind_request_context
+
+        with bind_request_context(ctx):
+            return await self.harness.run(req)
+
+    async def shutdown(self) -> None:
+        self.ready = False
+        self.memory_store.close()
+        self.sql_track.close()
+        if isinstance(self.doc_store, SQLiteKnowledgeStore):
+            self.doc_store.close()
+
+    def build_health_payload(self) -> dict[str, Any]:
+        return {
+            "status": "ready" if self.ready else "draining",
+            "kill_switch_active": self.control_plane.kill_switch_active,
+            "shedded_tools": sorted(self.control_plane.shedded_tools),
+        }

@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meowvoice"
+version = "0.1.0"
+description = "Enterprise Universal Realtime Full-Duplex Voice & Audio/Video Service Template (WebRTC/SIP/S2S/Cascade/2026 Dual-Paradigm/HITL)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0,<3.0.0",
+    "pydantic-settings>=2.4.0,<3.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+    "cryptography>=43.0.0",
+    "meowcore",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "fastmcp>=2.0.0",
+]
+webrtc = [
+    "aiortc>=1.9.0",
+]
+production = [
+    "redis>=5.0.0",
+    "psycopg[binary]>=3.2.0",
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+    "fastmcp>=2.0.0",
+]
+
+[project.scripts]
+meowvoice = "meowvoice.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meowvoice"]
+
+[tool.uv]
+# 7-day supply chain cooldown window against newly published compromised packages
+exclude-newer = "7 days"
+
+[tool.uv.sources]
+meowcore = { path = "../MeowCore", editable = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "unit: fast offline unit tests",
+    "security: telephony signature, anti-replay, WS flood, PCI-DSS, Guardian, and mute privacy tests",
+    "engine: S2S, Cascade, Dual-Brain, Outbound Funnel, and Anti-Mute compaction tests",
+    "integration: REST, WebSocket, WebRTC, AG-UI SSE, MCP, and 6-sibling tests",
+    "eval_gate: Crawl-Walk-Run voice eval suite",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+mypy_path = "src"
+packages = ["meowvoice"]
+
+[[tool.mypy.overrides]]
+module = ["fastmcp", "fastmcp.*", "redis", "redis.*", "opentelemetry", "opentelemetry.*"]
+ignore_missing_imports = true

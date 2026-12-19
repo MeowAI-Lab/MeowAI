@@ -1,0 +1,48 @@
+# Optional production infrastructure for MeowVoice (:8030)
+# Local zero-Docker development uses built-in in-memory registries + ScriptedRealtimeVoiceModel.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: meowvoice
+      POSTGRES_PASSWORD: meowvoice_dev_change_me
+      POSTGRES_DB: meowvoice
+    ports:
+      - "5436:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meowvoice"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6383:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  meowvoice:
+    build: .
+    ports:
+      - "8030:8030"
+    environment:
+      MEOWVOICE_PROFILE: production
+      MEOWVOICE_REDIS_URL: redis://redis:6379/0
+      MEOWVOICE_DATABASE_URL: postgresql://meowvoice:meowvoice_dev_change_me@postgres:5432/meowvoice
+      MEOWVOICE_MEOWWIKI_URL: http://host.docker.internal:8020
+      MEOWVOICE_MEOWRAG_URL: http://host.docker.internal:8000
+      MEOWVOICE_MEOWGATE_URL: http://host.docker.internal:8095
+      MEOWVOICE_MEOWFLOW_URL: http://host.docker.internal:8010
+      MEOWVOICE_MEOWHARNESS_URL: http://host.docker.internal:8090
+      MEOWVOICE_MEOWCONSOLE_URL: http://host.docker.internal:3000
+      OPENBLAS_NUM_THREADS: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

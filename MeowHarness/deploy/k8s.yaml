@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowharness
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowharness
+  template:
+    metadata:
+      labels:
+        app: meowharness
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: meowharness
+          image: meowharness:0.1.0
+          ports:
+            - containerPort: 8020
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: meowharness-concurrency-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: meowharness
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: meowharness_inflight_sessions
+        target:
+          type: AverageValue
+          averageValue: "8"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meowharness-zero-trust
+spec:
+  podSelector:
+    matchLabels:
+      app: meowharness
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.96.0.10/32
+      ports:
+        - protocol: UDP
+          port: 53

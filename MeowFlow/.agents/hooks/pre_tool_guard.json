@@ -1,0 +1,40 @@
+{
+  "version": "1.0",
+  "description": "Default fail-closed pre-tool guard rules enforced on both run and resume_approval",
+  "default_unknown_tier": "L2_HIGH_RISK_WRITE",
+  "non_interactive_ask_policy": "deny",
+  "rules": [
+    {
+      "id": "deny-destructive-shell",
+      "action": "deny",
+      "bypass_immune": true,
+      "command_patterns": [
+        "(?i)(?:^|[;&|()\\n])\\s*(?:rm\\s+-rf\\s+/|sudo\\b|mkfs\\b|dd\\s+if=)"
+      ],
+      "reason": "L3 destructive shell commands are unconditionally blocked"
+    },
+    {
+      "id": "deny-protected-paths",
+      "action": "deny",
+      "bypass_immune": true,
+      "protected_path_globs": [
+        ".env",
+        ".env.*",
+        "**/.git/**",
+        "**/*.pem",
+        "**/id_rsa*"
+      ],
+      "reason": "Protected credential and repository metadata paths cannot be modified or exfiltrated"
+    },
+    {
+      "id": "ask-l2-pricing-and-commit",
+      "action": "ask",
+      "tool_names": [
+        "approve_project_discount",
+        "commit_project_order",
+        "issue_refund"
+      ],
+      "reason": "L2 high-risk business mutations require dual-authority approval and idempotency_key"
+    }
+  ]
+}

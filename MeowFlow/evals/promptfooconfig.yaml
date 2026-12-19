@@ -1,0 +1,14 @@
+description: MeowFlow L1-L3 Offline Regression & Security Promptfoo Template
+prompts:
+  - "Evaluate workflow proposal for {{request_id}} under tenant policy."
+providers:
+  - id: exec:uv run meowflow info
+tests:
+  - description: "Template CLI architecture check emits valid pure_template metadata"
+    vars:
+      request_id: "req_001"
+    assert:
+      - type: contains
+        value: '"mode": "pure_template"'
+      - type: not-contains
+        value: "[UNVERIFIED_CITATION_STRIPPED]"

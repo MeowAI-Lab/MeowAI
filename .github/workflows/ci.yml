@@ -1,0 +1,80 @@
+name: MeowAI 9-Repo Enterprise CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: meowai-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  purity-gate:
+    name: Strict Zero-Example & Zero-Domain-Leak Purity Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run zero-example purity gate
+        run: python3 scripts/check_domain_purity.py
+
+  python-suite:
+    name: Python CI (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: MeowCore
+            extras: "--extra dev"
+          - repo: MeowRAG
+            extras: "--extra dev --extra server --extra security"
+          - repo: MeowWiki
+            extras: "--extra dev --extra server --extra security"
+          - repo: MeowFlow
+            extras: "--extra dev --extra server --extra security"
+          - repo: MeowHarness
+            extras: "--extra dev --extra server --extra security"
+          - repo: MeowGate
+            extras: "--extra dev --extra server --extra security"
+          - repo: MeowVoice
+            extras: "--extra dev"
+          - repo: MeowHub
+            extras: "--extra dev"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        working-directory: ${{ matrix.repo }}
+        run: uv sync ${{ matrix.extras }}
+      - name: Lint (ruff)
+        working-directory: ${{ matrix.repo }}
+        run: uv run ruff check src tests
+      - name: Typecheck (mypy --strict)
+        working-directory: ${{ matrix.repo }}
+        run: uv run mypy src
+      - name: Test (pytest)
+        working-directory: ${{ matrix.repo }}
+        run: uv run pytest
+
+  meowconsole-and-golden-parity:
+    name: TypeScript CI & MeowCore Golden Parity (MeowConsole)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: MeowConsole/package-lock.json
+      - name: Install dependencies
+        working-directory: MeowConsole
+        run: npm ci || npm install
+      - name: Run full MeowConsole CI (tsc + eslint + vitest + golden parity + next build)
+        working-directory: MeowConsole
+        run: npm run ci

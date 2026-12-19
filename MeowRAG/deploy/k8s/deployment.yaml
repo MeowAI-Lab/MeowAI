@@ -1,0 +1,116 @@
+# MeowRAG Kubernetes Production Manifest: Deployment + Concurrency HPA + Zero-Trust NetworkPolicy
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meowrag-api
+  labels:
+    app: meowrag-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: meowrag-api
+  template:
+    metadata:
+      labels:
+        app: meowrag-api
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: meowrag-api
+          image: ghcr.io/your-org/meowrag:0.1.0 # Pin immutable tag/digest; NEVER use :latest
+          args: ["serve", "0.0.0.0", "8000"]
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: MEOWRAG_ENV
+              value: "production"
+            - name: MEOWRAG_STORAGE_MODE
+              value: "postgres-redis-minio"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          lifecycle:
+            preStop:
+              exec:
+                # Allow load balancer to drain /readyz before SIGTERM completes in-flight SSE streams
+                command: ["sh", "-c", "sleep 10"]
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+---
+# Scale on in-flight SSE concurrency / Redis Stream queue depth — NOT CPU utilization (Ch 20)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: meowrag-api-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: meowrag-api
+  minReplicas: 2
+  maxReplicas: 12
+  metrics:
+    - type: Pods
+      pods:
+        metric:
+          name: meowrag_inflight_sse_connections
+        target:
+          type: AverageValue
+          averageValue: "40"
+---
+# Zero-Trust NetworkPolicy: egress restricted strictly to PG16, Redis 8, MinIO, DNS, and Egress Model Gateway
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: meowrag-api-egress-restrict
+spec:
+  podSelector:
+    matchLabels:
+      app: meowrag-api
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              tier: data-plane
+      ports:
+        - protocol: TCP
+          port: 5432  # PostgreSQL 16
+        - protocol: TCP
+          port: 6379  # Redis 8
+        - protocol: TCP
+          port: 9000  # MinIO
+    - to:
+        - podSelector:
+            matchLabels:
+              app: egress-model-gateway
+      ports:
+        - protocol: TCP
+          port: 443

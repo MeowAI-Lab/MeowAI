@@ -1,0 +1,31 @@
+name: MeowWiki Dual-Job CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify_offline:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --extra dev --extra security --extra server
+      - run: uv run ruff check src tests
+      - run: uv run mypy src
+      - run: uv run pytest -v -m "unit or security or integration or contract"
+
+  wiki_kpi_gate:
+    runs-on: ubuntu-latest
+    needs: verify_offline
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --extra dev --extra security --extra server
+      - run: uv run pytest -v -m regression
+      - run: uv run meowwiki info

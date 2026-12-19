@@ -1,0 +1,16 @@
+description: "MeowGate System-1 Offline Template Evaluation Config"
+
+prompts:
+  - "Classify enterprise ticket strictly into JSON (evidence before label): {{ticket}}"
+
+providers:
+  - id: exec:uv run meowgate info
+    label: meowgate-local-cli
+
+tests:
+  - description: "Pure template CLI reports pure_template metadata"
+    vars:
+      ticket: "policy lookup"
+    assert:
+      - type: contains
+        value: '"mode": "pure_template"'
