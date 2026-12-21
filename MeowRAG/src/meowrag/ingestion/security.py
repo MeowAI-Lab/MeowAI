@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import io
-import ipaddress
 import re
 import socket
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from urllib.parse import urlparse
+
+from meowcore.security import (
+    SsrfBlockedError,
+)
+from meowcore.security import (
+    is_forbidden_ip as _core_is_forbidden_ip,
+)
+from meowcore.security import (
+    validate_url_ssrf as _core_validate_url_ssrf,
+)
 
 from meowrag.domain.errors import MeowRAGError
 
@@ -34,15 +42,8 @@ class PinnedURLTarget:
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
-    ip = ipaddress.ip_address(ip_str)
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    bad, _ = _core_is_forbidden_ip(ip_str)
+    return bad
 
 
 def _default_dns_resolver(hostname: str, port: int) -> list[str]:
@@ -61,43 +62,17 @@ def validate_url_ssrf(
     allowed_hosts: set[str] | None = None,
     resolver: Callable[[str, int], list[str]] = _default_dns_resolver,
 ) -> PinnedURLTarget:
-    """Validate URL against SSRF and return DNS-pinned public IP.
-
-    Blocks non-http(s) schemes, embedded credentials, private/loopback/link-local
-    (e.g. 169.254.169.254 metadata) IPv4/IPv6 addresses, and DNS-rebinding drift
-    by requiring downstream HTTP clients to connect directly to `pinned_ip`.
-    """
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise IngestionSecurityError(f"Unsupported URL scheme: {parsed.scheme!r}")
-    if parsed.username or parsed.password:
-        raise IngestionSecurityError("Credentials in URL are forbidden.")
-    hostname = (parsed.hostname or "").strip().lower()
-    if not hostname:
-        raise IngestionSecurityError("URL hostname is empty.")
-    if allowed_hosts is not None and hostname not in allowed_hosts:
-        raise IngestionSecurityError(f"Hostname {hostname!r} not in SSRF allowlist.")
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-
-    # Check literal IP first
+    """Validate URL against SSRF via unified `meowcore.security.validate_url_ssrf`."""
     try:
-        ipaddress.ip_address(hostname)
-        resolved_ips = [hostname]
-    except ValueError:
-        try:
-            resolved_ips = resolver(hostname, port)
-        except Exception as exc:
-            raise IngestionSecurityError(f"DNS resolution failed for {hostname!r}.") from exc
-
-    if not resolved_ips:
-        raise IngestionSecurityError(f"No IP addresses resolved for {hostname!r}.")
-
-    for ip_str in resolved_ips:
-        if _is_forbidden_ip(ip_str):
-            raise IngestionSecurityError(f"SSRF blocked: {hostname!r} resolves to forbidden IP {ip_str}.")
-
-    return PinnedURLTarget(url=url, hostname=hostname, port=port, pinned_ip=resolved_ips[0])
+        pinned = _core_validate_url_ssrf(url, allowed_hosts=allowed_hosts, resolver=resolver)
+    except SsrfBlockedError as exc:
+        raise IngestionSecurityError(str(exc)) from exc
+    return PinnedURLTarget(
+        url=url,
+        hostname=pinned.hostname,
+        port=pinned.port,
+        pinned_ip=pinned.pinned_ip,
+    )
 
 
 def safe_extract_zip_bytes(

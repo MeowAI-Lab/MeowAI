@@ -16,6 +16,9 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from meowcore.security import PII_PATTERNS as _PII_PATTERNS
+from meowcore.security import strip_invisible_unicode
+
 from meowrag.domain.errors import MeowRAGError
 
 
@@ -28,15 +31,6 @@ class PIIRedactionFailedError(MeowRAGError):
             safe_public_message="Security redaction check failed; request cannot proceed.",
         )
 
-
-# Ordered specific -> general regexes for PRC & enterprise secrets/PII
-_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("SECRET", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{16,})\b")),
-    ("IDCARD", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")),
-    ("PHONE", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
-    ("BANKCARD", re.compile(r"(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)")),
-    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-)
 
 CustomNERHook = Callable[[str], Awaitable[str]]
 
@@ -76,7 +70,7 @@ class DualEndPIIGateway:
                 counters[tag] = max(counters.get(tag, 0), 1)
 
             count = 0
-            out = text
+            out = strip_invisible_unicode(text)
             for label, pattern in _PII_PATTERNS:
                 def _replace(match: re.Match[str], lbl: str = label) -> str:
                     nonlocal count
@@ -106,7 +100,7 @@ class DualEndPIIGateway:
         """Irreversible masking for human reviewer / support UI (prevents operator PII exposure)."""
         try:
             count = 0
-            out = text
+            out = strip_invisible_unicode(text)
             for label, pattern in _PII_PATTERNS:
                 def _mask(match: re.Match[str], lbl: str = label) -> str:
                     nonlocal count

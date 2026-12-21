@@ -34,6 +34,8 @@ node_modules/
 .next/
 out/
 coverage/
+test-results/
+playwright-report/
 *.tsbuildinfo
 
 # Local SQLite / Ephemeral Dev Stores

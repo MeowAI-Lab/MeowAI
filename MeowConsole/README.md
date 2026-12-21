@@ -4,6 +4,15 @@
 
 基于 **Next.js 15（App Router + 无状态 BFF）+ React 19 + TypeScript Strict + Tailwind CSS v4**，通过 **AG-UI 1.0 / Vercel `UIMessageStream` v2 统一协议适配层**，让一套纯净零示例前端外壳 80%+ 代码复用并无缝切换对接 `MeowRAG`（`:8000`）、`MeowWiki`（`:8020`）、`MeowFlow`（`:8010`）、`MeowHarness`（`:8090`）、`MeowGate`（`:8095`）、`MeowVoice`（`:8030`）与 `MeowHub`（`:8040`）。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 默认禁用的开发切角路由、同租户 `ownerId` 会话隔离、零 `dangerouslySetInnerHTML` 安全渲染、Playwright 纯模板 E2E | `Production-Ready` | 覆盖外链防泄密、XSS/Mermaid 拦截、RBAC 与身份隔离。 |
+| 真实两步 SSE 消费与断流报错、真实多后端 HITL 审批回传（含 EMILIA 失败对账）、7 后端并行 Kill Switch 广播 | `Production-Ready` | 与后端真实协议闭环，杜绝假成功与伪造终态。 |
+| Node SQLite/内存事件日志与本地会话状态存储 | `Local-Reference` | 零外部依赖单实例可跑。 |
+| 企业 OIDC/SSO 登录、分布式 Redis/Postgres 多副本会话与 SSE 扇出 | `Extension-Hook` | 按多副本生产部署需求对接外部 IdP 与共享存储。 |
+
 ## 核心能力
 
 - **无状态零信任 BFF 与 5 后端归一**：`HttpOnly` 会话 Cookie + CSRF + Origin 防护、零前端密钥、零 Token Passthrough（按目标后端独立签发 RFC 8707 `aud` 短时凭证）、Pre-Stream 401/403/429/503 真实状态码门禁。

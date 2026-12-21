@@ -25,8 +25,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Start REST + SSE/JSONL + A2A + Stateless MCP server.")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8095)
+    p_serve.add_argument("--sqlite-path", default=None, help="Disk SQLite WAL persistence path")
 
-    sub.add_parser("mcp-stdio", help="Run Stateless MCP server over stdio (zero stdout log pollution).")
+    p_mcp = sub.add_parser("mcp-stdio", help="Run Stateless MCP server over stdio (zero stdout log pollution).")
+    p_mcp.add_argument("--sqlite-path", default=None)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -55,15 +57,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "serve":
+        import os
+
         import uvicorn
 
-        uvicorn.run(create_app(), host=args.host, port=args.port)
+        db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
+        uvicorn.run(create_app(build_default_sidecar(sqlite_path=db_path)), host=args.host, port=args.port)
         return 0
 
     if args.cmd == "mcp-stdio":
+        import os
+
         # CRITICAL INVARIANT: zero stdout pollution in stdio mode!
         print("Starting MeowGate Stateless MCP stdio server...", file=sys.stderr)
-        mcp = create_stateless_mcp_server(build_default_sidecar())
+        db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
+        mcp = create_stateless_mcp_server(build_default_sidecar(sqlite_path=db_path))
         mcp.run(transport="stdio")
         return 0
 

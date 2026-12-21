@@ -95,28 +95,80 @@ def test_fastapi_rest_sse_webrtc_ws_telephony_and_kill_switch_e2e() -> None:
             with pytest.raises(WebSocketDisconnect):
                 ws_bad.receive_json()
 
-        # 7. Twilio Webhook signature check (403 unsigned vs 200 valid HMAC returning TwiML)
-        unsigned = client.post("/v1/telephony/twilio/webhook", json={"CallSid": "CA99"})
+        # 7. Twilio Webhook signature check (real form-urlencoded + ephemeral stream_token without leaking master token!)
+        unsigned = client.post("/v1/telephony/twilio/webhook", data={"CallSid": "CA99"})
         assert unsigned.status_code == 403
         url = "http://testserver/v1/telephony/twilio/webhook"
-        params = {"CallSid": "CA99"}
+        params = {"CallSid": "CA99", "From": "+15551234567"}
         sig = base64.b64encode(
-            hmac.new(b"test-twilio-token", (url + "CallSidCA99").encode(), hashlib.sha1).digest()
+            hmac.new(
+                b"test-twilio-token",
+                (url + "CallSidCA99From+15551234567").encode(),
+                hashlib.sha1,
+            ).digest()
         ).decode()
         signed = client.post(
             "/v1/telephony/twilio/webhook",
-            json=params,
+            data=params,
             headers={"X-Twilio-Signature": sig},
         )
         assert signed.status_code == 200
         assert '<Parameter name="stream_token"' in signed.text
+        # W0-08: TwiML must NEVER leak master auth_bearer_token!
+        assert settings.auth_bearer_token not in signed.text
+        import re as _re
+        tok_match = _re.search(r'<Parameter name="stream_token" value="([^"]+)"', signed.text)
+        sid_match = _re.search(r'<Parameter name="session_id" value="([^"]+)"', signed.text)
+        assert tok_match and sid_match
+        ephemeral_tok, inbound_sid = tok_match.group(1), sid_match.group(1)
+        assert ephemeral_tok.startswith("vst1.")
+        # Ephemeral token works ONLY for its bound inbound_sid, rejected on another sid
+        with client.websocket_connect(
+            f"/v1/voice/ws/{inbound_sid}",
+            headers={"Authorization": f"Bearer {ephemeral_tok}"},
+        ) as ws_ephem:
+            ws_ephem.send_json({"type": "client.ping"})
+            assert ws_ephem.receive_json()["type"] == "server.pong"
+        with (
+            client.websocket_connect(
+                f"/v1/voice/ws/{sid}",
+                headers={"Authorization": f"Bearer {ephemeral_tok}"},
+            ) as ws_wrong_sid,
+            pytest.raises(WebSocketDisconnect),
+        ):
+            ws_wrong_sid.receive_json()
 
-        # 8. Kill Switch & Eval endpoint
-        ks = client.post("/v1/admin/kill-switch", json={"level": "global_kill", "reason": "drill"})
+        # 8. Kill Switch (W0-02 admin auth + W0-10 fail-closed unknown level) & Eval endpoint
+        assert client.post("/v1/admin/kill-switch", json={"level": "global_kill"}).status_code == 401
+        assert (
+            client.post(
+                "/v1/admin/kill-switch",
+                json={"level": "global_kill"},
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 403
+        )
+        admin_hdr = {"Authorization": f"Bearer {settings.admin_bearer_token}"}
+        ks = client.post(
+            "/v1/admin/kill-switch",
+            json={"level": "global_kill", "reason": "drill"},
+            headers=admin_hdr,
+        )
         assert ks.status_code == 200 and ks.json()["allow_inbound_ai_voice"] is False
+        # W0-10: unknown level MUST return 422 and NOT reset global_kill to normal!
+        bad_ks = client.post(
+            "/v1/admin/kill-switch",
+            json={"level": "emergency_typo"},
+            headers=admin_hdr,
+        )
+        assert bad_ks.status_code == 422
         blocked_new = client.post("/v1/sessions", json={"direction": "webrtc"})
         assert blocked_new.status_code == 503
-        client.post("/v1/admin/kill-switch", json={"level": "normal", "reason": "restore"})
+        client.post(
+            "/v1/admin/kill-switch",
+            json={"level": "normal", "reason": "restore"},
+            headers=admin_hdr,
+        )
 
         ev = client.post("/v1/eval/run", json={"runs_per_case": 1})
         assert ev.status_code == 200 and ev.json()["all_passed"] is True

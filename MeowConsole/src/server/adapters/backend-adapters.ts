@@ -161,6 +161,77 @@ export function buildNormalizedStartRequest(params: {
   }
 }
 
+/** Build exact Step-2 SSE stream URL for two-step backends (`twoStepStream: true`). */
+export function buildNormalizedStreamUrl(
+  backend: Exclude<BackendKind, "agui_external">,
+  remoteRunId: string,
+  explicitStreamPath?: string,
+): string {
+  const reg = getBackendRegistry()[backend];
+  if (explicitStreamPath) {
+    if (explicitStreamPath.startsWith("http://") || explicitStreamPath.startsWith("https://")) {
+      return explicitStreamPath;
+    }
+    return `${reg.baseUrl}${explicitStreamPath.startsWith("/") ? "" : "/"}${explicitStreamPath}`;
+  }
+  if (backend === "meowrag") return `${reg.baseUrl}/v1/runs/${remoteRunId}/events`;
+  if (backend === "meowflow" || backend === "meowharness") {
+    return `${reg.baseUrl}/v1/runs/${remoteRunId}/stream`;
+  }
+  if (backend === "meowvoice" || backend === "meowhub") {
+    return `${reg.baseUrl}/v1/sessions/${remoteRunId}/stream`;
+  }
+  return `${reg.baseUrl}/v1/runs/${remoteRunId}/stream`;
+}
+
+/** Build exact HITL approval resume/approve request for the originating sibling backend. */
+export function buildNormalizedApprovalResumeRequest(params: {
+  readonly backend: string;
+  readonly remoteRunId: string;
+  readonly ticketId: string;
+  readonly decision: "approved" | "rejected";
+  readonly hmacChallenge: string;
+  readonly reason: string;
+  readonly expectedPlanHash?: string;
+}): { readonly backend: RealBackendKind; readonly url: string; readonly body: Record<string, unknown> } | null {
+  const reg = getBackendRegistry();
+  if (params.backend === "meowflow") {
+    return {
+      backend: "meowflow",
+      url: `${reg.meowflow.baseUrl}/v1/runs/${params.remoteRunId}/resume`,
+      body: {
+        ticket_id: params.ticketId,
+        decision: params.decision,
+        reason: params.reason,
+      },
+    };
+  }
+  if (params.backend === "meowvoice") {
+    return {
+      backend: "meowvoice",
+      url: `${reg.meowvoice.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
+      body: {
+        ticket_id: params.ticketId,
+        decision: params.decision,
+        hmac_challenge: params.hmacChallenge,
+        expected_plan_hash: params.expectedPlanHash,
+      },
+    };
+  }
+  if (params.backend === "meowhub") {
+    return {
+      backend: "meowhub",
+      url: `${reg.meowhub.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
+      body: {
+        ticket_id: params.ticketId,
+        decision: params.decision,
+        hmac_signature: params.hmacChallenge,
+      },
+    };
+  }
+  return null;
+}
+
 /** Build exact Abort URL (normalizes MeowRAG `/cancel` vs MeowFlow/MeowHarness `/abort`). */
 export function buildNormalizedAbortUrl(
   backend: Exclude<BackendKind, "agui_external">,
@@ -228,6 +299,7 @@ export function normalizeBackendSseFrame(params: {
       return { type: "citation_ready", payload };
     case "approval_requested":
     case "approval_required":
+    case "interrupt_required":
       return { type: "approval_required", payload };
     case "steer":
     case "steer_accepted":
@@ -255,7 +327,66 @@ export interface BackendHealthStatus {
   readonly details?: Record<string, unknown>;
 }
 
-/** Probe all 5 real backends cleanly with bounded 1.2s timeout (never hangs Ops UI). */
+export interface BackendBroadcastResult {
+  readonly kind: RealBackendKind;
+  readonly url: string;
+  readonly ok: boolean;
+  readonly status: number;
+  readonly error?: string;
+}
+
+/** W1-10: Broadcast 3-level Kill Switch across all 7 sibling backends and report per-service ack status. */
+export async function broadcastKillSwitchToBackends(
+  principal: SessionPrincipal,
+  traceparent: string,
+  level: KillSwitchLevel,
+  reason: string,
+): Promise<BackendBroadcastResult[]> {
+  const registry = Object.values(getBackendRegistry()).filter((c) => c.supportsKillSwitch);
+  return Promise.all(
+    registry.map(async (cfg): Promise<BackendBroadcastResult> => {
+      const req = buildNormalizedKillSwitchRequest(cfg.kind, level, reason);
+      if (!req) {
+        return { kind: cfg.kind, url: "", ok: false, status: 0, error: "NOT_SUPPORTED" };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1500);
+      try {
+        const res = await fetch(req.url, {
+          method: "POST",
+          headers: {
+            ...buildBackendAuthHeaders(cfg.kind, principal, traceparent),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(req.body),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        if (!res.ok) {
+          return {
+            kind: cfg.kind,
+            url: req.url,
+            ok: false,
+            status: res.status,
+            error: `HTTP_${res.status}`,
+          };
+        }
+        return { kind: cfg.kind, url: req.url, ok: true, status: res.status };
+      } catch (err) {
+        clearTimeout(timer);
+        return {
+          kind: cfg.kind,
+          url: req.url,
+          ok: false,
+          status: 0,
+          error: err instanceof Error ? err.message : "CONNECTION_FAILED",
+        };
+      }
+    }),
+  );
+}
+
+/** Probe all 7 real backends cleanly with bounded 1.2s timeout (never hangs Ops UI). */
 export async function probeAllBackendsHealth(
   principal: SessionPrincipal,
   traceparent: string,

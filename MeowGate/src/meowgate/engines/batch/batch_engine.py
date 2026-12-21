@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import os
+import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -247,11 +248,64 @@ class DualTrackBatchEngine:
         journal_root: Path,
         offline_providers: dict[ProviderName, ProviderBatchProtocol] | None = None,
         max_concurrency: int = 8,
+        sqlite_path: str | Path | None = None,
     ) -> None:
         self._journal_root = journal_root.resolve()
         self._journal_root.mkdir(parents=True, exist_ok=True)
         self._offline = dict(offline_providers or {})
         self.max_concurrency = max(1, max_concurrency)
+        self._db: sqlite3.Connection | None = None
+        if sqlite_path is not None:
+            path_str = str(sqlite_path)
+            if path_str != ":memory:":
+                Path(path_str).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(path_str, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            if path_str != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS offline_batch_jobs (
+                    provider TEXT NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    results_json TEXT NOT NULL,
+                    PRIMARY KEY (provider, batch_id)
+                );
+                """
+            )
+            conn.commit()
+            self._db = conn
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def _save_offline_batch(
+        self,
+        provider: ProviderName,
+        record: BatchJobRecord,
+        results: list[BatchItemResult],
+    ) -> None:
+        if self._db is None:
+            return
+        self._db.execute(
+            """
+            INSERT INTO offline_batch_jobs(provider, batch_id, record_json, results_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(provider, batch_id) DO UPDATE SET
+                record_json = excluded.record_json,
+                results_json = excluded.results_json
+            """,
+            (
+                provider.value,
+                record.batch_id,
+                record.model_dump_json(),
+                json.dumps([r.model_dump(mode="json") for r in results], ensure_ascii=False),
+            ),
+        )
+        self._db.commit()
 
     async def run_online_batch(
         self,
@@ -424,19 +478,50 @@ class DualTrackBatchEngine:
                 f"No offline Batch API provider registered for '{provider.value}'.",
                 error_code="UNREGISTERED_BATCH_PROVIDER",
             )
-        return await adapter.start_batch(
+        rec = await adapter.start_batch(
             batch_id=batch_id,
             model=model,
             items=items,
             system_prompt=system_prompt,
             json_schema=json_schema,
         )
+        if self._db is not None:
+            try:
+                res_items = await adapter.get_batch_results(batch_id)
+            except KeyError:
+                res_items = []
+            self._save_offline_batch(provider, rec, res_items)
+        return rec
 
     async def get_offline_batch_status(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
-        return await self._offline[provider].get_batch_status(batch_id)
+        try:
+            return await self._offline[provider].get_batch_status(batch_id)
+        except KeyError:
+            if self._db is not None:
+                row = self._db.execute(
+                    "SELECT record_json FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
+                    (provider.value, batch_id),
+                ).fetchone()
+                if row is not None:
+                    return BatchJobRecord.model_validate_json(str(row["record_json"]))
+            raise
 
     async def get_offline_batch_results(self, *, provider: ProviderName, batch_id: str) -> list[BatchItemResult]:
-        return await self._offline[provider].get_batch_results(batch_id)
+        try:
+            return await self._offline[provider].get_batch_results(batch_id)
+        except KeyError:
+            if self._db is not None:
+                row = self._db.execute(
+                    "SELECT results_json FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
+                    (provider.value, batch_id),
+                ).fetchone()
+                if row is not None:
+                    raw = json.loads(str(row["results_json"]))
+                    return [BatchItemResult.model_validate(item) for item in raw]
+            raise
 
     async def cancel_offline_batch(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
-        return await self._offline[provider].cancel_batch(batch_id)
+        rec = await self._offline[provider].cancel_batch(batch_id)
+        if self._db is not None:
+            self._save_offline_batch(provider, rec, [])
+        return rec

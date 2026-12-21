@@ -2,15 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import os
+import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
+from meowcore.adapters import (
+    OpenAICompatibleChatAdapter,
+    OpenAICompatibleConfig,
+    resolve_llm_provider_mode,
+)
+from meowcore.crypto import sha256_jcs_hex
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowflow.domain.errors import PolicyDeniedError
-from meowflow.domain.models import Message, Principal, RunEvent
+from meowflow.domain.models import ApprovalDecisionType, Message, Principal, RunEvent
 from meowflow.domain.ports import DeterministicEnv
+from meowflow.graph.durable.sqlite_journal import SQLiteCheckpointer
+from meowflow.graph.engine import (
+    END,
+    START,
+    CompiledGraph,
+    NodeContext,
+    StateGraph,
+)
+from meowflow.graph.hitl import InterruptSignal, ResumeCommand
+from meowflow.graph.state import LastValue, StateSchema, Topic
 from meowflow.harness.capabilities.policy_and_authz import KillSwitchLevel, RuntimeControlPlane
 
 
@@ -34,6 +54,9 @@ class RunStateRecord(BaseModel):
     status: Literal["running", "completed", "aborted", "interrupted", "failed"] = "running"
     answer: str = ""
     steers: list[str] = Field(default_factory=list)
+    checkpoint_id: str | None = None
+    pending_interrupt: dict[str, Any] | None = None
+    executed_nodes: list[str] = Field(default_factory=list)
 
 
 class A2ATaskRecord(BaseModel):
@@ -95,6 +118,8 @@ class MeowFlowService:
         env: DeterministicEnv | None = None,
         control_plane: RuntimeControlPlane | None = None,
         oauth_config: OAuthResourceConfig | None = None,
+        workflow_graph: CompiledGraph | None = None,
+        sqlite_path: str | Path | None = None,
     ) -> None:
         self.env = env or DeterministicEnv.deterministic(namespace="svc")
         self.control_plane = control_plane or RuntimeControlPlane()
@@ -123,10 +148,200 @@ class MeowFlowService:
                 },
             }
         )
+        env_db = os.environ.get("MEOWFLOW_SQLITE_PATH", "").strip()
+        resolved_db = sqlite_path if sqlite_path is not None else (env_db or None)
+        self._sqlite_path: str | None = str(resolved_db) if resolved_db is not None else None
+        self._db: sqlite3.Connection | None = None
+        self._checkpointer: SQLiteCheckpointer | None = None
         self._sessions: dict[str, SessionRecord] = {}
         self._runs: dict[str, RunStateRecord] = {}
         self._run_events: dict[str, list[RunEvent]] = {}
         self._a2a_tasks: dict[str, A2ATaskRecord] = {}
+        if self._sqlite_path is not None:
+            self._init_sqlite(self._sqlite_path)
+        self._workflow_graph: CompiledGraph = workflow_graph or self._build_reference_workflow_graph()
+
+    def _init_sqlite(self, db_path: str) -> None:
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        if db_path != ":memory:":
+            conn.execute("PRAGMA journal_mode = WAL;")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS svc_sessions (
+                session_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS svc_runs (
+                run_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS svc_run_events (
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS svc_a2a_tasks (
+                task_id TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+        self._db = conn
+        self._checkpointer = SQLiteCheckpointer(db_path, clock=self.env.clock)
+        for row in conn.execute("SELECT payload FROM svc_sessions").fetchall():
+            sess = SessionRecord.model_validate_json(str(row["payload"]))
+            self._sessions[sess.session_id] = sess
+        for row in conn.execute("SELECT payload FROM svc_runs").fetchall():
+            run = RunStateRecord.model_validate_json(str(row["payload"]))
+            self._runs[run.run_id] = run
+        for row in conn.execute("SELECT run_id, payload FROM svc_run_events ORDER BY run_id, seq ASC").fetchall():
+            ev = RunEvent.model_validate_json(str(row["payload"]))
+            self._run_events.setdefault(str(row["run_id"]), []).append(ev)
+        for row in conn.execute("SELECT payload FROM svc_a2a_tasks").fetchall():
+            task = A2ATaskRecord.model_validate_json(str(row["payload"]))
+            self._a2a_tasks[task.task_id] = task
+
+    def _next_unique_id(self, prefix: str, existing: dict[str, Any]) -> str:
+        candidate = self.env.id_gen.next_id(prefix)
+        while candidate in existing:
+            candidate = self.env.id_gen.next_id(prefix)
+        return candidate
+
+    def _save_session(self, sess: SessionRecord) -> None:
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT INTO svc_sessions(session_id, payload) VALUES (?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
+            (sess.session_id, sess.model_dump_json()),
+        )
+        self._db.commit()
+
+    def _delete_session_row(self, session_id: str) -> None:
+        if self._db is None:
+            return
+        self._db.execute("DELETE FROM svc_sessions WHERE session_id = ?", (session_id,))
+        self._db.commit()
+
+    def _save_run(self, rec: RunStateRecord) -> None:
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT INTO svc_runs(run_id, payload) VALUES (?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
+            (rec.run_id, rec.model_dump_json()),
+        )
+        self._db.commit()
+
+    def _save_event(self, evt: RunEvent) -> None:
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT OR REPLACE INTO svc_run_events(run_id, seq, payload) VALUES (?, ?, ?)",
+            (evt.run_id, evt.seq, evt.model_dump_json()),
+        )
+        self._db.commit()
+
+    def _save_a2a(self, task: A2ATaskRecord) -> None:
+        if self._db is None:
+            return
+        self._db.execute(
+            "INSERT INTO svc_a2a_tasks(task_id, payload) VALUES (?, ?) "
+            "ON CONFLICT(task_id) DO UPDATE SET payload = excluded.payload",
+            (task.task_id, task.model_dump_json()),
+        )
+        self._db.commit()
+
+    def close(self) -> None:
+        if self._checkpointer is not None:
+            self._checkpointer.close()
+            self._checkpointer = None
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def _build_reference_workflow_graph(self) -> CompiledGraph:
+        """Build a domain-neutral durable StateGraph (intake -> approval_gate? -> execute -> finalize)."""
+        schema = StateSchema(
+            [
+                LastValue("query", ""),
+                LastValue("tenant_id", "tenant_default"),
+                LastValue("requires_approval", False),
+                LastValue("approval_decision", "auto"),
+                LastValue("answer", ""),
+                Topic("trace", accumulate=True),
+            ]
+        )
+
+        async def _intake(state: dict[str, Any], _ctx: NodeContext) -> dict[str, Any]:
+            q = str(state.get("query", ""))
+            lower = q.lower()
+            needs_hitl = any(
+                k in lower for k in ("approve", "approval", "requires_approval", "需要审批", "发起审批")
+            )
+            return {
+                "requires_approval": needs_hitl,
+                "trace": ["intake"],
+            }
+
+        def _route_after_intake(state: dict[str, Any]) -> str:
+            return "approval_gate" if state.get("requires_approval") else "execute"
+
+        async def _approval_gate(state: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
+            if ctx.resume_command is None:
+                payload = {
+                    "action": "workflow_high_risk_commit",
+                    "query": state.get("query", ""),
+                    "tenant_id": state.get("tenant_id", ""),
+                }
+                raise InterruptSignal(
+                    ticket_id=self.env.id_gen.next_id("tkt"),
+                    action_digest=sha256_jcs_hex(payload),
+                    payload=payload,
+                )
+            decision = str(ctx.resume_command.decision.value)
+            return {
+                "approval_decision": decision,
+                "trace": [f"approval_gate:{decision}"],
+            }
+
+        async def _execute(state: dict[str, Any], _ctx: NodeContext) -> dict[str, Any]:
+            decision = str(state.get("approval_decision", "auto"))
+            query = str(state.get("query", ""))
+            tenant = str(state.get("tenant_id", "tenant_default"))
+            if decision in ("reject", "rejected"):
+                return {
+                    "answer": f"Workflow execution halted: approval rejected for tenant '{tenant}'.",
+                    "trace": ["execute:rejected"],
+                }
+            if resolve_llm_provider_mode() == "openai_compat":
+                adapter = OpenAICompatibleChatAdapter(OpenAICompatibleConfig.from_env())
+                res = await adapter.complete(
+                    messages=[
+                        {"role": "system", "content": "You are a concise enterprise workflow assistant."},
+                        {"role": "user", "content": query},
+                    ]
+                )
+                return {"answer": res.content, "trace": ["execute:openai_compat"]}
+            return {
+                "answer": f"Workflow completed ({decision}) for tenant '{tenant}': {query}",
+                "trace": ["execute:local"],
+            }
+
+        g = StateGraph(schema)
+        g.add_node("intake", _intake)
+        g.add_node("approval_gate", _approval_gate)
+        g.add_node("execute", _execute)
+        g.add_edge(START, "intake")
+        g.add_conditional_edges("intake", _route_after_intake)
+        g.add_edge("approval_gate", "execute")
+        g.add_edge("execute", END)
+        return g.compile(env=self.env, runtime=self._checkpointer)
 
     def _append_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:
         bucket = self._run_events.setdefault(run_id, [])
@@ -138,6 +353,7 @@ class MeowFlowService:
             payload=payload,
         )
         bucket.append(evt)
+        self._save_event(evt)
         return evt
 
     # --- Session Browser 5 Primitives ---
@@ -169,6 +385,7 @@ class MeowFlowService:
             sess.title = title
         if tags is not None:
             sess.tags = list(tags)
+        self._save_session(sess)
         return sess.model_copy(deep=True)
 
     def fork_session(
@@ -196,7 +413,7 @@ class MeowFlowService:
                 break
         if not found:
             raise KeyError(f"Message '{up_to_message_id}' not found in session '{source_session_id}'")
-        new_id = self.env.id_gen.next_id("sess")
+        new_id = self._next_unique_id("sess", self._sessions)
         forked = SessionRecord(
             session_id=new_id,
             tenant_id=src.tenant_id,
@@ -206,6 +423,7 @@ class MeowFlowService:
             messages=copied_msgs,
         )
         self._sessions[new_id] = forked
+        self._save_session(forked)
         return forked.model_copy(deep=True)
 
     def delete_session(self, *, principal: Principal, session_id: str) -> bool:
@@ -213,10 +431,11 @@ class MeowFlowService:
         if sess is None or sess.tenant_id != principal.tenant_id:
             return False
         del self._sessions[session_id]
+        self._delete_session_row(session_id)
         return True
 
-    # --- Runs, SSE Last-Event-ID Replay, Abort & Steer ---
-    def start_run(
+    # --- Runs, Real StateGraph Execution, HITL Resume, SSE Last-Event-ID Replay, Abort & Steer ---
+    async def astart_run(
         self,
         *,
         principal: Principal,
@@ -224,7 +443,7 @@ class MeowFlowService:
         session_id: str | None = None,
     ) -> RunStateRecord:
         self.control_plane.assert_model_allowed()
-        sid = session_id or self.env.id_gen.next_id("sess")
+        sid = session_id or self._next_unique_id("sess", self._sessions)
         sess = self._sessions.get(sid)
         if sess is None:
             sess = SessionRecord(
@@ -237,15 +456,45 @@ class MeowFlowService:
         elif sess.tenant_id != principal.tenant_id:
             raise PolicyDeniedError("Cross-tenant session access denied.", rule_id="TENANT_ISOLATION")
 
-        run_id = self.env.id_gen.next_id("run")
+        run_id = self._next_unique_id("run", self._runs)
         user_msg = Message(message_id=self.env.id_gen.next_id("msg"), role="user", content=query)
-        answer_text = f"[MeowFlow] Processed query for {principal.tenant_id}: {query}"
+        sess.messages.append(user_msg)
+        self._save_session(sess)
+        self._append_event(run_id, "run_started", {"session_id": sid, "query": query})
+
+        graph_res = await self._workflow_graph.ainvoke(
+            {"query": query, "tenant_id": principal.tenant_id},
+            thread_id=run_id,
+            owner_id=principal.user_id,
+        )
+        for ev in graph_res.events:
+            self._append_event(run_id, ev.event_type, ev.payload)
+
+        executed_nodes = list(graph_res.state.get("trace", []))
+        if graph_res.status == "interrupted" and graph_res.pending_interrupt is not None:
+            rec = RunStateRecord(
+                run_id=run_id,
+                session_id=sid,
+                tenant_id=principal.tenant_id,
+                status="interrupted",
+                answer="",
+                checkpoint_id=graph_res.checkpoint_id,
+                pending_interrupt=dict(graph_res.pending_interrupt),
+                executed_nodes=executed_nodes,
+            )
+            self._runs[run_id] = rec
+            self._save_run(rec)
+            self._append_event(run_id, "interrupt_required", dict(graph_res.pending_interrupt))
+            return rec.model_copy(deep=True)
+
+        answer_text = str(graph_res.state.get("answer", ""))
         asst_msg = Message(
             message_id=self.env.id_gen.next_id("msg"),
             role="assistant",
             content=answer_text,
         )
-        sess.messages.extend([user_msg, asst_msg])
+        sess.messages.append(asst_msg)
+        self._save_session(sess)
 
         rec = RunStateRecord(
             run_id=run_id,
@@ -253,12 +502,80 @@ class MeowFlowService:
             tenant_id=principal.tenant_id,
             status="completed",
             answer=answer_text,
+            checkpoint_id=graph_res.checkpoint_id,
+            executed_nodes=executed_nodes,
         )
         self._runs[run_id] = rec
-        self._append_event(run_id, "run_started", {"session_id": sid, "query": query})
+        self._save_run(rec)
         self._append_event(run_id, "token_delta", {"delta": answer_text})
-        self._append_event(run_id, "completed", {"answer": answer_text})
+        self._append_event(run_id, "completed", {"answer": answer_text, "checkpoint_id": graph_res.checkpoint_id})
         return rec.model_copy(deep=True)
+
+    async def aresume_run(
+        self,
+        *,
+        principal: Principal,
+        run_id: str,
+        ticket_id: str,
+        decision: Literal["approve", "approved", "reject", "rejected"],
+        reason: str = "",
+    ) -> RunStateRecord:
+        self.control_plane.assert_model_allowed()
+        rec = self._runs.get(run_id)
+        if rec is None or rec.tenant_id != principal.tenant_id:
+            raise KeyError(f"Run '{run_id}' not found")
+        if rec.status != "interrupted" or rec.pending_interrupt is None:
+            raise PolicyDeniedError(f"Run '{run_id}' has no pending interrupt", rule_id="NO_PENDING_INTERRUPT")
+        norm_decision = (
+            ApprovalDecisionType.APPROVE
+            if decision in ("approve", "approved")
+            else ApprovalDecisionType.REJECT
+        )
+        resumed = await self._workflow_graph.aresume(
+            ResumeCommand(
+                ticket_id=ticket_id,
+                decision=norm_decision,
+                approver_id=principal.user_id,
+                reason=reason,
+            ),
+            thread_id=run_id,
+            owner_id=principal.user_id,
+        )
+        for ev in resumed.events:
+            self._append_event(run_id, ev.event_type, ev.payload)
+        answer_text = str(resumed.state.get("answer", ""))
+        rec.status = "completed"
+        rec.answer = answer_text
+        rec.checkpoint_id = resumed.checkpoint_id
+        rec.pending_interrupt = None
+        rec.executed_nodes = list(resumed.state.get("trace", []))
+        sess = self._sessions.get(rec.session_id)
+        if sess is not None:
+            sess.messages.append(
+                Message(message_id=self.env.id_gen.next_id("msg"), role="assistant", content=answer_text)
+            )
+            self._save_session(sess)
+        self._save_run(rec)
+        self._append_event(run_id, "token_delta", {"delta": answer_text})
+        self._append_event(run_id, "completed", {"answer": answer_text, "decision": decision})
+        return rec.model_copy(deep=True)
+
+    def start_run(
+        self,
+        *,
+        principal: Principal,
+        query: str,
+        session_id: str | None = None,
+    ) -> RunStateRecord:
+        coro = self.astart_run(principal=principal, query=query, session_id=session_id)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
 
     def get_run(self, *, principal: Principal, run_id: str) -> RunStateRecord:
         rec = self._runs.get(run_id)
@@ -285,6 +602,7 @@ class MeowFlowService:
         if rec is None or rec.tenant_id != principal.tenant_id:
             raise KeyError(f"Run '{run_id}' not found")
         rec.status = "aborted"
+        self._save_run(rec)
         self._append_event(run_id, "aborted", {"by": principal.user_id})
         return rec.model_copy(deep=True)
 
@@ -293,6 +611,7 @@ class MeowFlowService:
         if rec is None or rec.tenant_id != principal.tenant_id:
             raise KeyError(f"Run '{run_id}' not found")
         rec.steers.append(instruction)
+        self._save_run(rec)
         self._append_event(run_id, "steer_accepted", {"instruction": instruction})
         return rec.model_copy(deep=True)
 
@@ -327,7 +646,7 @@ class MeowFlowService:
 
     def submit_a2a_task(self, *, principal: Principal, input_text: str) -> A2ATaskRecord:
         self.control_plane.assert_model_allowed()
-        tid = self.env.id_gen.next_id("a2a")
+        tid = self._next_unique_id("a2a", self._a2a_tasks)
         task = A2ATaskRecord(
             task_id=tid,
             tenant_id=principal.tenant_id,
@@ -336,6 +655,7 @@ class MeowFlowService:
             artifacts=[{"type": "text", "content": f"A2A completed: {input_text}"}],
         )
         self._a2a_tasks[tid] = task
+        self._save_a2a(task)
         return copy.deepcopy(task)
 
     def get_a2a_task(self, *, principal: Principal, task_id: str) -> A2ATaskRecord:

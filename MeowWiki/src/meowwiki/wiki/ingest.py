@@ -49,7 +49,16 @@ def normalize_mermaid_blocks(markdown: str) -> str:
 
 
 def _slugify_segment(text: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_-]+", "-", text.strip().lower()).strip("-") or "item"
+    """Collision-free slugifier: preserves pure ASCII slugs, appends 8-hex SHA-256 for CJK/non-ASCII."""
+    import hashlib
+
+    raw = text.strip()
+    ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw.lower()).strip("-")
+    has_non_ascii = any(ord(ch) > 127 for ch in raw)
+    if ascii_stem and not has_non_ascii:
+        return ascii_stem
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{ascii_stem}-{digest}" if ascii_stem else f"doc-{digest}"
 
 
 def _extract_summary(title: str, content: str) -> str:
@@ -379,14 +388,71 @@ class WikiIngestEngine:
                 deleted_pages.append(slug)
 
         recompile_pages: list[str] = list(res["recompile_candidates"])
+        rebuilt_pages: list[str] = []
+        surviving_sources = await self._store.list_raw_sources(ctx)
         for slug in recompile_pages:
+            existing_page = await self._store.get_page(ctx, slug)
+            if existing_page is not None:
+                # A-09: Deterministically rebuild affected entity/concept page strictly from surviving raw sources!
+                entity_tokens = [existing_page.frontmatter.title, *existing_page.frontmatter.aliases]
+                primary_token = existing_page.frontmatter.aliases[0] if existing_page.frontmatter.aliases else slug.rsplit("/", 1)[-1]
+                rebuilt_sections: list[str] = []
+                surviving_rels: list[str] = []
+                surviving_tags: set[str] = set()
+                surviving_acl: set[str] = set()
+                for src in surviving_sources:
+                    matching = [
+                        f"- [src] {ln.strip()} (来源: `{src.rel_path}`)"
+                        for ln in src.content.splitlines()
+                        if any(tok and tok in ln for tok in entity_tokens) and ln.strip()
+                    ]
+                    if matching:
+                        src_slug = f"sources/{_slugify_segment(src.source_id)}"
+                        rebuilt_sections.append(
+                            f"### 来自 [[{src_slug}|{src.title}]] 的已核验事实\n" + "\n".join(matching)
+                        )
+                        surviving_rels.append(src.rel_path)
+                        surviving_tags.add(src.category)
+                        surviving_acl.update(src.acl_roles)
+
+                if rebuilt_sections:
+                    rebuilt_body = (
+                        f"# {primary_token}\n\n"
+                        "## 已核验原文事实 ([src])\n\n"
+                        + "\n\n".join(rebuilt_sections)
+                    )
+                    rebuilt_fm = existing_page.frontmatter.model_copy(
+                        update={
+                            "sources": sorted(set(surviving_rels)),
+                            "tags": sorted(surviving_tags) or existing_page.frontmatter.tags,
+                            "acl_roles": sorted(surviving_acl) or existing_page.frontmatter.acl_roles,
+                            "status": "active",
+                            "last_verified": datetime.now(UTC),
+                        }
+                    )
+                    try:
+                        await self._store.save_page(
+                            WikiPageRecord(frontmatter=rebuilt_fm, body=normalize_mermaid_blocks(rebuilt_body)),
+                            expected_version=existing_page.frontmatter.version,
+                            reason=f"retract_rebuild:{source_id}",
+                            author_id=ctx.user_id,
+                            allow_human_override=False,
+                        )
+                        rebuilt_pages.append(slug)
+                    except Exception:
+                        pass
+
             await self._store.create_review(
                 WikiReviewItem(
                     tenant_id=ctx.tenant_id,
                     kind="stale",
                     slug=slug,
-                    severity="MEDIUM",
-                    summary=f"Source '{source_id}' was retracted; page '{slug}' requires recompilation.",
+                    severity="LOW" if slug in rebuilt_pages else "MEDIUM",
+                    summary=(
+                        f"Source '{source_id}' was retracted; page '{slug}' was automatically rebuilt from surviving sources."
+                        if slug in rebuilt_pages
+                        else f"Source '{source_id}' was retracted; page '{slug}' requires manual recompilation."
+                    ),
                 )
             )
 
@@ -394,7 +460,7 @@ class WikiIngestEngine:
             WikiLogEntry(
                 tenant_id=ctx.tenant_id,
                 operation="retract",
-                summary=f"Retracted source '{source_id}' (deleted={len(deleted_pages)}, recompile={len(recompile_pages)})",
+                summary=f"Retracted source '{source_id}' (deleted={len(deleted_pages)}, recompile={len(recompile_pages)}, rebuilt={len(rebuilt_pages)})",
                 affected_slugs=deleted_pages + recompile_pages,
             )
         )
@@ -403,4 +469,5 @@ class WikiIngestEngine:
             "source_id": source_id,
             "deleted_pages": deleted_pages,
             "recompile_pages": recompile_pages,
+            "rebuilt_pages": rebuilt_pages,
         }

@@ -32,7 +32,7 @@ def build_mcp_server(service: MeowHarnessService) -> FastMCP:
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
     )
     async def harness_start_run(prompt: str, mode: str = "plan") -> str:
-        rv = service.start_run(principal=principal, prompt=prompt, mode=PermissionMode(mode))
+        rv = await service.astart_run(principal=principal, prompt=prompt, mode=PermissionMode(mode))
         return json.dumps(rv.model_dump(mode="json"), ensure_ascii=False)
 
     @mcp.resource("harness://acp-manifest")

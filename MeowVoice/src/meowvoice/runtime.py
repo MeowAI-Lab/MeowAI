@@ -121,6 +121,7 @@ class MeowVoiceRuntime:
         )
         self.ws_governor = WsConnectionGovernor(
             expected_bearer_token=self.settings.auth_bearer_token,
+            stream_token_secret=self.settings.hitl_hmac_secret,
             preauth_max_payload_bytes=self.settings.ws_preauth_max_payload_bytes,
             max_pending_per_ip=self.settings.ws_max_pending_per_ip,
             reauth_interval_seconds=self.settings.ws_reauth_interval_seconds,

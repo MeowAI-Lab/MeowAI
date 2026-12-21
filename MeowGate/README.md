@@ -4,6 +4,15 @@
 
 承接企业 60%–70% 不应进入 Agent Loop 的高频 AI 需求（工单分类、意图路由、合同/票据多模态结构化抽取、0-LLM 合规初审、百万条离线清洗），同时通过 **Python Sidecar SDK / REST+SSE+JSONL / Stateless MCP（2026-07-28）/ A2A v1.0** 充当 `MeowFlow` 与 `MeowHarness` 的前置路由器、盲输出安全守门员与低成本去偏裁判。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 签名 Bearer 鉴权（拒绝伪造头）、Kill Switch 鉴权与 Fail-Closed 枚举、出站文件元数据剥离 | `Production-Ready` | 全量覆盖 HTTP 安全负向测试。 |
+| OpenAI-Compatible 路由/裁判传输层 + 永不耗尽的确定性本地路由器 | `Production-Ready` | 默认 `create_app()` 连续请求零 500，填 Key 秒切真实模型。 |
+| 磁盘 SQLite WAL 离线批处理持久化、WorkflowJournal/DLQ 与 0-LLM 合规引擎 | `Local-Reference` | 通过 `MEOWGATE_SQLITE_PATH` / `--sqlite-path` 支持重启后读取批处理状态与结果。 |
+| 云端 OpenAI / Anthropic / Gemini 50% 异步 Batch API 提交适配器 | `Extension-Hook` | 预留 `ProviderBatchProtocol`，按实际云厂商凭据启用。 |
+
 ## 六大无循环核心引擎（`src/meowgate/engines/`）
 
 1. `extraction/`：确定性优先 MIME/页探针路由、Path A 绝对像素 Crop（严禁 `0–1` 浮点）、JPEG EXIF / PDF / DICOM 元数据硬剥离、发票算术对账、离线 Policy Compiler + 0-LLM 合规规则引擎。

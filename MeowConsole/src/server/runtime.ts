@@ -191,11 +191,16 @@ export class ConsoleRuntime {
     return { ok: true, revision: r.revision, queued: r.steerQueue.length };
   }
 
-  // --- Session Browser 5 Primitives + Lossless Fork ---
+  // --- Session Browser 5 Primitives + Lossless Fork (Tenant + Owner/Admin isolated) ---
+  private canAccessSession(principal: SessionPrincipal, s: StoredSession): boolean {
+    if (s.tenantId !== principal.tenantId) return false;
+    return s.ownerId === principal.userId || principal.roles.includes("admin");
+  }
+
   listSessions(principal: SessionPrincipal, query = ""): SessionSummary[] {
     const q = query.trim().toLowerCase();
     return Array.from(this.sessions.values())
-      .filter((s) => s.tenantId === principal.tenantId && !s.deleted)
+      .filter((s) => this.canAccessSession(principal, s) && !s.deleted)
       .filter((s) => !q || s.title.toLowerCase().includes(q) || s.tags.some((t) => t.toLowerCase().includes(q)))
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
       .map(({ messages: _m, ...summary }) => summary);
@@ -209,8 +214,12 @@ export class ConsoleRuntime {
   ): StoredSession {
     if (sessionId) {
       const existing = this.sessions.get(sessionId);
-      if (existing && existing.tenantId === principal.tenantId && !existing.deleted) {
-        return existing;
+      if (existing) {
+        if (this.canAccessSession(principal, existing) && !existing.deleted) {
+          return existing;
+        }
+        // Prevent session ID clobbering/hijacking across owners or tenants: mint a fresh ID!
+        sessionId = undefined;
       }
     }
     const now = new Date().toISOString();
@@ -236,7 +245,7 @@ export class ConsoleRuntime {
 
   getSessionMessages(principal: SessionPrincipal, sessionId: string): UIMessage[] | null {
     const s = this.sessions.get(sessionId);
-    if (!s || s.tenantId !== principal.tenantId || s.deleted) return null;
+    if (!s || !this.canAccessSession(principal, s) || s.deleted) return null;
     return s.messages;
   }
 
@@ -253,7 +262,7 @@ export class ConsoleRuntime {
     patch: { readonly title?: string; readonly tags?: string[] },
   ): SessionSummary | null {
     const s = this.sessions.get(sessionId);
-    if (!s || s.tenantId !== principal.tenantId || s.deleted) return null;
+    if (!s || !this.canAccessSession(principal, s) || s.deleted) return null;
     if (patch.title !== undefined) s.title = patch.title.slice(0, 80);
     if (patch.tags !== undefined) s.tags = patch.tags.slice(0, 10);
     s.updatedAt = new Date().toISOString();
@@ -263,7 +272,7 @@ export class ConsoleRuntime {
 
   softDeleteSession(principal: SessionPrincipal, sessionId: string): boolean {
     const s = this.sessions.get(sessionId);
-    if (!s || s.tenantId !== principal.tenantId) return false;
+    if (!s || !this.canAccessSession(principal, s)) return false;
     s.deleted = true;
     return true;
   }
@@ -275,7 +284,7 @@ export class ConsoleRuntime {
     upToMessageId?: string,
   ): SessionSummary | null {
     const src = this.sessions.get(sourceSessionId);
-    if (!src || src.tenantId !== principal.tenantId || src.deleted) return null;
+    if (!src || !this.canAccessSession(principal, src) || src.deleted) return null;
 
     let cut = src.messages.length;
     if (upToMessageId) {

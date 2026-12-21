@@ -21,14 +21,20 @@ from meowwiki.wiki.service import WikiService
 async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: Path) -> None:
     """Prove 100% Zero-RAG standalone REST lifecycle: upload -> compile -> browse -> query -> edit -> rollback -> export."""
     wiki = await WikiService.create_standalone(db_path=tmp_path / "w3_rest.db", initial_documents=build_minimal_sample_documents())
-    app = create_wiki_only_app(wiki, allow_wiki_write=False)
+    app = create_wiki_only_app(wiki, allow_wiki_write=False, vault_export_root=tmp_path)
 
     eng_token = issue_dev_jwt(
         tenant_id=DEFAULT_TENANT_ID,
         user_id="eng_wiki_rest",
         acl_roles=["public", "engineer", "support"],
     )
+    admin_token = issue_dev_jwt(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id="admin_wiki_rest",
+        acl_roles=["public", "engineer", "admin"],
+    )
     headers = {"Authorization": f"Bearer {eng_token}"}
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         # 1. Health reports pure wiki-only mode & RAG `/v1/query` is NOT mounted
@@ -149,14 +155,69 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
             skill_text = zf.read("SKILL.md").decode("utf-8")
             assert "USE FOR:" in skill_text and "DO NOT USE FOR:" in skill_text
 
-        # 8. Export Obsidian Vault via REST
+        # 8. Export Obsidian Vault via REST (W0-06: admin-only & strictly confined to vault_export_root!)
+        assert (
+            await client.post(
+                "/v1/wiki/export/obsidian-vault",
+                json={"vault_dir": "rest_obsidian_vault"},
+                headers=headers,
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/wiki/export/obsidian-vault",
+                json={"vault_dir": "/tmp/arbitrary_escape"},
+                headers=admin_headers,
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/v1/wiki/export/obsidian-vault",
+                json={"vault_dir": "../outside_root"},
+                headers=admin_headers,
+            )
+        ).status_code == 403
         vault_out = tmp_path / "rest_obsidian_vault"
         v_resp = await client.post(
             "/v1/wiki/export/obsidian-vault",
-            json={"vault_dir": str(vault_out)},
-            headers=headers,
+            json={"vault_dir": "rest_obsidian_vault"},
+            headers=admin_headers,
         )
         assert v_resp.status_code == 200 and (vault_out / "wiki" / "index.md").exists()
+
+        # 9. Kill Switch (W0-02: admin auth + truly wired to wiki_service.control_plane!)
+        assert (await client.post("/v1/admin/kill-switch", json={"level": "global_kill"})).status_code == 401
+        assert (
+            await client.post("/v1/admin/kill-switch", json={"level": "global_kill"}, headers=headers)
+        ).status_code == 403
+        assert (
+            await client.post("/v1/admin/kill-switch", json={"level": "unknown_xyz"}, headers=admin_headers)
+        ).status_code == 422
+        ks_on = await client.post(
+            "/v1/admin/kill-switch",
+            json={"level": "global_kill", "reason": "wave0_drill"},
+            headers=admin_headers,
+        )
+        assert ks_on.status_code == 200 and wiki.control_plane.kill_switch_active is True
+        assert (await client.get("/healthz")).json()["kill_switch"] == "global_kill"
+        blocked_src = await client.post(
+            "/v1/wiki/sources",
+            json={
+                "source_id": "src_blocked_by_ks",
+                "title": "Blocked",
+                "category": "ops",
+                "acl_roles": ["public"],
+                "content": "# Blocked\nbody",
+            },
+            headers=headers,
+        )
+        assert blocked_src.status_code == 503
+        ks_off = await client.post(
+            "/v1/admin/kill-switch",
+            json={"level": "normal", "reason": "restored"},
+            headers=admin_headers,
+        )
+        assert ks_off.status_code == 200 and wiki.control_plane.kill_switch_active is False
 
     await wiki.shutdown()
 

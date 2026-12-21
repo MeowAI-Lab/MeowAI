@@ -9,19 +9,139 @@ Standardizes API surface across all 7 Python backends while remaining 100% backw
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from meowcore.crypto import utc_now_iso
+from meowcore.crypto import b64url_decode, b64url_encode, canonicalize_jcs, utc_now_iso
 from meowcore.governance import StandardKillSwitchController
+
+
+class BearerAuthError(PermissionError):
+    """Raised when signed Bearer authentication or admin authorization fails."""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 401) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class SignedBearerClaims(BaseModel):
+    tenant_id: str
+    user_id: str
+    roles: tuple[str, ...] = ("engineer",)
+    scopes: tuple[str, ...] = ("read", "write")
+    audience: str = "meow"
+    exp: int | None = None
+
+
+def issue_signed_bearer_token(
+    *,
+    secret: str,
+    tenant_id: str,
+    user_id: str,
+    roles: tuple[str, ...] = ("engineer",),
+    scopes: tuple[str, ...] = ("read", "write"),
+    audience: str = "meow",
+    ttl_seconds: int = 3600,
+    now_ts: int | None = None,
+) -> str:
+    """Issue a compact HMAC-SHA256 signed Bearer token (`v1.<payload_b64>.<sig_b64>`)."""
+    if not secret:
+        raise ValueError("Signing secret must not be empty")
+    now = int(time.time()) if now_ts is None else now_ts
+    payload = {
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "roles": list(roles),
+        "scopes": list(scopes),
+        "audience": audience,
+        "exp": now + ttl_seconds,
+    }
+    payload_b64 = b64url_encode(canonicalize_jcs(payload).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"v1.{payload_b64}.{b64url_encode(sig)}"
+
+
+def verify_signed_bearer_token(
+    authorization: str | None,
+    *,
+    secret: str,
+    expected_audience: str | None = None,
+    now_ts: int | None = None,
+) -> SignedBearerClaims:
+    """Fail-closed constant-time HMAC-SHA256 verification for Bearer tokens."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise BearerAuthError("MISSING_BEARER_TOKEN", "Missing Bearer Authorization header", status_code=401)
+    raw_token = authorization.removeprefix("Bearer ").strip()
+    parts = raw_token.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        raise BearerAuthError("INVALID_TOKEN_FORMAT", "Unsupported or unsigned Bearer token", status_code=401)
+    _, payload_b64, sig_b64 = parts
+    expected_sig = b64url_encode(
+        hmac.new(secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(sig_b64, expected_sig):
+        raise BearerAuthError("INVALID_TOKEN_SIGNATURE", "Bearer token signature mismatch", status_code=401)
+    try:
+        data = json.loads(b64url_decode(payload_b64).decode("utf-8"))
+        claims = SignedBearerClaims.model_validate(data)
+    except Exception as exc:
+        raise BearerAuthError("MALFORMED_TOKEN_CLAIMS", "Malformed Bearer token payload", status_code=401) from exc
+
+    now = int(time.time()) if now_ts is None else now_ts
+    if claims.exp is not None and now >= claims.exp:
+        raise BearerAuthError("TOKEN_EXPIRED", "Bearer token has expired", status_code=401)
+    if expected_audience is not None and claims.audience != expected_audience:
+        raise BearerAuthError(
+            "OAUTH_AUD_MISMATCH",
+            f"Token audience '{claims.audience}' does not match '{expected_audience}'",
+            status_code=403,
+        )
+    return claims
+
+
+def make_bearer_admin_dependency(
+    *,
+    admin_token: str | None = None,
+    hmac_secret: str | None = None,
+    expected_audience: str | None = None,
+) -> Callable[..., Any]:
+    """Create a FastAPI dependency enforcing fail-closed admin Bearer auth."""
+    from fastapi import Header, HTTPException
+
+    async def _require_admin(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="ADMIN_BEARER_TOKEN_REQUIRED")
+        raw = authorization.removeprefix("Bearer ").strip()
+        if admin_token and hmac.compare_digest(raw, admin_token):
+            return {"principal": "admin_static_token", "roles": ("admin",)}
+        if hmac_secret:
+            try:
+                claims = verify_signed_bearer_token(
+                    authorization,
+                    secret=hmac_secret,
+                    expected_audience=expected_audience,
+                )
+            except BearerAuthError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+            if "admin" not in claims.roles:
+                raise HTTPException(status_code=403, detail="ADMIN_ROLE_REQUIRED")
+            return {"principal": claims.user_id, "tenant_id": claims.tenant_id, "roles": claims.roles}
+        raise HTTPException(status_code=403, detail="INVALID_ADMIN_BEARER_TOKEN")
+
+    return _require_admin
 
 
 class MeowErrorEnvelope(BaseModel):
     code: str
     message: str
+    request_id: str | None = None
     retryable: bool = False
     trace_id: str | None = None
     details: dict[str, Any] = Field(default_factory=dict)
@@ -32,6 +152,7 @@ class KillSwitchPayload(BaseModel):
     active: bool | None = None
     reason: str = ""
     updated_by: str = "ops"
+    shed_lanes: list[str] | None = None
 
 
 def format_agui_sse(
@@ -77,13 +198,23 @@ def mount_standard_ops_routes(
     version: str = "0.1.0",
     kill_switch: StandardKillSwitchController | None = None,
     mount_healthz: bool = True,
+    mount_readyz: bool = True,
     mount_kill_switch: bool = True,
+    admin_dependency: Callable[..., Any] | None = None,
+    admin_bearer_token: str | None = None,
+    admin_hmac_secret: str | None = None,
     extra_health_provider: Callable[[], dict[str, Any]] | None = None,
+    readiness_probe: Callable[[], bool] | None = None,
 ) -> StandardKillSwitchController:
-    """Mount standardized `GET /healthz` and `POST /v1/admin/kill-switch` onto any FastAPI app.
+    """Mount standardized `GET /healthz`, `GET /readyz`, and admin-authenticated `POST /v1/admin/kill-switch`.
 
-    Checks existing routes first so it never clashes with existing custom endpoints.
+    Fail-closed: `POST /v1/admin/kill-switch` ALWAYS requires admin authentication via
+    `admin_dependency`, `admin_bearer_token`, or `admin_hmac_secret`. If none are supplied,
+    requests are rejected with HTTP 401/403.
     """
+    from fastapi import Depends, HTTPException
+    from fastapi.responses import JSONResponse
+
     controller = kill_switch or StandardKillSwitchController()
     existing_paths: set[tuple[str, str]] = set()
     for route in getattr(app, "routes", []):
@@ -107,20 +238,49 @@ def mount_standard_ops_routes(
 
         app.add_api_route("/healthz", _meowcore_healthz, methods=["GET"])
 
+    if mount_readyz and ("GET", "/readyz") not in existing_paths:
+        async def _meowcore_readyz() -> Any:
+            ready = readiness_probe() if readiness_probe is not None else True
+            payload = {
+                "status": "ready" if ready else "draining",
+                "ready": ready,
+                "service": service_name,
+                "version": version,
+                "kill_switch": controller.state.level.value,
+            }
+            if not ready:
+                return JSONResponse(status_code=503, content=payload)
+            return payload
+
+        app.add_api_route("/readyz", _meowcore_readyz, methods=["GET"])
+
     if mount_kill_switch and ("POST", "/v1/admin/kill-switch") not in existing_paths:
+        resolved_admin_dep = admin_dependency or make_bearer_admin_dependency(
+            admin_token=admin_bearer_token,
+            hmac_secret=admin_hmac_secret,
+        )
+
         async def _meowcore_set_kill_switch(req: KillSwitchPayload) -> dict[str, Any]:
-            state = controller.update(
-                level=req.level,
-                active=req.active,
-                reason=req.reason,
-                updated_by=req.updated_by,
-            )
+            try:
+                state = controller.update(
+                    level=req.level,
+                    active=req.active,
+                    reason=req.reason,
+                    updated_by=req.updated_by,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
             return {
                 "ok": True,
                 "service": service_name,
                 **state.to_dict(),
             }
 
-        app.add_api_route("/v1/admin/kill-switch", _meowcore_set_kill_switch, methods=["POST"])
+        app.add_api_route(
+            "/v1/admin/kill-switch",
+            _meowcore_set_kill_switch,
+            methods=["POST"],
+            dependencies=[Depends(resolved_admin_dep)],
+        )
 
     return controller

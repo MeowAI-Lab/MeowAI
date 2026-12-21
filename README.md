@@ -92,6 +92,28 @@ flowchart TB
 
 ---
 
+## 3.5 能力就绪度矩阵（Capability Readiness Matrix · 诚实分级）
+
+为避免将“通用模板参考实现”误解为“外部重生态全量投产”，全仓按以下三档明确标注当前代码真实状态：
+
+- **`Production-Ready`**：核心协议、安全护栏、密码学验签、鉴权与引擎内核已实装并通过回归测试与负向安全门禁。
+- **`Local-Reference`**：零 Docker 单机/磁盘 SQLite WAL/确定性本地实现已可闭环运行；高并发分布式生产需按需对接外置集群。
+- **`Extension-Hook`**：已定义标准 `Protocol` / 适配器契约与配置槽位，外部重型生态按业务套件按需激活。
+
+| 仓库 | `Production-Ready`（已实装并通过门禁） | `Local-Reference`（零 Docker 本地闭环） | `Extension-Hook`（标准接口预留 · 按需接入） |
+| --- | --- | --- | --- |
+| **`MeowCore`** | RFC 8785 JCS / HMAC / Ed25519 / AES-GCM、IMDSv6 SSRF、8-Enc DLP、Fail-Closed 配置/密钥、OpenAI-Compatible HTTP 适配器、`exact_pass_hat_k` / `bernoulli_pass_pow_k` | 内存 OTel 采集与 FinOps 账本 | OTLP Exporter、外部 KMS/HSM、分布式 Redis 限流器 |
+| **`MeowRAG`** | JWT/RBAC 鉴权、租户/ACL 预过滤、SQL 隔离、逐字引用与 `Chunk.index_text` 分离、Kill Switch、OpenAI-Compat 适配 | SQLite WAL 持久化（文档/分块/事件/会话）、轻量 Hybrid RRF、离线解析与 Fail-Closed PDF 守卫 | PG16 `pgvector`+RLS 集群、`Docling`/`MinerU`/`PyMuPDF` 解析插件、独立 Rerank 服务、GraphRAG/PageIndex 生产引擎 |
+| **`MeowWiki`** | 租户/ACL SQL 预过滤、路径穿越防逃逸、YAML Alias Bomb 防护、Ed25519 审批回执、非 ASCII 防碰撞 slug、`retract` 重建实体页 | SQLite WAL + FTS5 权威存储、Obsidian 双向 Vault、多视图编译、`SKILL.md` 导出 | PG16 + Redis 8 分布式存储、远端多租户协同编辑 |
+| **`MeowFlow`** | 确定性 `StateGraph`（并行中断/Send/子图/Double-Texting/过期租约/Outbox 锁）、沙箱 Fail-Closed、OpenAI-Compat 适配、REST+SSE+MCP | SQLite WAL Checkpointer + 会话/事件持久化、本地 OS 沙箱 | DBOS/PG16 集群、Temporal Worker、Docker/MicroVM 容器执行器 |
+| **`MeowHarness`** | `PureHarnessLoop` 每次运行隔离预算/死循环/污点、工具配对错误处理、沙箱 Fail-Closed、OpenAI-Compat 适配、CLI `--host`/`--port` | SQLite WAL 会话/运行/事件持久化、`LocalWorkspaceFS`、本地诊断工具 | Docker/MicroVM 沙箱、真实外部 Repo 自动化执行工具链 |
+| **`MeowGate`** | 签名 Bearer 鉴权、Kill Switch 鉴权与 Fail-Closed 枚举、出站文件元数据剥离、OpenAI-Compat 路由/裁判 | 永不耗尽的确定性本地路由器、SQLite WAL 离线批处理持久化与 Journal/DLQ | 真实 OpenAI/Anthropic/Gemini 50% 异步 Batch API 云端提交 |
+| **`MeowVoice`** | 会话绑定一次性 `stream_token`（零主密钥泄露）、表单 Webhook + Twilio/Plivo 验签、Kill Switch 鉴权/Fail-Closed、Docker 环境变量对齐 | 双脑/串行/外呼状态机、音频裁剪/VAD 参考管道、AG-UI SSE 与 WebSocket 协议壳 | 真实 WebRTC（`aiortc`/LiveKit）、Twilio Media Streams 实时编解码、真实 S2S/ASR/TTS 媒体流、Redis 共享会话 |
+| **`MeowHub`** | Fail-Closed 启动密钥/CORS 红线、SCIM 离职鉴权、Kill Switch 鉴权/Fail-Closed、Managed Hard Locks、Docker 环境变量对齐 | `HarnessV1` 本地参考适配器、FinOps/SOC2 审计、本地隔离沙箱与代理策略引擎 | 真实外站转发凭据注入代理、真实 Claude Code / Codex / Gemini CLI / OpenHands PTY 子进程托管 |
+| **`MeowConsole`** | 默认禁用的开发切角路由、同租户 `ownerId` 会话隔离、零 `dangerouslySetInnerHTML` 安全渲染、真实两步 SSE 与断流报错、真实后端审批回传与 7 后端 Kill Switch 广播、Playwright E2E | Node SQLite/内存事件日志与本地会话存储 | 生产 OIDC/SSO 登录、分布式 Redis/Postgres 共享会话与多副本 SSE 扇出 |
+
+---
+
 ## 4. 业务按需拼装清单（切勿默认 8 仓全上）
 
 | 目标业务场景 | 必选模板组合 | 一键本地启动 | 不需要启动 |

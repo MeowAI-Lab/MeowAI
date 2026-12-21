@@ -5,8 +5,9 @@ from __future__ import annotations
 from enum import StrEnum
 from fractions import Fraction
 
-from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from meowcore.config_base import MeowBaseSettings, validate_production_secret
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import SettingsConfigDict
 
 
 class RuntimeProfile(StrEnum):
@@ -27,8 +28,8 @@ class SttDeploymentMode(StrEnum):
     CLOUD_EXPLICIT = "cloud_explicit"
 
 
-class VoiceSettings(BaseSettings):
-    """All runtime knobs for MeowVoice (:8030)."""
+class VoiceSettings(MeowBaseSettings):
+    """All runtime knobs for MeowVoice (:8030), inheriting MeowCore fail-closed invariants."""
 
     model_config = SettingsConfigDict(
         env_prefix="MEOWVOICE_",
@@ -38,6 +39,7 @@ class VoiceSettings(BaseSettings):
 
     # Service identity & profile
     service_name: str = "meowvoice"
+    environment: str = "dev"
     host: str = "127.0.0.1"
     port: int = 8030
     replica_id: str = "meowvoice-local-1"
@@ -103,9 +105,16 @@ class VoiceSettings(BaseSettings):
     ws_reauth_interval_seconds: int = 60
     ws_hard_session_max_seconds: int = 3600  # 1h hard cap
     allowed_hosts: list[str] = Field(
-        default_factory=lambda: ["127.0.0.1", "localhost", "meowvoice.internal"]
+        default_factory=lambda: [
+            "127.0.0.1",
+            "localhost",
+            "testserver",
+            "meowvoice",
+            "meowvoice.internal",
+        ]
     )
     auth_bearer_token: str = "meowvoice-dev-token"
+    admin_bearer_token: str = "meowvoice-dev-admin-token"
     hitl_hmac_secret: str = "meowconsole-dev-hmac-secret-change-in-prod"
     twilio_auth_token: str = "twilio-dev-auth-token"
     plivo_auth_token: str = "plivo-dev-auth-token"
@@ -116,16 +125,40 @@ class VoiceSettings(BaseSettings):
     session_budget_usd: str = "1.50"
 
     # Optional external storage (used in production profile)
-    redis_url: str | None = None
-    database_url: str | None = None
+    redis_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWVOICE_REDIS_URL", "REDIS_URL", "redis_url"),
+    )
+    database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWVOICE_DATABASE_URL", "DATABASE_URL", "database_url"),
+    )
 
-    # 6 Sibling template URLs
-    meowwiki_url: str = "http://127.0.0.1:8020"
-    meowrag_url: str = "http://127.0.0.1:8000"
-    meowgate_url: str = "http://127.0.0.1:8095"
-    meowflow_url: str = "http://127.0.0.1:8010"
-    meowharness_url: str = "http://127.0.0.1:8090"
-    meowconsole_url: str = "http://127.0.0.1:3000"
+    # 6 Sibling template URLs (accept both prefixed MEOWVOICE_* and shared Docker Compose env vars)
+    meowwiki_url: str = Field(
+        default="http://127.0.0.1:8020",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWWIKI_URL", "MEOWWIKI_URL", "meowwiki_url"),
+    )
+    meowrag_url: str = Field(
+        default="http://127.0.0.1:8000",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWRAG_URL", "MEOWRAG_URL", "meowrag_url"),
+    )
+    meowgate_url: str = Field(
+        default="http://127.0.0.1:8095",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWGATE_URL", "MEOWGATE_URL", "meowgate_url"),
+    )
+    meowflow_url: str = Field(
+        default="http://127.0.0.1:8010",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWFLOW_URL", "MEOWFLOW_URL", "meowflow_url"),
+    )
+    meowharness_url: str = Field(
+        default="http://127.0.0.1:8090",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWHARNESS_URL", "MEOWHARNESS_URL", "meowharness_url"),
+    )
+    meowconsole_url: str = Field(
+        default="http://127.0.0.1:3000",
+        validation_alias=AliasChoices("MEOWVOICE_MEOWCONSOLE_URL", "MEOWCONSOLE_URL", "meowconsole_url"),
+    )
 
     @field_validator("video_target_fps")
     @classmethod
@@ -157,6 +190,22 @@ class VoiceSettings(BaseSettings):
         budget = Fraction(self.session_budget_usd)
         if budget <= 0:
             raise ValueError("session_budget_usd must be positive")
+        effective_env = "production" if self.profile == RuntimeProfile.PRODUCTION else self.environment
+        validate_production_secret(
+            self.hitl_hmac_secret, field_name="hitl_hmac_secret", environment=effective_env, min_length=32
+        )
+        validate_production_secret(
+            self.auth_bearer_token, field_name="auth_bearer_token", environment=effective_env, min_length=24
+        )
+        validate_production_secret(
+            self.admin_bearer_token, field_name="admin_bearer_token", environment=effective_env, min_length=24
+        )
+        validate_production_secret(
+            self.twilio_auth_token, field_name="twilio_auth_token", environment=effective_env, min_length=16
+        )
+        validate_production_secret(
+            self.plivo_auth_token, field_name="plivo_auth_token", environment=effective_env, min_length=16
+        )
         return self
 
     @property

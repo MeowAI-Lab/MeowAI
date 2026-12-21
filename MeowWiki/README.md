@@ -4,6 +4,15 @@
 
 从 `MeowRAG` 彻底物理拆分，零向量库强依赖，开箱支持 **SQLite WAL+FTS5** / **PG16+Redis 8** 与 **Obsidian 双向 Markdown Vault** 同步，通过 **REST+SSE / Stateless MCP（HTTP `/mcp` & `Stdio`）/ A2A v1.0 / 轻量 `MeowWikiClient` SDK** 为 `MeowRAG`、`MeowGate`、`MeowFlow`、`MeowHarness` 四大兄弟模板提供统一的知识图谱与 `SKILL.md` 编译底座。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 租户/ACL SQL 预过滤、Vault 路径穿越隔离、YAML Alias Bomb 防护、Kill Switch 鉴权 | `Production-Ready` | 已通过安全与 HTTP 负向门禁。 |
+| 非 ASCII/中文防碰撞 Slug、`retract` 实体页确定性重建、防缩水/表格行守卫、Ed25519 回执 | `Production-Ready` | 零向量库即可稳定编译与撤回溯源。 |
+| SQLite WAL + FTS5 权威存储、Obsidian 双向 Vault、五视图编译、`SKILL.md` 导出 | `Local-Reference` | 单机零 Docker 开箱持久化。 |
+| PG16 + Redis 8 多副本分布式存储与协作 | `Extension-Hook` | 预留生产存储接口，按需接入集群。 |
+
 ## 核心能力与 8 项生产级强化
 
 - **零向量三层内核**：不可变 `raw/` 源仓 + SQLite WAL/FTS5（本地零 Docker）或 PG16 RLS 权威存储 + 双向 Obsidian Vault（[store.py](src/meowwiki/wiki/store.py)、[vault.py](src/meowwiki/wiki/vault.py)）。

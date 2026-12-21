@@ -38,6 +38,7 @@ class DocumentUploadPayload(BaseModel):
     doc_id: str = Field(min_length=1, max_length=128)
     title: str = Field(min_length=1, max_length=256)
     content: str = Field(min_length=1)
+    filename: str | None = Field(default=None, min_length=1, max_length=256)
     category: str = "general"
     acl_roles: list[str] = Field(default_factory=lambda: ["public"])
 
@@ -166,6 +167,8 @@ def build_rest_router(
             category_filter=body.category_filter,
         )
 
+        container.active_runs.register_owner(ctx.run_id, tenant_id=ctx.tenant_id, user_id=ctx.user_id)
+
         async def event_generator() -> AsyncIterator[str]:
             # Emit keepalive comment first and structured semantic frames
             yield ": ping\n\n"
@@ -179,12 +182,12 @@ def build_rest_router(
             if await request.is_disconnected() or container.active_runs.is_aborted(ctx.run_id):
                 return
 
-            result = await container.execute_query(ctx, req)
+            result = await container.execute_query(ctx, req, emit_completed=False)
             # Replay newly recorded harness events (tool calls, citation verification, etc.)
             replayed = await container.event_store.replay_since(ctx.run_id, last_seq=ev_plan.seq)
             for ev in replayed:
                 if ev.event_type == "completed":
-                    continue  # Emit after citation_ready + token_delta
+                    continue
                 yield _format_sse_frame(ev.event_type, ev.payload, event_id=ev.seq)
 
             # Emit verified citations frame
@@ -204,6 +207,19 @@ def build_rest_router(
                 {"delta": redacted_ui.redacted_text},
             )
             yield _format_sse_frame(ev_delta.event_type, ev_delta.payload, event_id=ev_delta.seq)
+
+            # A-07: Persist stream session turn so GET /v1/sessions reflects streamed conversations!
+            if body.session_id:
+                container.sessions.append_turn(
+                    ctx,
+                    body.session_id,
+                    SessionTurn(
+                        question=body.question,
+                        answer=redacted_ui.redacted_text,
+                        citations=result.citations,
+                        run_id=result.run_id,
+                    ),
+                )
 
             ev_done = await container.event_store.append(
                 ctx.run_id,
@@ -230,10 +246,12 @@ def build_rest_router(
     @router.get("/v1/runs/{run_id}/events")
     async def replay_run_events(
         run_id: str,
-        _ctx: AuthCtx,
+        ctx: AuthCtx,
         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     ) -> StreamingResponse:
-        """Resume SSE stream cleanly from `Last-Event-ID` backed by EventStore."""
+        """Resume SSE stream cleanly from `Last-Event-ID` backed by EventStore (tenant-isolated)."""
+        if not container.active_runs.can_access(run_id, ctx):
+            raise HTTPException(status_code=404, detail="Run not found or access denied.")
         since_seq = int(last_event_id) if (last_event_id and last_event_id.isdigit()) else 0
         events = await container.event_store.replay_since(run_id, last_seq=since_seq)
 
@@ -251,7 +269,9 @@ def build_rest_router(
         )
 
     @router.post("/v1/runs/{run_id}/cancel")
-    async def cancel_run(run_id: str, _ctx: AuthCtx) -> dict[str, Any]:
+    async def cancel_run(run_id: str, ctx: AuthCtx) -> dict[str, Any]:
+        if not container.active_runs.can_access(run_id, ctx):
+            raise HTTPException(status_code=404, detail="Run not found or access denied.")
         container.active_runs.request_abort(run_id)
         return {"run_id": run_id, "aborted": True}
 
@@ -259,8 +279,10 @@ def build_rest_router(
     async def steer_run(
         run_id: str,
         body: SteerPayload,
-        _ctx: AuthCtx,
+        ctx: AuthCtx,
     ) -> dict[str, Any]:
+        if not container.active_runs.can_access(run_id, ctx):
+            raise HTTPException(status_code=404, detail="Run not found or access denied.")
         queued = container.active_runs.push_steer(run_id, body.instruction)
         return {"run_id": run_id, "queued_steers": queued}
 
@@ -291,17 +313,19 @@ def build_rest_router(
         body: DocumentUploadPayload,
         ctx: AuthCtx,
     ) -> dict[str, Any]:
+        resolved_filename = body.filename or f"{body.doc_id}.md"
         job = IngestionJob(
             tenant_id=ctx.tenant_id,
             doc_id=body.doc_id,
             title=body.title,
-            filename=f"{body.doc_id}.md",
+            filename=resolved_filename,
             raw_bytes=body.content.encode("utf-8"),
             category=body.category,
             acl_roles=frozenset(body.acl_roles),
         )
         container.ingestion_queue.enqueue(job)
-        result = await container.ingestion_worker.process_one()
+        # RAG-04: Process THIS job directly so another tenant's queued head job is never returned!
+        result = await container.ingestion_worker.process_job(job.job_id)
         return {"job_id": job.job_id, "result": result}
 
     @router.delete("/v1/documents/{doc_id}")

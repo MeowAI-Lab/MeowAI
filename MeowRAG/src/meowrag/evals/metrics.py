@@ -74,10 +74,22 @@ def pass_at_k(n: int, c: int, k: int) -> float:
 
 
 def pass_pow_k(n: int, c: int, k: int) -> float:
-    """Enterprise reliability gate `pass^k`: probability all k consecutive trials succeed."""
-    if n <= 0 or k <= 0 or c < 0 or c > n:
+    """Unified Yao et al. (2024) hypergeometric without-replacement `pass^k` = C(c, k) / C(n, k).
+
+    Matches `meowcore.evaluation.exact_pass_hat_k` across all MeowAI repositories.
+    """
+    if n <= 0 or k <= 0 or k > n or c < 0 or c > n:
         raise ValueError(f"Invalid parameters for pass^k: n={n}, c={c}, k={k}")
-    return (c / n) ** k
+    if c < k:
+        return 0.0
+    return round(math.comb(c, k) / math.comb(n, k), 4)
+
+
+def bernoulli_pass_pow_k(n: int, c: int, k: int) -> float:
+    """i.i.d. Bernoulli plug-in reliability estimate `(c / n) ** k` (with-replacement)."""
+    if n <= 0 or k <= 0 or c < 0 or c > n:
+        raise ValueError(f"Invalid parameters for bernoulli pass^k: n={n}, c={c}, k={k}")
+    return round((c / n) ** k, 4)
 
 
 # ---------------------------------------------------------------------------

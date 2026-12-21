@@ -65,6 +65,7 @@ class Chunk(BaseModel):
     title: str = Field(default="")
     section_path: str = Field(default="")
     content: str = Field(min_length=1)
+    index_text: str = Field(default="")
     start_line: int = Field(default=1, ge=1)
     end_line: int = Field(default=1, ge=1)
     page_no: int | None = Field(default=None, ge=1)

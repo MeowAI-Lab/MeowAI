@@ -10,7 +10,11 @@ Enforces:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
+import json
+import secrets
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -102,6 +106,7 @@ class WsConnectionGovernor:
         self,
         *,
         expected_bearer_token: str,
+        stream_token_secret: str | None = None,
         preauth_max_payload_bytes: int = 128 * 1024,
         max_pending_per_ip: int = 8,
         max_pending_frames: int = 16,
@@ -109,6 +114,9 @@ class WsConnectionGovernor:
         hard_session_max_seconds: int = 3600,
     ) -> None:
         self.expected_bearer_token = expected_bearer_token
+        self._stream_token_secret = stream_token_secret or hashlib.sha256(
+            f"meowvoice-stream:{expected_bearer_token}".encode()
+        ).hexdigest()
         self.preauth_max_payload_bytes = preauth_max_payload_bytes
         self.max_pending_per_ip = max_pending_per_ip
         self.max_pending_frames = max_pending_frames
@@ -116,6 +124,61 @@ class WsConnectionGovernor:
         self.hard_session_max_seconds = hard_session_max_seconds
         self._pending_by_ip: dict[str, int] = defaultdict(int)
         self._revoked_tokens: set[str] = set()
+
+    def issue_ephemeral_stream_token(
+        self,
+        *,
+        session_id: str,
+        ttl_seconds: int = 300,
+        now_ts: int | None = None,
+    ) -> str:
+        """Issue a short-lived, session-bound HMAC stream token (NEVER exposes master auth_bearer_token)."""
+        now = int(time.time()) if now_ts is None else now_ts
+        payload = {
+            "sid": session_id,
+            "exp": now + ttl_seconds,
+            "jti": secrets.token_hex(8),
+        }
+        payload_b64 = base64.urlsafe_b64encode(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+        sig = hmac.new(
+            self._stream_token_secret.encode("utf-8"),
+            payload_b64.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        return f"vst1.{payload_b64}.{sig_b64}"
+
+    def _verify_ephemeral_stream_token(
+        self,
+        token: str,
+        *,
+        session_id: str | None = None,
+        now_ts: int | None = None,
+    ) -> bool:
+        parts = token.split(".")
+        if len(parts) != 3 or parts[0] != "vst1":
+            return False
+        _, payload_b64, sig_b64 = parts
+        expected_sig = base64.urlsafe_b64encode(
+            hmac.new(
+                self._stream_token_secret.encode("utf-8"),
+                payload_b64.encode("ascii"),
+                hashlib.sha256,
+            ).digest()
+        ).rstrip(b"=").decode("ascii")
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return False
+        try:
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        except Exception:
+            return False
+        now = int(time.time()) if now_ts is None else now_ts
+        if not isinstance(data.get("exp"), int) or now >= data["exp"]:
+            return False
+        return not (session_id is not None and data.get("sid") != session_id)
 
     def begin_handshake(self, client_ip: str, now_mono: float | None = None) -> WsConnectionGuardState:
         if self._pending_by_ip[client_ip] >= self.max_pending_per_ip:
@@ -154,9 +217,11 @@ class WsConnectionGovernor:
         state: WsConnectionGuardState,
         presented_token: str,
         now_mono: float | None = None,
+        *,
+        session_id: str | None = None,
     ) -> list[bytes]:
         try:
-            if not self.check_token_valid(presented_token):
+            if not self.check_token_valid(presented_token, session_id=session_id):
                 raise WsSecurityError(
                     "WS_AUTH_FAILED",
                     "Invalid or revoked bearer/stream token",
@@ -177,6 +242,8 @@ class WsConnectionGovernor:
         state: WsConnectionGuardState,
         presented_token: str,
         now_mono: float | None = None,
+        *,
+        session_id: str | None = None,
     ) -> None:
         """Enforce 1-hour hard session cap and periodic 60s dynamic re-authentication."""
         ts = time.monotonic() if now_mono is None else now_mono
@@ -187,7 +254,7 @@ class WsConnectionGovernor:
                 ws_close_code=4408,
             )
         if (ts - state.last_reauth_at) >= self.reauth_interval_seconds:
-            if not self.check_token_valid(presented_token):
+            if not self.check_token_valid(presented_token, session_id=session_id):
                 raise WsSecurityError(
                     "WS_REAUTH_FAILED",
                     "Session token revoked during periodic live check_auth()",
@@ -198,7 +265,14 @@ class WsConnectionGovernor:
     def revoke_token(self, token: str) -> None:
         self._revoked_tokens.add(token)
 
-    def check_token_valid(self, presented_token: str) -> bool:
+    def check_token_valid(
+        self,
+        presented_token: str,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
         if not presented_token or presented_token in self._revoked_tokens:
             return False
-        return hmac.compare_digest(presented_token, self.expected_bearer_token)
+        if hmac.compare_digest(presented_token, self.expected_bearer_token):
+            return True
+        return self._verify_ephemeral_stream_token(presented_token, session_id=session_id)

@@ -5,6 +5,15 @@
 > [!NOTE]
 > 独立企业级 LLM Wiki 现已完整拆分至同级仓库 **[MeowWiki](../MeowWiki)**（端口 `:8020`）。`MeowRAG` 通过轻量解耦的 [wiki_client.py](src/meowrag/integrations/wiki_client.py)（`RemoteWikiHotBrainClient`）按需调用外部 `MeowWiki` 实现“上层 Wiki 热脑 + 下层 Hybrid RAG”双轨融合（保留 WeKnora `pre_boost_score` 拒答底线不变量，且外部 Wiki 宕机时自动降级跳过）。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 租户/ACL 预过滤、JWT/RBAC、SQL 隔离、Kill Switch、SSRF 防护 | `Production-Ready` | 通过 HTTP 负向安全门禁与零域泄漏校验。 |
+| OpenAI-Compatible Chat / Embedding / Rerank HTTP 适配与 `Chunk.index_text` 分离 | `Production-Ready` | 配置 `MEOW_LLM_PROVIDER=openai_compat` 即切换真实模型，逐字引用不被上下文路径污染。 |
+| 磁盘 SQLite WAL 持久化（文档/分块/事件/会话）与 Hybrid RRF | `Local-Reference` | 通过 `MEOWRAG_SQLITE_PATH` / `--sqlite-path` 零 Docker 重启不丢数据。 |
+| PG16 `pgvector`+RLS、`Docling`/`MinerU`/`PyMuPDF` 解析、GraphRAG/PageIndex 集群 | `Extension-Hook` | 标准 `Protocol` 与可选依赖槽位已预留，按投产需求启用（缺 PDF 解析器时默认 Fail-Closed）。 |
+
 ## 核心特性
 
 - **零框架领域内核**：Python 3.11+ / Pydantic v2 纯异步单一实现，FastAPI 与 FastMCP 4.x 仅作最薄协议适配层并共享单 `lifespan`。

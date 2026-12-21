@@ -2,8 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TOTAL=9
-PASSED=0
+SUITE="${1:-all}"
+RUN_E2E="${RUN_E2E:-0}"
+if [[ "${2:-}" == "--e2e" ]]; then
+  RUN_E2E="1"
+fi
 
 # Auto-heal stale .venv shebangs if the workspace folder was moved/renamed
 check_and_heal_venv() {
@@ -23,15 +26,69 @@ check_and_heal_venv() {
 check_and_heal_venv "MeowCore"
 
 echo "============================================================"
-echo "[CI] Running Zero-Domain-Leak Purity Gate"
+echo "[CI] Running Zero-Domain-Leak Purity & Single-Repo Isolation Gate"
 echo "============================================================"
 python3 "${ROOT_DIR}/scripts/check_domain_purity.py"
+
+case "${SUITE}" in
+  all)
+    PY_REPOS=("MeowCore" "MeowRAG" "MeowWiki" "MeowFlow" "MeowHarness" "MeowGate" "MeowVoice" "MeowHub")
+    INCLUDE_CONSOLE=1
+    ;;
+  kb)
+    PY_REPOS=("MeowCore" "MeowRAG" "MeowWiki")
+    INCLUDE_CONSOLE=1
+    ;;
+  sop)
+    PY_REPOS=("MeowCore" "MeowGate" "MeowFlow" "MeowRAG" "MeowWiki")
+    INCLUDE_CONSOLE=1
+    ;;
+  gate)
+    PY_REPOS=("MeowCore" "MeowGate")
+    INCLUDE_CONSOLE=1
+    ;;
+  harness)
+    PY_REPOS=("MeowCore" "MeowHarness" "MeowGate" "MeowWiki")
+    INCLUDE_CONSOLE=1
+    ;;
+  voice)
+    PY_REPOS=("MeowCore" "MeowVoice" "MeowRAG" "MeowWiki" "MeowFlow")
+    INCLUDE_CONSOLE=1
+    ;;
+  hub)
+    PY_REPOS=("MeowCore" "MeowHub" "MeowHarness")
+    INCLUDE_CONSOLE=1
+    ;;
+  *)
+    echo "Unknown verification suite '${SUITE}'. Expected: all | kb | sop | gate | harness | voice | hub" >&2
+    exit 2
+    ;;
+esac
+
+TOTAL=$(( ${#PY_REPOS[@]} + INCLUDE_CONSOLE ))
+PASSED=0
+
+verify_mandatory_gates_present() {
+  local name="$1"
+  if [[ "${name}" == "MeowCore" ]]; then
+    return 0
+  fi
+  if ! find "${ROOT_DIR}/${name}/tests" -name "test_default_boot_smoke.py" | grep -q .; then
+    echo "[FAIL] ${name} missing mandatory W2-04 gate: test_default_boot_smoke.py" >&2
+    exit 1
+  fi
+  if ! find "${ROOT_DIR}/${name}/tests" -name "test_http_security_negative.py" | grep -q .; then
+    echo "[FAIL] ${name} missing mandatory W2-04 gate: test_http_security_negative.py" >&2
+    exit 1
+  fi
+}
 
 run_python_repo() {
   local name="$1"
   echo "============================================================"
   echo "[CI] Verifying Python repo: ${name}"
   echo "============================================================"
+  verify_mandatory_gates_present "${name}"
   (
     cd "${ROOT_DIR}/${name}"
     uv run ruff check src tests
@@ -42,29 +99,29 @@ run_python_repo() {
   echo "[OK] ${name} passed (${PASSED}/${TOTAL})"
 }
 
-# 1. Shared Engineering Foundation Library
-run_python_repo "MeowCore"
+for repo in "${PY_REPOS[@]}"; do
+  run_python_repo "${repo}"
+done
 
-# 2-8. All 7 Enterprise Python Service Templates
-run_python_repo "MeowRAG"
-run_python_repo "MeowWiki"
-run_python_repo "MeowFlow"
-run_python_repo "MeowHarness"
-run_python_repo "MeowGate"
-run_python_repo "MeowVoice"
-run_python_repo "MeowHub"
-
-# 9. Full-Stack Streaming Frontend + Cryptographic HITL Control Plane (incl. MeowCore Golden Parity)
-echo "============================================================"
-echo "[CI] Verifying TypeScript/Next.js repo: MeowConsole"
-echo "============================================================"
-(
-  cd "${ROOT_DIR}/MeowConsole"
-  npm run ci
-)
-PASSED=$((PASSED + 1))
-echo "[OK] MeowConsole passed (${PASSED}/${TOTAL})"
+if [[ "${INCLUDE_CONSOLE}" == "1" ]]; then
+  echo "============================================================"
+  echo "[CI] Verifying TypeScript/Next.js repo: MeowConsole"
+  echo "============================================================"
+  (
+    cd "${ROOT_DIR}/MeowConsole"
+    npm run ci
+    if [[ "${RUN_E2E}" == "1" ]]; then
+      npm run test:e2e
+    fi
+  )
+  PASSED=$((PASSED + 1))
+  echo "[OK] MeowConsole passed (${PASSED}/${TOTAL})"
+fi
 
 echo "============================================================"
-echo "ALL_${PASSED}_OF_${TOTAL}_MEOWAI_REPOS_PASSED_100PCT_CI"
+if [[ "${SUITE}" == "all" ]]; then
+  echo "ALL_${PASSED}_OF_${TOTAL}_MEOWAI_REPOS_PASSED_100PCT_CI"
+else
+  echo "SUITE_${SUITE}_PASSED_${PASSED}_OF_${TOTAL}_REPOS_100PCT_CI"
+fi
 echo "============================================================"

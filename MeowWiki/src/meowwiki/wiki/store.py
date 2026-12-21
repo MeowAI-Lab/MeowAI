@@ -815,17 +815,36 @@ class SQLiteWikiStore:
         if not match_expr:
             return []
 
+        allowed_roles = sorted(ctx.acl_roles | {"public"})
+        role_placeholders = ", ".join("?" for _ in allowed_roles)
+        sql_clauses = [
+            "f.tenant_id = ?",
+            "wiki_pages_fts MATCH ?",
+            (
+                f"(json_array_length(p.acl_roles) = 0 "
+                f"OR EXISTS (SELECT 1 FROM json_each(p.acl_roles) AS r WHERE r.value IN ({role_placeholders})))"
+            ),
+        ]
+        sql_params: list[Any] = [ctx.tenant_id, match_expr, *allowed_roles]
+        if page_type is not None:
+            sql_clauses.append("p.page_type = ?")
+            sql_params.append(page_type)
+        if tag is not None:
+            sql_clauses.append("EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value = ?)")
+            sql_params.append(tag)
+        sql_params.append(max(top_k * 4, 30))
+
         async with self._global_lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT p.*, bm25(wiki_pages_fts, 0.0, 0.0, 3.0, 2.5, 1.0) AS raw_bm25
                 FROM wiki_pages_fts f
                 JOIN wiki_pages p ON p.tenant_id = f.tenant_id AND p.slug = f.slug
-                WHERE f.tenant_id = ? AND wiki_pages_fts MATCH ?
+                WHERE {' AND '.join(sql_clauses)}
                 ORDER BY raw_bm25 ASC
                 LIMIT ?
                 """,
-                (ctx.tenant_id, match_expr, max(top_k * 4, 30)),
+                tuple(sql_params),
             ).fetchall()
 
         scored: list[tuple[WikiPageRecord, float]] = []
@@ -836,10 +855,6 @@ class SQLiteWikiStore:
             if not ctx.can_access_roles(roles):
                 continue
             page = self._row_to_page(r)
-            if page_type is not None and page.frontmatter.type != page_type:
-                continue
-            if tag is not None and tag not in page.frontmatter.tags:
-                continue
             # SQLite bm25() returns negative numbers (more negative = stronger match)
             pos_score = abs(float(r["raw_bm25"]))
             candidates.append((page, pos_score))

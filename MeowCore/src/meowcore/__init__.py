@@ -1,5 +1,15 @@
 """MeowCore — Shared Enterprise Engineering Foundation Library for the Meow AI Template Suite."""
 
+from meowcore.adapters import (
+    ChatCompletionResult,
+    ChatToolCall,
+    HttpRerankAdapter,
+    ModelAdapterError,
+    OpenAICompatibleChatAdapter,
+    OpenAICompatibleConfig,
+    OpenAICompatibleEmbeddingAdapter,
+    resolve_llm_provider_mode,
+)
 from meowcore.billing import (
     DEFAULT_MODEL_PRICING,
     SANDBOX_EGRESS_PER_GB_USD,
@@ -18,7 +28,14 @@ from meowcore.billing import (
     TenantResourceUsage,
     UnpricedModelError,
 )
-from meowcore.config_base import MeowBaseSettings
+from meowcore.config_base import (
+    DEFAULT_LOCAL_HOSTS,
+    DEV_ENVIRONMENTS,
+    MeowBaseSettings,
+    is_dev_environment,
+    resolve_allowed_hosts,
+    validate_production_secret,
+)
 from meowcore.crypto import (
     Aes256GcmVaultCipher,
     KeyRole,
@@ -39,6 +56,7 @@ from meowcore.crypto import (
 )
 from meowcore.evaluation import (
     VerifierProbeSuiteResult,
+    bernoulli_pass_pow_k,
     cohens_kappa,
     exact_pass_at_k,
     exact_pass_hat_k,
@@ -71,13 +89,19 @@ from meowcore.observability import (
     sanitize_audit_text,
 )
 from meowcore.protocol import (
+    BearerAuthError,
     KillSwitchPayload,
     MeowErrorEnvelope,
+    SignedBearerClaims,
     format_agui_sse,
+    issue_signed_bearer_token,
+    make_bearer_admin_dependency,
     mount_standard_ops_routes,
     parse_org_and_trace_headers,
+    verify_signed_bearer_token,
 )
 from meowcore.security import (
+    PII_PATTERNS,
     DialTimeDnsPinningGuard,
     EightEncodingStreamRedactor,
     FailClosedPiiRedactor,
@@ -97,13 +121,19 @@ from meowcore.security import (
     strip_cross_host_redirect_headers,
     strip_invisible_unicode,
     unwrap_embedded_ipv4s,
+    validate_url_ssrf,
 )
 
 __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "DEFAULT_LOCAL_HOSTS",
+    "DEV_ENVIRONMENTS",
     "MeowBaseSettings",
+    "is_dev_environment",
+    "resolve_allowed_hosts",
+    "validate_production_secret",
     # Crypto
     "KeyRole",
     "utc_now_iso",
@@ -122,6 +152,7 @@ __all__ = [
     "sign_dual_authority_receipt",
     "verify_dual_authority_receipt",
     # Security
+    "PII_PATTERNS",
     "SsrfBlockedError",
     "SandboxSecurityError",
     "ToolRugPullError",
@@ -129,6 +160,7 @@ __all__ = [
     "DialTimeDnsPinningGuard",
     "unwrap_embedded_ipv4s",
     "is_forbidden_ip",
+    "validate_url_ssrf",
     "strip_cross_host_redirect_headers",
     "strip_invisible_unicode",
     "scrub_urls_for_logs",
@@ -182,6 +214,11 @@ __all__ = [
     "ToolEffectRecord",
     "CrashSafeToolEffectLedger",
     # Protocol
+    "BearerAuthError",
+    "SignedBearerClaims",
+    "issue_signed_bearer_token",
+    "verify_signed_bearer_token",
+    "make_bearer_admin_dependency",
     "MeowErrorEnvelope",
     "KillSwitchPayload",
     "format_agui_sse",
@@ -190,9 +227,19 @@ __all__ = [
     # LLM Gateway
     "RoutedModelPlan",
     "UnifiedModelRouter",
+    # OpenAI-Compatible HTTP Adapters
+    "ModelAdapterError",
+    "OpenAICompatibleConfig",
+    "resolve_llm_provider_mode",
+    "ChatToolCall",
+    "ChatCompletionResult",
+    "OpenAICompatibleChatAdapter",
+    "OpenAICompatibleEmbeddingAdapter",
+    "HttpRerankAdapter",
     # Evaluation
     "exact_pass_at_k",
     "exact_pass_hat_k",
+    "bernoulli_pass_pow_k",
     "cohens_kappa",
     "VerifierProbeSuiteResult",
     "run_four_verifier_probes",

@@ -10,12 +10,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from meowcore.governance import StandardKillSwitchLevel
+
 from meowwiki.domain.errors import KillSwitchActiveError, ToolSheddedError
+
+_WIKI_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"wiki_propose_edit", "wiki_ingest_source", "wiki_retract_source", "wiki_autofix"}
+)
 
 
 @dataclass
 class RuntimeControlPlane:
     kill_switch_active: bool = False
+    kill_switch_level: str = StandardKillSwitchLevel.NORMAL.value
     kill_switch_reason: str = ""
     shedded_tools: set[str] = field(default_factory=set)
     forced_fallback_model: str | None = None
@@ -23,11 +30,29 @@ class RuntimeControlPlane:
 
     def activate_kill_switch(self, reason: str) -> None:
         self.kill_switch_active = True
+        self.kill_switch_level = StandardKillSwitchLevel.GLOBAL_KILL.value
         self.kill_switch_reason = reason
 
     def deactivate_kill_switch(self) -> None:
         self.kill_switch_active = False
+        self.kill_switch_level = StandardKillSwitchLevel.NORMAL.value
         self.kill_switch_reason = ""
+        self.force_human_escalation = False
+        self.shedded_tools.difference_update(_WIKI_WRITE_TOOLS)
+
+    def apply_standard_level(self, level: StandardKillSwitchLevel, reason: str = "") -> None:
+        """Apply unified MeowCore KillSwitchLevel directly to this authoritative control plane."""
+        if level == StandardKillSwitchLevel.NORMAL:
+            self.deactivate_kill_switch()
+            return
+        if level == StandardKillSwitchLevel.GLOBAL_KILL:
+            self.activate_kill_switch(reason or "global_kill")
+            return
+        self.kill_switch_active = False
+        self.kill_switch_level = level.value
+        self.kill_switch_reason = reason or level.value
+        self.shedded_tools.update(_WIKI_WRITE_TOOLS)
+        self.force_human_escalation = level == StandardKillSwitchLevel.DEGRADED_READ_ONLY
 
     def shed_tool(self, tool_name: str) -> None:
         self.shedded_tools.add(tool_name)

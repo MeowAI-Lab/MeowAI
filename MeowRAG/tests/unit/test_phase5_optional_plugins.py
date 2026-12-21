@@ -42,7 +42,7 @@ async def test_decoupled_remote_wiki_hot_brain_pre_boost_refusal_and_graceful_de
                 "title": "ERR-SYS-402 排查卡片",
                 "type": "entity",
                 "score": 0.80,
-                "snippet": "ERR-SYS-402 表示 PROTO-2 总线终端电阻未启用或电源过载，请测量总线电压 16V±2V。",
+                "snippet": "ERR-SYS-402 表示上游服务探针超时或熔断触发，请检查健康检查返回码 HTTP 200。",
                 "line_count": 24,
             },
             {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -152,6 +153,7 @@ class IdempotencyOutbox:
     def __init__(self, *, clock: ClockPort | None = None) -> None:
         self._clock = clock or SystemClock()
         self._committed: dict[str, dict[str, Any]] = {}
+        self._key_locks: dict[str, asyncio.Lock] = {}
 
     def has_key(self, idempotency_key: str) -> bool:
         return idempotency_key in self._committed
@@ -167,23 +169,25 @@ class IdempotencyOutbox:
         action_digest: str,
         fn: Callable[[], Awaitable[dict[str, Any]] | dict[str, Any]],
     ) -> tuple[dict[str, Any], bool]:
-        """Run `fn` at most once per idempotency_key; reject digest mismatches on reuse."""
-        existing = self._committed.get(idempotency_key)
-        if existing is not None:
-            if existing["action_digest"] != action_digest:
-                raise WorkflowBlockedError(
-                    f"Idempotency key '{idempotency_key}' reused with conflicting payload digest"
-                )
-            return dict(existing["result"]), True
+        """Run `fn` at most once per idempotency_key (serialized in-flight); reject digest mismatches."""
+        key_lock = self._key_locks.setdefault(idempotency_key, asyncio.Lock())
+        async with key_lock:
+            existing = self._committed.get(idempotency_key)
+            if existing is not None:
+                if existing["action_digest"] != action_digest:
+                    raise WorkflowBlockedError(
+                        f"Idempotency key '{idempotency_key}' reused with conflicting payload digest"
+                    )
+                return dict(existing["result"]), True
 
-        raw = fn()
-        result = await raw if inspect.isawaitable(raw) else raw
-        self._committed[idempotency_key] = {
-            "action_digest": action_digest,
-            "result": dict(result),
-            "committed_at_utc": self._clock.now_utc().isoformat(),
-        }
-        return dict(result), False
+            raw = fn()
+            result = await raw if inspect.isawaitable(raw) else raw
+            self._committed[idempotency_key] = {
+                "action_digest": action_digest,
+                "result": dict(result),
+                "committed_at_utc": self._clock.now_utc().isoformat(),
+            }
+            return dict(result), False
 
 
 @dataclass(slots=True)
@@ -294,6 +298,12 @@ class GenerationFence:
             raise WorkflowBlockedError(
                 f"Stale generation fence for thread '{thread_id}': "
                 f"got ({owner_id}, gen={generation}), active is ({current.owner_id}, gen={current.generation})"
+            )
+        now = self._clock.now_utc()
+        if current.expires_at_utc <= now:
+            raise WorkflowBlockedError(
+                f"Expired generation lease for thread '{thread_id}': "
+                f"expired at {current.expires_at_utc.isoformat()} <= {now.isoformat()}"
             )
 
     def release(self, *, thread_id: str, owner_id: str, generation: int) -> None:

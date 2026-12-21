@@ -5,6 +5,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
+from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.protocol import KillSwitchPayload
 from pydantic import BaseModel, ConfigDict
 
 from meowharness.domain.errors import PolicyDeniedError
@@ -25,10 +27,12 @@ class SteerBody(BaseModel):
     instruction: str
 
 
-class KillBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    level: KillSwitchLevel
-    reason: str = ""
+_HARNESS_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
+    StandardKillSwitchLevel.NORMAL: KillSwitchLevel.NORMAL,
+    StandardKillSwitchLevel.TOOL_SHEDDING: KillSwitchLevel.TOOL_SHEDDING,
+    StandardKillSwitchLevel.DEGRADED_READ_ONLY: KillSwitchLevel.HUMAN_FALLBACK,
+    StandardKillSwitchLevel.GLOBAL_KILL: KillSwitchLevel.GLOBAL_KILL,
+}
 
 
 def build_rest_router(service: MeowHarnessService) -> APIRouter:
@@ -52,6 +56,15 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
             "kill_switch": service.control_plane.level.value,
         }
 
+    @router.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "ready": True,
+            "service": "MeowHarness",
+            "kill_switch": service.control_plane.level.value,
+        }
+
     @router.get("/.well-known/oauth-protected-resource")
     async def oauth_meta() -> dict[str, Any]:
         return service.oauth.metadata()
@@ -63,7 +76,7 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
     @router.post("/v1/runs")
     async def start_run(body: StartBody, principal: AuthPrincipal) -> dict[str, Any]:
         try:
-            rv = service.start_run(
+            rv = await service.astart_run(
                 principal=principal, prompt=body.prompt, session_id=body.session_id, mode=body.mode
             )
         except PolicyDeniedError as exc:
@@ -119,9 +132,17 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/v1/admin/kill-switch")
-    async def set_kill(body: KillBody, principal: AuthPrincipal) -> dict[str, str]:
+    async def set_kill(body: KillSwitchPayload, principal: AuthPrincipal) -> dict[str, str]:
         try:
-            return service.set_kill_switch(principal=principal, level=body.level, reason=body.reason)
+            std_lv = normalize_kill_switch_level(level=body.level, active=body.active)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            return service.set_kill_switch(
+                principal=principal,
+                level=_HARNESS_KS_MAP[std_lv],
+                reason=body.reason,
+            )
         except PolicyDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 

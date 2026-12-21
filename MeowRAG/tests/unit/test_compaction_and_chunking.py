@@ -34,7 +34,9 @@ def test_fence_aware_chunking_preserves_code_blocks_and_breadcrumbs() -> None:
     assert len(code_chunks) == 1
     assert '"dim_level": 85' in code_chunks[0].content
     assert code_chunks[0].content.count("```") == 2  # Never split inside code fence
-    assert "[上下文路径: PROTO-2 配置指南 › PROTO-2 配置指南 › 1. JSON 场景报文]" in code_chunks[0].content
+    # RAG-03: Contextual path lives in index_text, NEVER polluting verbatim chunk.content!
+    assert "[上下文路径:" not in code_chunks[0].content
+    assert "[上下文路径: PROTO-2 配置指南 › PROTO-2 配置指南 › 1. JSON 场景报文]" in code_chunks[0].index_text
 
 
 @pytest.mark.unit

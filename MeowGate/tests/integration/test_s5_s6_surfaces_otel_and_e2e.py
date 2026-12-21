@@ -101,22 +101,36 @@ def test_rest_ndjson_a2a_oauth_dns_guard_and_stateless_mcp(tmp_path: Path) -> No
             }
         ],
     )
+    from meowgate.surfaces.rest_and_a2a import (
+        DEFAULT_DEV_GATE_ADMIN_TOKEN,
+        issue_gate_bearer_token,
+    )
+
     app = create_app(sidecar)
+    user_token = issue_gate_bearer_token(tenant_id="tenant_default", user_id="usr_1", roles=("engineer",))
+    user_hdr = {"Authorization": f"Bearer {user_token}"}
+    admin_hdr = {"Authorization": f"Bearer {DEFAULT_DEV_GATE_ADMIN_TOKEN}"}
 
     with TestClient(app) as client:
         assert client.get("/v1/health").json()["status"] == "ok"
         assert client.get("/.well-known/oauth-protected-resource").json()["token_passthrough_allowed"] is False
         assert client.get("/.well-known/agent-card.json").json()["protocol"] == "a2a/1.0"
 
+        # Negative security checks (W0-02, W0-03): reject unsigned/missing/forged Bearer & unauth kill-switch
         assert client.get("/v1/health", headers={"Host": "evil.attacker.com"}).status_code == 403
-        assert client.post("/v1/route", json={"text": "hi"}, headers={"X-Audience": "other_service"}).status_code == 403
-        assert client.post("/v1/route", json={"text": "hi"}, headers={"Content-Length": "99999999"}).status_code == 413
+        assert client.post("/v1/route", json={"text": "hi"}).status_code == 401
+        assert client.post("/v1/route", json={"text": "hi"}, headers={"Authorization": "Bearer tenant:t2:admin"}).status_code == 401
+        assert client.post("/v1/route", json={"text": "hi"}, headers={**user_hdr, "X-Audience": "other_service"}).status_code == 403
+        assert client.post("/v1/route", json={"text": "hi"}, headers={**user_hdr, "Content-Length": "99999999"}).status_code == 413
+        assert client.post("/v1/admin/kill-switch", json={"level": "global_kill"}).status_code == 401
+        assert client.post("/v1/admin/kill-switch", json={"level": "global_kill"}, headers=user_hdr).status_code == 403
+        assert client.post("/v1/admin/kill-switch", json={"level": "unknown_xyz"}, headers=admin_hdr).status_code == 422
 
         parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
         r_route = client.post(
             "/v1/route",
             json={"text": "PROTO-2 配额上限 100 是什么意思"},
-            headers={"traceparent": parent_tp},
+            headers={**user_hdr, "traceparent": parent_tp},
         )
         assert r_route.status_code == 200
         assert r_route.json()["target"] == "direct_answer"
@@ -130,6 +144,7 @@ def test_rest_ndjson_a2a_oauth_dns_guard_and_stateless_mcp(tmp_path: Path) -> No
                 "proposed_args": {"cmd": "sudo rm -rf /"},
                 "risk_tier": "high",
             },
+            headers=user_hdr,
         )
         assert r_guard.status_code == 200 and r_guard.json()["action"] == "deny"
 
@@ -140,13 +155,35 @@ def test_rest_ndjson_a2a_oauth_dns_guard_and_stateless_mcp(tmp_path: Path) -> No
                 "provider": "openai",
                 "items": [{"item_id": "a1", "payload": {"k": "v"}}, {"item_id": "a2", "payload": {"k": "v2"}}],
             },
+            headers=user_hdr,
         )
         assert r_bat.status_code == 202 and r_bat.json()["estimated_discount_pct"] == 50
-        r_stream = client.get("/v1/batches/openai/b_api_1/stream")
+        assert client.get("/v1/batches/openai/b_api_1/stream").status_code == 401
+        r_stream = client.get("/v1/batches/openai/b_api_1/stream", headers=user_hdr)
         assert r_stream.status_code == 200 and r_stream.headers["x-accel-buffering"] == "no"
         nd_lines = [json.loads(ln) for ln in r_stream.text.strip().splitlines()]
         assert [ln["item_id"] for ln in nd_lines] == ["a1", "a2"]
         assert client.get("/v1/metrics").status_code == 200
+
+        # Authorized admin kill switch works & restores
+        ks_on = client.post("/v1/admin/kill-switch", json={"level": "global_kill"}, headers=admin_hdr)
+        assert ks_on.status_code == 200 and ks_on.json()["global_kill"] is True
+        ks_off = client.post("/v1/admin/kill-switch", json={"level": "normal"}, headers=admin_hdr)
+        assert ks_off.status_code == 200 and ks_off.json()["global_kill"] is False
+
+    # W1-02: Default zero-argument create_app() must NEVER return 500 on repeated /v1/route & /v1/judge!
+    default_app = create_app()
+    with TestClient(default_app) as default_client:
+        for query_text in ("hello world", "请发起合同审批流程", "debug python crash"):
+            resp = default_client.post("/v1/route", json={"text": query_text}, headers=user_hdr)
+            assert resp.status_code == 200
+            assert resp.json()["target"] in {"direct_answer", "meowrag", "meowflow", "meowharness", "human_review"}
+        j_resp = default_client.post(
+            "/v1/judge",
+            json={"rubric": "Check clarity", "candidate_output": "All values verified."},
+            headers=user_hdr,
+        )
+        assert j_resp.status_code == 200 and "passed" in j_resp.json()
 
 
 @pytest.mark.eval_gate

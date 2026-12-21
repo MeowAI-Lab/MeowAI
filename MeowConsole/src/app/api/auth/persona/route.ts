@@ -49,7 +49,40 @@ const SwitchSchema = z.object({
   persona: z.enum(["engineer", "approver", "admin"]),
 });
 
+function isDevPersonaSwitchEnabled(): boolean {
+  return (
+    process.env.NODE_ENV !== "production" &&
+    process.env.MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH === "true"
+  );
+}
+
+function isSameOriginRequest(req: NextRequest): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  const host = req.headers.get("host");
+  if (!host) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export async function POST(req: NextRequest): Promise<NextResponse> {
+  // W0-04: Fail-closed — NEVER allow unauthenticated persona/admin privilege escalation by default or in production!
+  if (!isDevPersonaSwitchEnabled()) {
+    return NextResponse.json(
+      {
+        error: "DEV_PERSONA_SWITCH_DISABLED",
+        message:
+          "Persona switching is disabled. Set MEOWCONSOLE_ENABLE_DEV_PERSONA_SWITCH=true in local dev only.",
+      },
+      { status: 403 },
+    );
+  }
+  if (!isSameOriginRequest(req)) {
+    return NextResponse.json({ error: "CSRF_ORIGIN_MISMATCH" }, { status: 403 });
+  }
   const body = (await req.json().catch(() => null)) as unknown;
   const parsed = SwitchSchema.safeParse(body);
   if (!parsed.success) {

@@ -50,6 +50,7 @@ class UnifiedModelRouter:
         self.zdr_enforced = zdr_enforced
         self.inference_geo = inference_geo
         self.vllm_replica_count = max(1, vllm_replica_count)
+        self._org_shard_counters: dict[str, int] = {}
 
     def build_prompt_cache_key(
         self,
@@ -76,6 +77,8 @@ class UnifiedModelRouter:
         incoming_headers: dict[str, str] | None = None,
         reasoning_blocks: list[dict[str, Any]] | None = None,
         is_cross_provider_fallback: bool = False,
+        rpm_shard_bucket: int | None = None,
+        shard_key: str | None = None,
     ) -> RoutedModelPlan:
         """Prepare provider-safe request preserving reasoning blocks & stripping foreign fallback headers."""
         headers = dict(incoming_headers or {})
@@ -98,10 +101,19 @@ class UnifiedModelRouter:
                 continue
             preserved.append(dict(blk))
 
+        if rpm_shard_bucket is not None:
+            resolved_shard = rpm_shard_bucket
+        elif shard_key is not None:
+            resolved_shard = int(hashlib.sha256(shard_key.encode("utf-8")).hexdigest()[:8], 16) % 4
+        else:
+            resolved_shard = self._org_shard_counters.get(org_id, 0)
+            self._org_shard_counters[org_id] = (resolved_shard + 1) % 4
+
         cache_key = self.build_prompt_cache_key(
             org_id=org_id,
             system_prefix=system_prefix,
             frozen_tool_names=frozen_tools,
+            rpm_shard_bucket=resolved_shard,
         )
         replica = int(hashlib.sha256(cache_key.encode()).hexdigest()[:8], 16) % self.vllm_replica_count
 

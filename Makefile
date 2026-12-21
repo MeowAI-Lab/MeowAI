@@ -1,11 +1,19 @@
 SHELL := /usr/bin/env bash
-.PHONY: help bootstrap bootstrap-clean verify up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
+.PHONY: help bootstrap bootstrap-clean verify verify-all verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
 
 help:
 	@echo "MeowAI Enterprise AI Template Suite — Root Commands"
 	@echo "  make bootstrap        Auto-heal & install all 8 Python envs + MeowConsole deps"
 	@echo "  make bootstrap-clean  Force recreate all 8 .venv dirs and reinstall deps"
-	@echo "  make verify           Run full 9-repo CI (ruff + mypy --strict + pytest + npm run ci)"
+	@echo "  make verify           Run full 9-repo CI (purity + isolation + ruff + mypy + pytest + npm run ci)"
+	@echo "  make verify-all       Alias for make verify"
+	@echo "  make verify-kb        Verify Knowledge Kit only (Core + RAG + Wiki + Console)"
+	@echo "  make verify-sop       Verify SOP Kit only (Core + Gate + Flow + RAG + Wiki + Console)"
+	@echo "  make verify-gate      Verify System-1 Kit only (Core + Gate + Console)"
+	@echo "  make verify-harness   Verify Pure Harness Kit only (Core + Harness + Gate + Wiki + Console)"
+	@echo "  make verify-voice     Verify Realtime Voice Kit only (Core + Voice + RAG + Wiki + Flow + Console)"
+	@echo "  make verify-hub       Verify Platform Hub Kit only (Core + Hub + Harness + Console)"
+	@echo "  make verify-e2e       Run full 9-repo CI + live Playwright E2E in MeowConsole"
 	@echo "  make up-kb            Start Knowledge Kit (MeowRAG :8000 + MeowWiki :8020 + MeowConsole :3000)"
 	@echo "  make up-sop           Start SOP Kit (Gate :8095 + Flow :8010 + RAG :8000 + Wiki :8020 + Console :3000)"
 	@echo "  make up-gate          Start System-1 Kit (MeowGate :8095 + MeowConsole :3000)"
@@ -24,7 +32,31 @@ bootstrap-clean:
 	@./scripts/bootstrap.sh --recreate
 
 verify:
-	@./scripts/verify_all.sh
+	@./scripts/verify_all.sh all
+
+verify-all:
+	@./scripts/verify_all.sh all
+
+verify-kb:
+	@./scripts/verify_all.sh kb
+
+verify-sop:
+	@./scripts/verify_all.sh sop
+
+verify-gate:
+	@./scripts/verify_all.sh gate
+
+verify-harness:
+	@./scripts/verify_all.sh harness
+
+verify-voice:
+	@./scripts/verify_all.sh voice
+
+verify-hub:
+	@./scripts/verify_all.sh hub
+
+verify-e2e:
+	@RUN_E2E=1 ./scripts/verify_all.sh all
 
 up-kb:
 	@./scripts/dev_up.sh kb

@@ -11,6 +11,7 @@ import pytest
 
 from meowrag.domain.models import Chunk, Citation, RetrievedEvidence, TokenUsage
 from meowrag.evals.metrics import (
+    bernoulli_pass_pow_k,
     build_nonce_fenced_judge_prompt,
     classify_failure_root_cause,
     cohens_kappa,
@@ -156,11 +157,11 @@ async def test_retrieval_metrics_exact_pass_pow_k_nonce_judge_and_verifier_four_
     assert mrr(retrieved, relevant) == 0.5
     assert 0.5 < ndcg_at_k(retrieved, relevant, k=4) < 1.0
 
-    # 2. Exact combinatorial pass@k vs strict enterprise reliability gate pass^k
-    # With n=10 trials and c=8 passes: pass@3 is very high (~0.9917), while pass^3 is 0.512!
+    # 2. Unified hypergeometric pass^k (matching MeowCore exact_pass_hat_k) vs Bernoulli p^k
     assert abs(pass_at_k(10, 8, 3) - (1.0 - 0 / 120)) < 1e-9  # n-c=2 < k=3 => 1.0
     assert abs(pass_at_k(10, 7, 3) - (1.0 - 1 / 120)) < 1e-9
-    assert abs(pass_pow_k(10, 8, 3) - 0.512) < 1e-9
+    assert abs(pass_pow_k(10, 8, 3) - 0.4667) < 1e-9
+    assert abs(bernoulli_pass_pow_k(10, 8, 3) - 0.512) < 1e-9
 
     # 3. 128-bit Nonce-fenced judge prompt + A/B swap debiasing + Cohen's Kappa
     prompt, nonce = build_nonce_fenced_judge_prompt(

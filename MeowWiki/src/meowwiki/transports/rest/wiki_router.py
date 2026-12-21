@@ -6,9 +6,13 @@ propose L2 edits, lint/autofix, run nightly dreaming, and export `SKILL.md` ZIP 
 Obsidian vaults without initializing any Vector DB or Embedding model.
 """
 
+import os
+import tempfile
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from meowcore.security import SandboxSecurityError, resolve_contained_path
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowwiki.domain.context import RequestContext
@@ -121,8 +125,18 @@ def build_wiki_rest_router(
     *,
     wiki_service: WikiService,
     auth_verifier: BearerAuthVerifier,
+    vault_export_root: Path | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1/wiki", tags=["wiki"])
+    export_root = (
+        vault_export_root
+        or Path(
+            os.environ.get(
+                "MEOWWIKI_VAULT_EXPORT_ROOT",
+                str(Path(tempfile.gettempdir()) / "meowwiki_vault_exports"),
+            )
+        )
+    ).resolve()
 
     def get_auth_ctx(authorization: Annotated[str | None, Header()] = None) -> RequestContext:
         return auth_verifier.verify_authorization_header(authorization)
@@ -461,7 +475,21 @@ def build_wiki_rest_router(
 
     @router.post("/export/obsidian-vault")
     async def export_obsidian_vault(body: WikiVaultExportPayload, ctx: AuthCtx) -> dict[str, Any]:
-        return await wiki_service.vault_sync.export_vault(ctx, body.vault_dir)
+        wiki_service.control_plane.assert_service_available()
+        if "admin" not in ctx.acl_roles:
+            raise HTTPException(status_code=403, detail="ADMIN_ROLE_REQUIRED")
+        raw_target = body.vault_dir.strip()
+        if not raw_target or raw_target.startswith(("/", "\\")) or Path(raw_target).is_absolute():
+            raise HTTPException(
+                status_code=400,
+                detail="VAULT_EXPORT_PATH_MUST_BE_RELATIVE_SUBDIR",
+            )
+        export_root.mkdir(parents=True, exist_ok=True)
+        try:
+            safe_dir = resolve_contained_path(export_root, raw_target)
+        except SandboxSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return await wiki_service.vault_sync.export_vault(ctx, safe_dir)
 
     # ------------------------------------------------------------------
     # Cross-Template Contracts: MeowGate /probe, Multi-View, MeowHarness ASI06 Gate & MeowFlow Saga Rollback

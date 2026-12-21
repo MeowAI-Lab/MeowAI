@@ -102,13 +102,18 @@ class HybridDocumentParser:
     async def _parse_pdf_pages(self, pdf_bytes: bytes, meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         try:
             import fitz  # type: ignore[import-not-found]
-        except ImportError:
-            # Zero-dependency fallback when PyMuPDF is not installed: treat UTF-8/synthetic PDF text
-            text = pdf_bytes.decode("utf-8", errors="ignore").strip()
-            meta["route"] = "pdf_fallback_text"
-            if not text and self._vlm_ocr_hook is not None:
+        except ImportError as exc:
+            if self._vlm_ocr_hook is not None:
                 text = await self._vlm_ocr_hook(pdf_bytes, 1)
                 meta["route"] = "pdf_vlm_ocr"
+                return text, meta
+            # RAG-02 Fail-Closed: NEVER decode raw binary PDF bytes with errors="ignore"!
+            if pdf_bytes.lstrip().startswith(b"%PDF") or b"\x00" in pdf_bytes[:1024]:
+                raise ValueError(
+                    "PDF_PARSER_UNAVAILABLE: PyMuPDF (fitz) or vlm_ocr_hook is required to parse binary PDF documents."
+                ) from exc
+            text = pdf_bytes.decode("utf-8").strip()
+            meta["route"] = "pdf_fallback_utf8_text"
             return text, meta
 
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")

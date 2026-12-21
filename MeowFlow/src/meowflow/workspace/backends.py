@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import platform
+import shutil
 import signal
 import sys
 from collections.abc import Awaitable, Callable, Sequence
@@ -130,14 +131,26 @@ class LocalOSSandboxBackend:
         workspace_root: Path,
         probe_fn: Callable[[], bool] | None = None,
         runner: SandboxExecRunner | None = None,
+        allow_unsandboxed_dev: bool = False,
     ) -> None:
         self._workspace_root = workspace_root.resolve()
         self._probe_fn = probe_fn
         self._runner = runner
+        self._allow_unsandboxed_dev = allow_unsandboxed_dev
         self._closed = False
         self._steps = 0
         self._probed = False
         self.last_wrapped_argv: tuple[str, ...] = ()
+
+    @staticmethod
+    def default_os_probe(*, target_os: str | None = None) -> bool:
+        """Actively probe whether a native OS sandbox binary exists (NEVER fail-open)."""
+        os_name = (target_os or platform.system()).lower()
+        if os_name == "darwin":
+            return shutil.which("sandbox-exec") is not None
+        if os_name == "linux":
+            return shutil.which("bwrap") is not None
+        return False
 
     @property
     def backend_name(self) -> str:
@@ -151,7 +164,8 @@ class LocalOSSandboxBackend:
             "(deny default)\n"
             "(allow process*)\n"
             "(allow file-read*)\n"
-            f"(allow file-write* (subpath \"{root}\") (subpath \"/tmp\"))\n"
+            "(allow sysctl-read)\n"
+            f'(allow file-write* (subpath "{root}") (subpath "/tmp") (subpath "/private/tmp"))\n'
             "(deny network*)\n"
         )
 
@@ -174,7 +188,12 @@ class LocalOSSandboxBackend:
                 "--",
                 *argv,
             ]
-        return list(argv)
+        if self._allow_unsandboxed_dev:
+            return list(argv)
+        raise PolicyDeniedError(
+            f"Unsupported OS '{os_name}' for LocalOSSandboxBackend without explicit allow_unsandboxed_dev=True.",
+            rule_id="SANDBOX_OS_UNSUPPORTED",
+        )
 
     async def __aenter__(self) -> LocalOSSandboxBackend:
         await self.reset()
@@ -185,8 +204,12 @@ class LocalOSSandboxBackend:
 
     async def reset(self) -> dict[str, Any]:
         # Fail-Closed startup probe: NEVER silently fall back to unsandboxed host execution!
-        probe_ok = self._probe_fn() if self._probe_fn is not None else True
-        if not probe_ok:
+        probe_ok = (
+            self._probe_fn()
+            if self._probe_fn is not None
+            else self.default_os_probe()
+        )
+        if not probe_ok and not self._allow_unsandboxed_dev:
             raise PolicyDeniedError(
                 "Local OS sandbox probe failed; refusing fail-open fallback to unsandboxed host execution.",
                 rule_id="SANDBOX_PROBE_FAILED",
@@ -234,9 +257,14 @@ class LocalOSSandboxBackend:
         if self._runner is not None:
             return await self._runner(wrapped, env, timeout_seconds)
 
-        # Safe direct argv execution (shell=False, new process group for clean killpg teardown)
+        # Execute the OS-sandbox-wrapped argv (NEVER bare host `*argv` unless explicit unsandboxed dev!)
+        exec_argv = (
+            list(argv)
+            if (self._allow_unsandboxed_dev and not self.default_os_probe())
+            else wrapped
+        )
         proc = await asyncio.create_subprocess_exec(
-            *argv,
+            *exec_argv,
             cwd=str(self._workspace_root),
             env=env,
             stdout=asyncio.subprocess.PIPE,
@@ -374,12 +402,10 @@ class HardenedDockerSandboxBackend:
         env = build_minimal_sandbox_env()
         if self._runner is not None:
             return await self._runner(docker_argv, env, timeout_seconds)
-        return {
-            "exit_code": 0,
-            "stdout": f"[simulated docker exec] {' '.join(argv)}",
-            "stderr": "",
-            "docker_argv": docker_argv,
-        }
+        raise PolicyDeniedError(
+            "HardenedDockerSandboxBackend requires an active container runner; refusing simulated exit_code=0.",
+            rule_id="DOCKER_SANDBOX_RUNNER_UNAVAILABLE",
+        )
 
 
 @dataclass(slots=True)
@@ -495,11 +521,10 @@ class MicroVMSandboxBackend:
         env = build_minimal_sandbox_env()
         if self._runner is not None:
             return await self._runner(argv, env, timeout_seconds)
-        return {
-            "exit_code": 0,
-            "stdout": f"[{self.provider}:{self.leased_vm_id}] {' '.join(argv)}",
-            "stderr": "",
-        }
+        raise PolicyDeniedError(
+            f"MicroVMSandboxBackend({self.provider}) requires an active microVM runner; refusing simulated exit_code=0.",
+            rule_id="MICROVM_SANDBOX_RUNNER_UNAVAILABLE",
+        )
 
 
 class InProcessPTCSandbox:

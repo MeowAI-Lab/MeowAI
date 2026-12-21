@@ -5,10 +5,12 @@ Note: Deliberately omits `from __future__ import annotations` so FastAPI evaluat
 """
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
+from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.protocol import KillSwitchPayload
 from pydantic import BaseModel, ConfigDict
 
 from meowflow.domain.errors import PolicyDeniedError
@@ -39,9 +41,18 @@ class ForkSessionBody(BaseModel):
     up_to_message_id: str | None = None
 
 
-class KillSwitchBody(BaseModel):
+_FLOW_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
+    StandardKillSwitchLevel.NORMAL: KillSwitchLevel.NORMAL,
+    StandardKillSwitchLevel.TOOL_SHEDDING: KillSwitchLevel.TOOL_SHEDDING,
+    StandardKillSwitchLevel.DEGRADED_READ_ONLY: KillSwitchLevel.HUMAN_FALLBACK,
+    StandardKillSwitchLevel.GLOBAL_KILL: KillSwitchLevel.GLOBAL_KILL,
+}
+
+
+class ResumeRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    level: KillSwitchLevel
+    ticket_id: str
+    decision: Literal["approve", "approved", "reject", "rejected"]
     reason: str = ""
 
 
@@ -74,6 +85,15 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
             "kill_switch_level": service.control_plane.level.value,
         }
 
+    @router.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "ready": True,
+            "service": "MeowFlow",
+            "kill_switch": service.control_plane.level.value,
+        }
+
     @router.get("/.well-known/oauth-protected-resource")
     async def oauth_protected_resource() -> dict[str, Any]:
         return service.oauth_config.metadata_document()
@@ -85,11 +105,31 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
     @router.post("/v1/runs")
     async def start_run(body: StartRunBody, principal: AuthPrincipal) -> dict[str, Any]:
         try:
-            rec = service.start_run(
+            rec = await service.astart_run(
                 principal=principal,
                 query=body.query,
                 session_id=body.session_id,
             )
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return rec.model_dump(mode="json")
+
+    @router.post("/v1/runs/{run_id}/resume")
+    async def resume_run(
+        run_id: str,
+        body: ResumeRunBody,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        try:
+            rec = await service.aresume_run(
+                principal=principal,
+                run_id=run_id,
+                ticket_id=body.ticket_id,
+                decision=body.decision,
+                reason=body.reason,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PolicyDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return rec.model_dump(mode="json")
@@ -191,11 +231,15 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         return {"deleted": service.delete_session(principal=principal, session_id=session_id)}
 
     @router.post("/v1/admin/kill-switch")
-    async def set_kill_switch(body: KillSwitchBody, principal: AuthPrincipal) -> dict[str, str]:
+    async def set_kill_switch(body: KillSwitchPayload, principal: AuthPrincipal) -> dict[str, str]:
+        try:
+            std_lv = normalize_kill_switch_level(level=body.level, active=body.active)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
             return service.set_kill_switch(
                 principal=principal,
-                level=body.level,
+                level=_FLOW_KS_MAP[std_lv],
                 reason=body.reason,
             )
         except PolicyDeniedError as exc:

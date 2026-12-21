@@ -90,6 +90,9 @@ FORBIDDEN_TERMS = (
     "generic_platform_demo",
     "generic_ontology",
     "generic_workflow",
+    "bus-gateway-v3",
+    "scenario-chip-",
+    "16V\u00b12V",
 )
 
 PATTERN = re.compile("|".join(re.escape(t) for t in FORBIDDEN_TERMS), re.IGNORECASE)
@@ -103,6 +106,8 @@ SKIP_DIRS = {
     ".ruff_cache",
     ".git",
     ".meow-runtime",
+    "test-results",
+    "playwright-report",
 }
 CHECK_EXTS = {
     ".py",
@@ -121,9 +126,42 @@ CHECK_EXTS = {
 }
 
 
+SIBLING_PACKAGES: dict[str, str] = {
+    "MeowRAG": "meowrag",
+    "MeowWiki": "meowwiki",
+    "MeowFlow": "meowflow",
+    "MeowHarness": "meowharness",
+    "MeowGate": "meowgate",
+    "MeowVoice": "meowvoice",
+    "MeowHub": "meowhub",
+}
+_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.MULTILINE)
+
+
+def check_single_repo_isolation() -> list[str]:
+    """Ensure no Python template repo directly imports another sibling template (only itself + meowcore)."""
+    iso_violations: list[str] = []
+    all_pkgs = set(SIBLING_PACKAGES.values())
+    for repo_name, own_pkg in SIBLING_PACKAGES.items():
+        src_dir = ROOT / repo_name / "src"
+        if not src_dir.exists():
+            continue
+        forbidden_pkgs = all_pkgs - {own_pkg}
+        for py_file in sorted(src_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            for m in _IMPORT_RE.finditer(text):
+                top_mod = m.group(1)
+                if top_mod in forbidden_pkgs:
+                    iso_violations.append(
+                        f"[CROSS_REPO_IMPORT:{top_mod}] {py_file.relative_to(ROOT)} illegally imports sibling '{top_mod}'"
+                    )
+    return iso_violations
+
+
 def main() -> int:
     self_path = Path(__file__).resolve()
     violations: list[str] = []
+    violations.extend(check_single_repo_isolation())
 
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]

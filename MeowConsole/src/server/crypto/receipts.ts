@@ -450,6 +450,22 @@ export class ApprovalControlPlane {
     }
   }
 
+  /**
+   * Transition a ticket into EMILIA `INDETERMINATE_RECONCILE_REQUIRED` state when
+   * downstream backend approval dispatch fails or times out (W1-10).
+   */
+  markIndeterminate(ticketId: string, hint: string): ApprovalTicketView | null {
+    const t = this.tickets.get(ticketId);
+    if (!t) return null;
+    const updated: InternalApprovalTicket = {
+      ...t,
+      status: "INDETERMINATE_RECONCILE_REQUIRED",
+      emiliaReconcileHint: hint,
+    };
+    this.tickets.set(ticketId, updated);
+    return this.toPublicView(updated);
+  }
+
   listTickets(tenantId: string): ApprovalTicketView[] {
     const nowMs = Date.now();
     const out: ApprovalTicketView[] = [];

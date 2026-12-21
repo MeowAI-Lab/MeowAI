@@ -10,7 +10,13 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.core.transcript import EventSourcedTranscriptStore
-from meowharness.domain.errors import HookBlockedError, ToolResultEnvelope
+from meowharness.domain.errors import (
+    HookBlockedError,
+    LoopDetectedError,
+    MeowHarnessError,
+    PolicyDeniedError,
+    ToolResultEnvelope,
+)
 from meowharness.domain.models import (
     Message,
     ModelResponse,
@@ -150,6 +156,34 @@ class PureHarnessLoop:
         self.transcript = transcript
         self.env = env or DeterministicEnv.deterministic(namespace="loop")
 
+    def _new_run_budget(self) -> PerRunBudgetController:
+        """Create an isolated per-run budget controller (prevents cross-run/cross-tenant spend bleed)."""
+        return PerRunBudgetController(
+            pricing=self.budget.pricing,
+            limits=self.budget.limits,
+            clock=self.budget._clock,
+            max_steps=self.budget.max_steps,
+            max_total_tokens=self.budget.max_total_tokens,
+            max_wall_seconds=self.budget.max_wall_seconds,
+        )
+
+    def _new_run_doom_loop(self) -> DoomLoopDetector:
+        """Create an isolated per-run doom-loop detector."""
+        return DoomLoopDetector(
+            soft_repeat=self.doom_loop.soft_repeat,
+            hard_repeat=self.doom_loop.hard_repeat,
+            mistake_hitl=self.doom_loop.mistake_hitl,
+        )
+
+    def _new_run_fides(self) -> FidesGuard:
+        """Create an isolated per-run Fides information-flow taint guard (zero cross-tenant taint leakage)."""
+        return FidesGuard(
+            pii=self.fides.pii,
+            scrubber=self.fides.scrubber,
+            canary=self.fides.canary,
+            egress_tools=self.fides.egress_tools,
+        )
+
     async def execute_governed_tool(
         self,
         call: ToolCall,
@@ -159,10 +193,14 @@ class PureHarnessLoop:
         idempotency_key: str | None = None,
         *,
         receipts: tuple[SignedReceipt, SignedReceipt] | None = None,
+        run_fides: FidesGuard | None = None,
+        run_doom_loop: DoomLoopDetector | None = None,
     ) -> ToolResult:
         """SINGLE MANDATORY SPINE: Tool, PTC, Subagent, Skill & Browser ALL pass through here."""
+        fides_guard = run_fides or self.fides
+        doom_guard = run_doom_loop or self.doom_loop
         self.circuit_breaker.assert_closed(tool.spec.name)
-        self.fides.assert_tool_safe(tool_name=tool.spec.name, arguments=call.arguments)
+        fides_guard.assert_tool_safe(tool_name=tool.spec.name, arguments=call.arguments)
         await self.policy.authorize_tool(
             spec=tool.spec,
             arguments=call.arguments,
@@ -193,9 +231,9 @@ class PureHarnessLoop:
             )
 
         self.circuit_breaker.record(tool.spec.name, failed=tr.is_error)
-        tr = self.fides.sanitize_tool_result(tr)
+        tr = fides_guard.sanitize_tool_result(tr)
         tr = self.compaction.spill_tool_result_if_oversized(tr)
-        self.doom_loop.observe_tool(
+        doom_guard.observe_tool(
             tool_name=tool.spec.name, arguments=call.arguments, is_error=tr.is_error
         )
         await self.hooks.dispatch(
@@ -205,16 +243,63 @@ class PureHarnessLoop:
         )
         return tr
 
+    async def _execute_tool_paired(
+        self,
+        call: ToolCall,
+        tool: ToolProtocol,
+        principal: Principal,
+        *,
+        idempotency_key: str | None = None,
+        receipts: tuple[SignedReceipt, SignedReceipt] | None = None,
+        run_fides: FidesGuard,
+        run_doom_loop: DoomLoopDetector,
+    ) -> ToolResult:
+        """Execute a governed tool inside arun(), converting governance/loop denials into paired ToolResults."""
+        try:
+            return await self.execute_governed_tool(
+                call,
+                tool,
+                principal,
+                "tool",
+                idempotency_key,
+                receipts=receipts,
+                run_fides=run_fides,
+                run_doom_loop=run_doom_loop,
+            )
+        except (PolicyDeniedError, HookBlockedError, LoopDetectedError, MeowHarnessError) as exc:
+            err_code = getattr(exc, "error_code", type(exc).__name__.upper())
+            return ToolResult(
+                call_id=call.call_id,
+                tool_name=tool.spec.name,
+                envelope=ToolResultEnvelope.failure(
+                    error_code=str(err_code),
+                    hint=str(exc),
+                ),
+                is_error=True,
+            )
+
     async def _flush_read_batch(
         self,
         read_batch: list[tuple[ToolCall, ToolProtocol]],
         tool_results: list[ToolResult],
         principal: Principal,
+        *,
+        run_fides: FidesGuard,
+        run_doom_loop: DoomLoopDetector,
     ) -> None:
         if not read_batch:
             return
         batch_out = await asyncio.gather(
-            *[self.execute_governed_tool(tc, t_obj, principal, "tool") for tc, t_obj in read_batch]
+            *[
+                self._execute_tool_paired(
+                    tc,
+                    t_obj,
+                    principal,
+                    run_fides=run_fides,
+                    run_doom_loop=run_doom_loop,
+                )
+                for tc, t_obj in read_batch
+            ]
         )
         tool_results.extend(batch_out)
         read_batch.clear()
@@ -234,6 +319,9 @@ class PureHarnessLoop:
     ) -> HarnessRunResult:
         ctrl = control or LiveTurnControl()
         run_id = self.env.id_gen.next_id("run")
+        run_budget = self._new_run_budget()
+        run_doom_loop = self._new_run_doom_loop()
+        run_fides = self._new_run_fides()
         events: list[RunEvent] = []
         workspace_mutated = False
         total_usage = UsageMetrics()
@@ -251,7 +339,7 @@ class PureHarnessLoop:
             )
 
         await self.hooks.dispatch(HookEvent.SESSION_START, {"session_id": session_id, "run_id": run_id})
-        safe_user = self.fides.inspect_user_input(user_input)
+        safe_user = run_fides.inspect_user_input(user_input)
         await self.hooks.dispatch(HookEvent.USER_PROMPT_SUBMIT, {"text": safe_user})
 
         messages: list[Message] = [
@@ -282,14 +370,14 @@ class PureHarnessLoop:
                     run_id=run_id, session_id=session_id, stop_reason=StopReason.ABORTED,
                     steps_used=steps_used, workspace_mutated=workspace_mutated,
                     final_answer=final_answer, messages=messages, total_usage=total_usage,
-                    exact_usd_spent=str(self.budget.settled_usd), events=events,
+                    exact_usd_spent=str(run_budget.settled_usd), events=events,
                 )
 
             for steer_msg in ctrl.drain_steers():
                 m_steer = Message(
                     message_id=self.env.id_gen.next_id("steer"),
                     role="user",
-                    content=f"<steer>{self.fides.inspect_user_input(steer_msg)}</steer>",
+                    content=f"<steer>{run_fides.inspect_user_input(steer_msg)}</steer>",
                 )
                 messages.append(m_steer)
                 _emit("steer_injected", {"text": steer_msg})
@@ -306,7 +394,7 @@ class PureHarnessLoop:
                 summary_id=f"{run_id}_{steps_used}",
             )
             est_in = self.compaction.estimate_tokens(prepared)
-            tool_choice = "none" if self.budget.is_in_wrap_up_window() else "auto"
+            tool_choice = "none" if run_budget.is_in_wrap_up_window() else "auto"
             cache_hints = build_provider_cache_hints(
                 provider=self.llm.provider_name,
                 messages=prepared,
@@ -319,7 +407,7 @@ class PureHarnessLoop:
                 "month": f"month:{principal.tenant_id}:{self.env.clock.now_utc().strftime('%Y-%m')}",
                 "total": f"total:{principal.tenant_id}",
             }
-            res = await self.budget.reserve(
+            res = await run_budget.reserve(
                 reservation_id=self.env.id_gen.next_id("res"),
                 model=active_model,
                 estimated_input_tokens=est_in,
@@ -356,7 +444,7 @@ class PureHarnessLoop:
                         call_fn=_raw_call,
                     )
             except Exception as exc:
-                await self.budget.block_fail_closed(res, f"Model call failed: {exc}")
+                await run_budget.block_fail_closed(res, f"Model call failed: {exc}")
                 self.otel.record(
                     GenAISpan(
                         trace_id=trace_id,
@@ -368,9 +456,9 @@ class PureHarnessLoop:
                 )
                 raise
 
-            actual_usd = await self.budget.settle(res, response.usage)
+            actual_usd = await run_budget.settle(res, response.usage)
             self.compaction.calibrate_after_response(est_in, response.usage)
-            response = self.fides.guard_model_output(response)
+            response = run_fides.guard_model_output(response)
             if self.evidence_registry is not None and response.message.content:
                 cleaned_txt, viols = self.evidence_registry.verify_citations(response.message.content)
                 if viols:
@@ -404,7 +492,7 @@ class PureHarnessLoop:
                     run_id=run_id, session_id=session_id, stop_reason=StopReason.REFUSAL,
                     steps_used=steps_used, workspace_mutated=workspace_mutated,
                     final_answer=final_answer, messages=messages, total_usage=total_usage,
-                    exact_usd_spent=str(self.budget.settled_usd), events=events,
+                    exact_usd_spent=str(run_budget.settled_usd), events=events,
                 )
 
             if response.stop_reason == StopReason.PAUSE_TURN and not has_tool_use(response):
@@ -421,7 +509,13 @@ class PureHarnessLoop:
                 for tc in response.message.tool_calls:
                     tool_obj = self.tool_map.get(tc.name)
                     if tool_obj is None:
-                        await self._flush_read_batch(read_batch, tool_results, principal)
+                        await self._flush_read_batch(
+                            read_batch,
+                            tool_results,
+                            principal,
+                            run_fides=run_fides,
+                            run_doom_loop=run_doom_loop,
+                        )
                         tool_results.append(
                             ToolResult(
                                 call_id=tc.call_id,
@@ -437,22 +531,36 @@ class PureHarnessLoop:
                     if parallel_reads and tool_obj.spec.permission_tier == PermissionTier.L0_READ:
                         read_batch.append((tc, tool_obj))
                     else:
-                        await self._flush_read_batch(read_batch, tool_results, principal)
+                        await self._flush_read_batch(
+                            read_batch,
+                            tool_results,
+                            principal,
+                            run_fides=run_fides,
+                            run_doom_loop=run_doom_loop,
+                        )
                         pair = receipts_by_tool.get(tc.name) if receipts_by_tool else None
-                        tr = await self.execute_governed_tool(
+                        tr = await self._execute_tool_paired(
                             tc,
                             tool_obj,
                             principal,
-                            "tool",
-                            tc.arguments.get("idempotency_key"),
+                            idempotency_key=tc.arguments.get("idempotency_key"),
                             receipts=pair,
+                            run_fides=run_fides,
+                            run_doom_loop=run_doom_loop,
                         )
                         if tool_obj.spec.mutates_workspace and tr.envelope.ok:
                             workspace_mutated = True
                         tool_results.append(tr)
-                await self._flush_read_batch(read_batch, tool_results, principal)
+                await self._flush_read_batch(
+                    read_batch,
+                    tool_results,
+                    principal,
+                    run_fides=run_fides,
+                    run_doom_loop=run_doom_loop,
+                )
 
                 for tr in tool_results:
+                    _emit("tool_executed", {"tool": tr.tool_name, "ok": tr.envelope.ok, "call_id": tr.call_id})
                     t_msg = Message(
                         message_id=self.env.id_gen.next_id("tr"),
                         role="tool",
@@ -475,7 +583,7 @@ class PureHarnessLoop:
                         steps_used=steps_used, workspace_mutated=workspace_mutated,
                         verifier_status=VerifierStatus.LIMIT, final_answer=final_answer,
                         messages=messages, total_usage=total_usage,
-                        exact_usd_spent=str(self.budget.settled_usd), events=events,
+                        exact_usd_spent=str(run_budget.settled_usd), events=events,
                     )
                 messages.append(Message(message_id=self.env.id_gen.next_id("hk"), role="user", content=exc.stderr_feedback))
                 continue
@@ -495,7 +603,7 @@ class PureHarnessLoop:
                             steps_used=steps_used, workspace_mutated=workspace_mutated,
                             verifier_status=v_res.status, final_answer=final_answer,
                             messages=messages, total_usage=total_usage,
-                            exact_usd_spent=str(self.budget.settled_usd), events=events,
+                            exact_usd_spent=str(run_budget.settled_usd), events=events,
                         )
                     messages.append(
                         Message(
@@ -512,7 +620,7 @@ class PureHarnessLoop:
                 steps_used=steps_used, workspace_mutated=workspace_mutated,
                 verifier_status=last_verifier_status or VerifierStatus.ALLOW,
                 final_answer=final_answer, messages=messages, total_usage=total_usage,
-                exact_usd_spent=str(self.budget.settled_usd), events=events,
+                exact_usd_spent=str(run_budget.settled_usd), events=events,
             )
 
         return HarnessRunResult(
@@ -520,5 +628,5 @@ class PureHarnessLoop:
             steps_used=steps_used, workspace_mutated=workspace_mutated,
             verifier_status=last_verifier_status, final_answer=final_answer,
             messages=messages, total_usage=total_usage,
-            exact_usd_spent=str(self.budget.settled_usd), events=events,
+            exact_usd_spent=str(run_budget.settled_usd), events=events,
         )

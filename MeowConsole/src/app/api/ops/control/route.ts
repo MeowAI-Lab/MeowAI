@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { KillSwitchLevelSchema } from "@/shared/protocol";
 import { resolvePrincipalFromRequest, verifyMutationSecurity } from "@/server/auth/session";
+import {
+  broadcastKillSwitchToBackends,
+  type BackendBroadcastResult,
+} from "@/server/adapters/backend-adapters";
 import { getConsoleRuntime } from "@/server/runtime";
+import { parseOrCreateTraceparent } from "@/server/telemetry/otel";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,9 +55,19 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   const runtimeSvc = getConsoleRuntime();
+  const trace = parseOrCreateTraceparent(req.headers.get("traceparent"));
   const cmd = parsed.data;
+  let backendBroadcast: BackendBroadcastResult[] | undefined;
+
   if (cmd.action === "set_kill_switch") {
     runtimeSvc.setKillSwitch(cmd.level, cmd.reason);
+    // W1-10: Broadcast kill switch to all 7 registered backends & return per-service results!
+    backendBroadcast = await broadcastKillSwitchToBackends(
+      principal,
+      trace.traceparent,
+      cmd.level,
+      cmd.reason,
+    );
   } else if (cmd.action === "toggle_tool_shedding") {
     runtimeSvc.toggleToolShedding(cmd.toolName, cmd.shed);
   } else if (cmd.action === "set_quota_hard_exceeded") {
@@ -74,5 +89,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       spendCapMicroUsd: ops.spendCapMicroUsd,
       quotaHardExceeded: ops.quotaHardExceeded,
     },
+    ...(backendBroadcast !== undefined
+      ? {
+          backendBroadcast,
+          allBackendsAcked: backendBroadcast.every((r) => r.ok),
+        }
+      : {}),
   });
 }

@@ -211,6 +211,7 @@ class AgenticRAGHarness:
         request: QueryRequest,
         *,
         budget: RunBudgetController | None = None,
+        emit_completed: bool = True,
     ) -> QueryResponse:
         ctx = require_request_context()
         if self.kill_switch_active:
@@ -298,6 +299,8 @@ class AgenticRAGHarness:
                     calls=response.tool_calls,
                     seen_calls=seen_calls,
                     tool_strikes=tool_strikes,
+                    enforced_category=request.category_filter,
+                    default_top_k=request.top_k,
                 )
                 for res in results:
                     for ev in res.evidence_items:
@@ -359,15 +362,16 @@ class AgenticRAGHarness:
                 final_citations = []
                 break
 
-        await self._event_store.append(
-            ctx.run_id,
-            "completed",
-            {
-                "turns_used": turns_used,
-                "refused": refused,
-                "cost_usd_exact": str(run_budget.spent),
-            },
-        )
+        if emit_completed:
+            await self._event_store.append(
+                ctx.run_id,
+                "completed",
+                {
+                    "turns_used": turns_used,
+                    "refused": refused,
+                    "cost_usd_exact": str(run_budget.spent),
+                },
+            )
         events = await self._event_store.replay_since(ctx.run_id, last_seq=0)
 
         return QueryResponse(
@@ -389,10 +393,18 @@ class AgenticRAGHarness:
         calls: list[ToolCall],
         seen_calls: set[str],
         tool_strikes: dict[str, int],
+        enforced_category: str | None = None,
+        default_top_k: int = 6,
     ) -> list[ToolResult]:
         """Run read-only tool calls concurrently with loop/strike/shedding guards."""
         tasks = [
-            self._execute_single_tool(call=c, seen_calls=seen_calls, tool_strikes=tool_strikes)
+            self._execute_single_tool(
+                call=c,
+                seen_calls=seen_calls,
+                tool_strikes=tool_strikes,
+                enforced_category=enforced_category,
+                default_top_k=default_top_k,
+            )
             for c in calls
         ]
         return list(await asyncio.gather(*tasks))
@@ -403,6 +415,8 @@ class AgenticRAGHarness:
         call: ToolCall,
         seen_calls: set[str],
         tool_strikes: dict[str, int],
+        enforced_category: str | None = None,
+        default_top_k: int = 6,
     ) -> ToolResult:
         ctx = require_request_context()
         await self._event_store.append(
@@ -449,8 +463,10 @@ class AgenticRAGHarness:
 
             if call.name == "kb_search":
                 query = str(call.arguments.get("query", "")).strip()
-                top_k = int(call.arguments.get("top_k", 6))
-                category = call.arguments.get("category")
+                raw_top_k = int(call.arguments.get("top_k", default_top_k))
+                top_k = max(1, min(raw_top_k, default_top_k))
+                # A-06: Caller-supplied category_filter is authoritative and CANNOT be bypassed by LLM tool args!
+                category = enforced_category if enforced_category is not None else call.arguments.get("category")
                 q_vecs = await self._embedding.embed([query], role="query")
                 candidates = await self._vector_index.search_hybrid(
                     ctx,

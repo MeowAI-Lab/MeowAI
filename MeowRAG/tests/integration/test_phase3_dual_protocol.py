@@ -118,6 +118,25 @@ async def test_rest_api_sse_auth_dns_rebinding_sessions_memory_and_admin_control
         assert "id: 2\n" not in replay_resp.text
         assert "event: completed" in replay_resp.text
 
+        # W0-05: Cross-tenant & cross-owner IDOR MUST be rejected on replay / cancel / steer
+        other_tenant_token = issue_dev_jwt(
+            tenant_id="tenant_other_evil",
+            user_id="attacker",
+            acl_roles=["public", "engineer", "admin"],
+        )
+        other_user_token = issue_dev_jwt(
+            tenant_id=DEFAULT_TENANT_ID,
+            user_id="other_colleague",
+            acl_roles=["public", "engineer"],
+        )
+        for bad_tok in (other_tenant_token, other_user_token):
+            bad_hdr = {"Authorization": f"Bearer {bad_tok}"}
+            assert (await client.get(f"/v1/runs/{run_id}/events", headers=bad_hdr)).status_code == 404
+            assert (await client.post(f"/v1/runs/{run_id}/cancel", headers=bad_hdr)).status_code == 404
+            assert (
+                await client.post(f"/v1/runs/{run_id}/steer", json={"instruction": "hijack"}, headers=bad_hdr)
+            ).status_code == 404
+
         # 6. Memory write + physical Right-to-be-Forgotten via REST
         m_write = await client.post(
             "/v1/memories",

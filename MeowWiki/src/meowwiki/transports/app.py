@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from meowcore.governance import StandardKillSwitchController
+from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
 from meowcore.protocol import KillSwitchPayload
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -112,6 +113,7 @@ def create_wiki_only_app(
     require_mcp_auth: bool = True,
     stateless_mcp_http: bool = True,
     max_body_bytes: int = 2_000_000,
+    vault_export_root: Path | None = None,
 ) -> FastAPI:
     """Create 100% standalone Enterprise LLM Wiki ASGI app (REST + Stateless MCP + A2A + OAuth 9728)."""
     verifier = auth_verifier or BearerAuthVerifier(expected_audience=resource_url)
@@ -157,9 +159,6 @@ def create_wiki_only_app(
             },
         )
 
-    kill_switch = StandardKillSwitchController()
-    app.state.kill_switch = kill_switch
-
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         return {
@@ -168,24 +167,41 @@ def create_wiki_only_app(
             "version": __version__,
             "mode": "wiki-only",
             "allow_wiki_write": allow_wiki_write,
-            "kill_switch": kill_switch.state.level.value,
+            "kill_switch": wiki_service.control_plane.kill_switch_level,
+            "kill_switch_active": wiki_service.control_plane.kill_switch_active,
+        }
+
+    @app.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        return {
+            "status": "ready" if wiki_service.ready else "draining",
+            "ready": wiki_service.ready,
+            "service": "MeowWiki",
+            "version": __version__,
+            "kill_switch": wiki_service.control_plane.kill_switch_level,
         }
 
     @app.post("/v1/admin/kill-switch")
-    async def set_kill_switch(req: KillSwitchPayload) -> dict[str, Any]:
+    async def set_kill_switch(
+        req: KillSwitchPayload,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        ctx = verifier.verify_authorization_header(authorization)
+        if "admin" not in ctx.acl_roles:
+            raise HTTPException(status_code=403, detail="ADMIN_ROLE_REQUIRED")
         try:
-            state = kill_switch.update(
-                level=req.level,
-                active=req.active,
-                reason=req.reason,
-                updated_by=req.updated_by,
-            )
+            resolved = normalize_kill_switch_level(level=req.level, active=req.active)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        wiki_service.control_plane.apply_standard_level(resolved, reason=req.reason)
         return {
             "ok": True,
             "service": "MeowWiki",
-            **state.to_dict(),
+            "level": resolved.value,
+            "active": resolved != StandardKillSwitchLevel.NORMAL,
+            "kill_switch_active": wiki_service.control_plane.kill_switch_active,
+            "reason": wiki_service.control_plane.kill_switch_reason or f"set_{resolved.value}",
+            "updated_by": ctx.user_id,
         }
 
     @app.get("/.well-known/oauth-protected-resource")
@@ -210,6 +226,12 @@ def create_wiki_only_app(
             "authentication": {"schemes": ["Bearer"], "credentials_location": "header_only"},
         }
 
-    app.include_router(build_wiki_rest_router(wiki_service=wiki_service, auth_verifier=verifier))
+    app.include_router(
+        build_wiki_rest_router(
+            wiki_service=wiki_service,
+            auth_verifier=verifier,
+            vault_export_root=vault_export_root,
+        )
+    )
     app.mount("/mcp", mcp_http_app)
     return app

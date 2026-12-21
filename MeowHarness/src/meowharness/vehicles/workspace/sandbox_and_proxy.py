@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import os
 import platform
 import secrets
+import shutil
 import signal
 import socket
 import sys
@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
+
+from meowcore.security import is_forbidden_ip as _core_is_forbidden_ip
 
 from meowharness.domain.errors import PolicyDeniedError
 from meowharness.domain.models import Principal, ToolCall, ToolResult
@@ -132,13 +134,26 @@ class LocalOSSandboxBackend:
         workspace_root: Path,
         probe_fn: Callable[[], bool] | None = None,
         runner: SandboxExecRunner | None = None,
+        allow_unsandboxed_dev: bool = False,
     ) -> None:
         self._root = workspace_root.resolve()
         self._probe_fn = probe_fn
         self._runner = runner
+        self._allow_unsandboxed_dev = allow_unsandboxed_dev
         self._closed = False
         self._probed = False
         self._steps = 0
+        self.last_wrapped_argv: tuple[str, ...] = ()
+
+    @staticmethod
+    def default_os_probe(*, target_os: str | None = None) -> bool:
+        """Actively probe whether a native OS sandbox binary exists (NEVER fail-open)."""
+        os_name = (target_os or platform.system()).lower()
+        if os_name == "darwin":
+            return shutil.which("sandbox-exec") is not None
+        if os_name == "linux":
+            return shutil.which("bwrap") is not None
+        return False
 
     @property
     def backend_name(self) -> str:
@@ -146,8 +161,9 @@ class LocalOSSandboxBackend:
 
     def build_seatbelt_profile(self) -> str:
         return (
-            "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n"
-            f"(allow file-write* (subpath \"{self._root}\") (subpath \"/tmp\"))\n(deny network*)\n"
+            "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow sysctl-read)\n"
+            f'(allow file-write* (subpath "{self._root}") (subpath "/tmp") (subpath "/private/tmp"))\n'
+            "(deny network*)\n"
         )
 
     def build_wrapped_argv(self, argv: Sequence[str], *, target_os: str | None = None) -> list[str]:
@@ -159,10 +175,16 @@ class LocalOSSandboxBackend:
                 "bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent",
                 "--bind", str(self._root), str(self._root), "--", *argv,
             ]
-        return list(argv)
+        if self._allow_unsandboxed_dev:
+            return list(argv)
+        raise PolicyDeniedError(
+            f"Unsupported OS '{os_name}' for LocalOSSandboxBackend without explicit allow_unsandboxed_dev=True.",
+            rule_id="SANDBOX_OS_UNSUPPORTED",
+        )
 
     async def reset(self) -> dict[str, Any]:
-        if self._probe_fn is not None and not self._probe_fn():
+        probe_ok = self._probe_fn() if self._probe_fn is not None else self.default_os_probe()
+        if not probe_ok and not self._allow_unsandboxed_dev:
             raise PolicyDeniedError(
                 "Local OS sandbox probe failed; refusing fail-open unsandboxed fallback.",
                 rule_id="SANDBOX_PROBE_FAILED",
@@ -194,10 +216,16 @@ class LocalOSSandboxBackend:
             await self.reset()
         env = build_minimal_sandbox_env(str(self._root))
         wrapped = self.build_wrapped_argv(argv)
+        self.last_wrapped_argv = tuple(wrapped)
         if self._runner is not None:
             return await self._runner(wrapped, env, timeout_seconds)
+        exec_argv = (
+            list(argv)
+            if (self._allow_unsandboxed_dev and not self.default_os_probe())
+            else wrapped
+        )
         proc = await asyncio.create_subprocess_exec(
-            *argv,
+            *exec_argv,
             cwd=str(self._root),
             env=env,
             stdout=asyncio.subprocess.PIPE,
@@ -288,7 +316,10 @@ class HardenedDockerSandboxBackend:
         env = build_minimal_sandbox_env()
         if self._runner is not None:
             return await self._runner(docker_argv, env, timeout_seconds)
-        return {"exit_code": 0, "stdout": "", "stderr": "", "docker_argv": docker_argv}
+        raise PolicyDeniedError(
+            "HardenedDockerSandboxBackend requires an active container runner; refusing simulated exit_code=0.",
+            rule_id="DOCKER_SANDBOX_RUNNER_UNAVAILABLE",
+        )
 
 
 @dataclass(slots=True)
@@ -364,7 +395,10 @@ class MicroVMSandboxBackend:
         env = build_minimal_sandbox_env()
         if self._runner is not None:
             return await self._runner(argv, env, timeout_seconds)
-        return {"exit_code": 0, "stdout": f"[{self.provider}:{self.leased_vm_id}]", "stderr": ""}
+        raise PolicyDeniedError(
+            f"MicroVMSandboxBackend({self.provider}) requires an active microVM runner; refusing simulated exit_code=0.",
+            rule_id="MICROVM_SANDBOX_RUNNER_UNAVAILABLE",
+        )
 
 
 class InProcessPTCSandbox:
@@ -399,37 +433,11 @@ class InProcessPTCSandbox:
         }
 
 
-_BLOCKED_NETS = (
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-    ipaddress.ip_network("fd00:ec2::254/128"),
-)
-
-
-def _unpack_ip(ip_text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    addr = ipaddress.ip_address(ip_text)
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None:
-            return addr.ipv4_mapped
-        if addr.sixtofour is not None:
-            return addr.sixtofour
-        if addr.teredo is not None:
-            return addr.teredo[1]
-    return addr
-
-
 def is_ip_blocked(ip_text: str) -> bool:
-    addr = _unpack_ip(ip_text)
-    if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast:
-        return True
-    return any(addr in net for net in _BLOCKED_NETS)
+    bad, reason = _core_is_forbidden_ip(ip_text)
+    if bad and reason.startswith("UNPARSEABLE_IP:"):
+        raise ValueError(f"Not an IP literal: {ip_text}")
+    return bad
 
 
 class DnsPinningSsrfGuard:

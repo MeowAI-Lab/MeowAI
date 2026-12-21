@@ -24,6 +24,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
@@ -40,6 +41,33 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _format_es2015_number(value: float) -> str:
+    """Exact RFC 8785 §3.2.2.3 (ECMAScript Number::toString) IEEE-754 double serialization."""
+    if not math.isfinite(value):
+        raise ValueError("JCS_NON_FINITE_NUMBER: NaN/Infinity forbidden in RFC 8785 JCS")
+    if value == 0.0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    dec = Decimal(repr(abs(value)))
+    tup = dec.as_tuple()
+    assert isinstance(tup.exponent, int)
+    digits = "".join(str(d) for d in tup.digits).rstrip("0")
+    exp = tup.exponent + (len(tup.digits) - len(digits))
+    k = len(digits)
+    n = k + exp
+
+    if k <= n <= 21:
+        return sign + digits + ("0" * (n - k))
+    if 0 < n <= 21:
+        return sign + digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return sign + "0." + ("0" * (-n)) + digits
+    mantissa = digits[0] if k == 1 else f"{digits[0]}.{digits[1:]}"
+    e = n - 1
+    e_sign = "+" if e > 0 else "-"
+    return f"{sign}{mantissa}e{e_sign}{abs(e)}"
+
+
 def canonicalize_jcs(value: Any) -> str:
     """RFC 8785 deterministic canonical JSON with UTF-16 code-unit key ordering."""
     if value is None:
@@ -49,13 +77,7 @@ def canonicalize_jcs(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("JCS_NON_FINITE_NUMBER: NaN/Infinity forbidden in RFC 8785 JCS")
-        if value == 0.0:
-            return "0"
-        if value.is_integer() and abs(value) < 1e21:
-            return str(int(value))
-        return json.dumps(value, ensure_ascii=False)
+        return _format_es2015_number(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (list, tuple)):
@@ -127,17 +149,21 @@ def verify_hmac_ui_challenge(
         return False, "HMAC_CHALLENGE_TAMPERED", None
     parsed: dict[str, Any] = parsed_raw
 
-    if expected_ticket_id is not None and parsed.get("ticketId") != expected_ticket_id:
+    ticket_val = parsed.get("ticketId", parsed.get("ticket_id"))
+    tenant_val = parsed.get("tenantId", parsed.get("tenant_id"))
+    digest_val = parsed.get("actionDigest", parsed.get("payload_sha256"))
+    expires_at_raw = parsed.get("expiresAt", parsed.get("expires_at"))
+
+    if expected_ticket_id is not None and ticket_val != expected_ticket_id:
         return False, "HMAC_CHALLENGE_TAMPERED", None
-    if expected_tenant_id is not None and parsed.get("tenantId") != expected_tenant_id:
+    if expected_tenant_id is not None and tenant_val != expected_tenant_id:
         return False, "HMAC_CHALLENGE_TAMPERED", None
     if expected_version is not None and parsed.get("expectedVersion") != expected_version:
         return False, "HMAC_CHALLENGE_TAMPERED", None
-    if expected_action_digest is not None and parsed.get("actionDigest") != expected_action_digest:
+    if expected_action_digest is not None and digest_val != expected_action_digest:
         return False, "CONFUSED_DEPUTY_DIGEST_MISMATCH", None
     if expected_policy_version is not None and parsed.get("policyVersion") != expected_policy_version:
         return False, "STALE_POLICY_VERSION", None
-    expires_at_raw = parsed.get("expiresAt")
     if isinstance(expires_at_raw, str):
         ts = now or datetime.now(UTC)
         exp = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))

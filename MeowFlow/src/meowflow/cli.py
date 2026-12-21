@@ -20,14 +20,24 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("info", help="Print MeowFlow architecture info")
 
     serve_p = sub.add_parser("serve", help="Start unified REST+SSE/AG-UI + FastMCP HTTP server")
-    serve_p.add_argument("host", nargs="?", default="127.0.0.1")
-    serve_p.add_argument("port", nargs="?", type=int, default=8010)
+    serve_p.add_argument("pos_host", nargs="?", default=None)
+    serve_p.add_argument("pos_port", nargs="?", type=int, default=None)
+    serve_p.add_argument("--host", default=None)
+    serve_p.add_argument("--port", type=int, default=None)
+    serve_p.add_argument(
+        "--sqlite-path",
+        default=None,
+        help="Disk SQLite WAL persistence path (default: $MEOWFLOW_SQLITE_PATH or .meowflow_state.db)",
+    )
 
-    sub.add_parser("mcp-stdio", help="Start FastMCP over Stdio (all logs strictly on stderr)")
+    mcp_p = sub.add_parser("mcp-stdio", help="Start FastMCP over Stdio (all logs strictly on stderr)")
+    mcp_p.add_argument("--sqlite-path", default=None)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import os
+
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -50,8 +60,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         from meowflow.transports import MeowFlowService, create_app
 
-        app = create_app(MeowFlowService())
-        uvicorn.run(app, host=str(args.host), port=int(args.port))
+        host = str(args.host or args.pos_host or "127.0.0.1")
+        port = int(args.port if args.port is not None else (args.pos_port if args.pos_port is not None else 8010))
+        db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"
+        app = create_app(MeowFlowService(sqlite_path=db_path))
+        uvicorn.run(app, host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
@@ -59,7 +72,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.basicConfig(stream=sys.stderr, level=logging.INFO)
         from meowflow.transports import MeowFlowService, build_mcp_server
 
-        mcp = build_mcp_server(MeowFlowService())
+        db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"
+        mcp = build_mcp_server(MeowFlowService(sqlite_path=db_path))
         mcp.run(transport="stdio")
         return 0
 

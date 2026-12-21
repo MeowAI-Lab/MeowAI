@@ -2,7 +2,7 @@
 
 Scopes (ADK / Ch 6):
 - `session` : single conversation thread
-- `user:`   : cross-session user preference (e.g. "默认推荐写字楼 4000K NGR<16 方案")
+- `user:`   : cross-session user preference (e.g. "默认使用简洁结构化中文输出")
 - `app:`    : tenant-wide business preference (requires reviewed/admin write in production)
 - `temp:`   : single-turn scratchpad (auto-cleared via `clear_temp_scope`)
 

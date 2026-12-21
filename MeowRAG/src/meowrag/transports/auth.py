@@ -120,16 +120,19 @@ class DNSRebindingGuardMiddleware(BaseHTTPMiddleware):
         allowed_origins: set[str] | None = None,
     ) -> None:
         super().__init__(app)
-        self._allowed_hosts = allowed_hosts or {
-            "localhost",
-            "127.0.0.1",
-            "testserver",
-            "meowrag.local",
-        }
+        from meowcore.config_base import resolve_allowed_hosts
+
+        self._allowed_hosts = (
+            set(allowed_hosts)
+            if allowed_hosts is not None
+            else set(resolve_allowed_hosts("meowrag"))
+        )
         self._allowed_origins = allowed_origins or {
             "http://localhost:3000",
             "http://127.0.0.1:3000",
+            "http://meowconsole:3000",
             "http://localhost:8000",
+            "http://meowrag:8000",
             "https://meowrag.local",
         }
 

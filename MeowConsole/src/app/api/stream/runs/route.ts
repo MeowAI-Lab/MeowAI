@@ -9,6 +9,7 @@ import {
 } from "@/server/auth/session";
 import {
   buildNormalizedStartRequest,
+  buildNormalizedStreamUrl,
   normalizeBackendSseFrame,
 } from "@/server/adapters/backend-adapters";
 import { getConsoleRuntime } from "@/server/runtime";
@@ -191,9 +192,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         if (!upstream.ok) {
           throw new Error(`Upstream ${backend} returned HTTP ${upstream.status}`);
         }
-        const contentType = upstream.headers.get("content-type") ?? "";
-        if (contentType.includes("text/event-stream") && upstream.body) {
-          const reader = upstream.body.getReader();
+        const consumeSseStream = async (body: ReadableStream<Uint8Array>): Promise<void> => {
+          const reader = body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
           let curEvent = "message";
@@ -204,9 +204,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
             const lines = buf.split("\n");
             buf = lines.pop() ?? "";
             for (const ln of lines) {
-              if (ln.startsWith("event:")) curEvent = ln.slice(6).trim();
-              if (ln.startsWith("data:")) {
-                const rawJson = JSON.parse(ln.slice(5).trim()) as Record<string, unknown>;
+              const trimmed = ln.trimEnd();
+              if (trimmed.startsWith("event:")) curEvent = trimmed.slice(6).trim();
+              if (trimmed.startsWith("data:")) {
+                const payloadStr = trimmed.slice(5).trim();
+                if (!payloadStr || payloadStr === "[DONE]") continue;
+                const rawJson = JSON.parse(payloadStr) as Record<string, unknown>;
                 const norm = normalizeBackendSseFrame({ backend, eventName: curEvent, rawData: rawJson });
                 runtimeSvc.eventLog.append({
                   runId,
@@ -220,7 +223,103 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               }
             }
           }
-          if (!runtimeSvc.eventLog.isTerminal(runId)) {
+        };
+
+        const contentType = upstream.headers.get("content-type") ?? "";
+        if (contentType.includes("text/event-stream") && upstream.body) {
+          await consumeSseStream(upstream.body);
+          const isPausedApproval = runtimeSvc.eventLog
+            .replayAfter(runId, 0)
+            .some((e) => e.type === "approval_required");
+          // W1-09: NEVER fabricate run_completed if SSE stream ended prematurely without a terminal event!
+          if (!runtimeSvc.eventLog.isTerminal(runId) && !isPausedApproval && !activeRun.controller.signal.aborted) {
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "run_error",
+              payload: {
+                finishReason: "error",
+                errorCode: "STREAM_INTERRUPTED_PREMATURELY",
+                message: `上游 ${backend} SSE 流在未收到终态事件前断开连接。`,
+              },
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+            });
+          }
+        } else {
+          const data = (await upstream.json()) as Record<string, unknown>;
+          const remoteId =
+            typeof data.run_id === "string"
+              ? data.run_id
+              : typeof data.session_id === "string"
+                ? data.session_id
+                : undefined;
+          if (remoteId) {
+            activeRun.remoteRunId = remoteId;
+          }
+
+          // W1-09: Execute true Step-2 SSE subscription for twoStepStream backends (MeowFlow/Harness/Voice/Hub)!
+          if (startReq.twoStepStream && remoteId) {
+            const explicitStream =
+              typeof data.stream_url === "string" ? data.stream_url : undefined;
+            const streamUrl = buildNormalizedStreamUrl(backend, remoteId, explicitStream);
+            const streamRes = await fetch(streamUrl, {
+              method: "GET",
+              headers: {
+                ...buildBackendAuthHeaders(backend, principal, trace.traceparent),
+                Accept: "text/event-stream",
+              },
+              signal: activeRun.controller.signal,
+            });
+            if (!streamRes.ok || !streamRes.body) {
+              throw new Error(`Two-step stream ${streamUrl} failed with HTTP ${streamRes.status}`);
+            }
+            await consumeSseStream(streamRes.body);
+            // If backend is paused awaiting HITL approval, do NOT emit premature stream error!
+            const isPausedApproval =
+              data.status === "interrupted" ||
+              runtimeSvc.eventLog
+                .replayAfter(runId, 0)
+                .some((e) => e.type === "approval_required");
+            if (!runtimeSvc.eventLog.isTerminal(runId) && !isPausedApproval && !activeRun.controller.signal.aborted) {
+              runtimeSvc.eventLog.append({
+                runId,
+                sessionId: session.sessionId,
+                backend,
+                type: "run_error",
+                payload: {
+                  finishReason: "error",
+                  errorCode: "STREAM_INTERRUPTED_PREMATURELY",
+                  message: `两步流 ${backend} (${remoteId}) 未返回终态事件即关闭。`,
+                },
+                revision: activeRun.revision,
+                traceparent: trace.traceparent,
+              });
+            }
+          } else {
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "run_started",
+              payload: { backend, traceId: trace.traceId },
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+            });
+            const answerText =
+              typeof data.answer === "string"
+                ? data.answer
+                : "```json\n" + JSON.stringify(data, null, 2) + "\n```";
+            runtimeSvc.eventLog.append({
+              runId,
+              sessionId: session.sessionId,
+              backend,
+              type: "text_delta",
+              payload: { partId: `txt_${runId}`, delta: answerText },
+              revision: activeRun.revision,
+              traceparent: trace.traceparent,
+            });
             runtimeSvc.eventLog.append({
               runId,
               sessionId: session.sessionId,
@@ -231,39 +330,6 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               traceparent: trace.traceparent,
             });
           }
-        } else {
-          const data = (await upstream.json()) as Record<string, unknown>;
-          runtimeSvc.eventLog.append({
-            runId,
-            sessionId: session.sessionId,
-            backend,
-            type: "run_started",
-            payload: { backend, traceId: trace.traceId },
-            revision: activeRun.revision,
-            traceparent: trace.traceparent,
-          });
-          const answerText =
-            typeof data.answer === "string"
-              ? data.answer
-              : "```json\n" + JSON.stringify(data, null, 2) + "\n```";
-          runtimeSvc.eventLog.append({
-            runId,
-            sessionId: session.sessionId,
-            backend,
-            type: "text_delta",
-            payload: { partId: `txt_${runId}`, delta: answerText },
-            revision: activeRun.revision,
-            traceparent: trace.traceparent,
-          });
-          runtimeSvc.eventLog.append({
-            runId,
-            sessionId: session.sessionId,
-            backend,
-            type: "run_completed",
-            payload: { finishReason: "stop" },
-            revision: activeRun.revision,
-            traceparent: trace.traceparent,
-          });
         }
       } catch (err) {
         if (!activeRun.controller.signal.aborted) {

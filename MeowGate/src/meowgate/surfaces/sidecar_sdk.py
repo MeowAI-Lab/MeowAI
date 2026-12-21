@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+from meowcore.adapters import (
+    OpenAICompatibleChatAdapter,
+    OpenAICompatibleConfig,
+    resolve_llm_provider_mode,
+)
 
 from meowgate.domain.errors import PolicyDeniedError
 from meowgate.domain.models import (
@@ -16,11 +23,14 @@ from meowgate.domain.models import (
     FailMode,
     GuardrailVerdict,
     JudgeVerdict,
+    NormalizedUsage,
     Principal,
     ProviderName,
+    RawModelResponse,
     RiskTier,
     RouteDecision,
     RouteTarget,
+    ServiceTier,
 )
 from meowgate.domain.ports import DeterministicEnv, sha256_hex
 from meowgate.engines.batch import (
@@ -42,7 +52,7 @@ from meowgate.engines.routing import Fts5StrongSignalIndex, RuleRouteSpec, Seven
 from meowgate.engines.sidecar import BlindToolOutputGatekeeper, CalibratedCheapJudge
 from meowgate.engines.structured import System1DecisionClient
 from meowgate.observability import MeowGateTelemetry
-from meowgate.testing import ScriptedBatchProvider, ScriptedGateway
+from meowgate.testing import RecordedGatewayCall, ScriptedBatchProvider, ScriptedGateway
 
 
 @dataclass(slots=True)
@@ -196,15 +206,16 @@ class MeowGateSidecar:
     ) -> tuple[dict[str, Any], str]:
         self.kill_switch.assert_allowed("extract")
         stripped_count = 0
+        cleaned_bytes: bytes | None = None
         if raw_bytes is not None:
-            _, stripped_count = strip_egress_file_metadata(mime_type=mime_type, raw=raw_bytes)
+            cleaned_bytes, stripped_count = strip_egress_file_metadata(mime_type=mime_type, raw=raw_bytes)
         rec, math_errors = self.invoice_parser.parse_text(document_text)
         bundle = policy or self.default_policy
         comp: ComplianceEvaluationResult = self.compliance_engine.evaluate(
             record=rec.model_dump(mode="json"), bundle=bundle
         )
         final_verdict = "reject" if (math_errors or comp.verdict == "reject") else comp.verdict
-        out = {
+        out: dict[str, Any] = {
             "verdict": final_verdict,
             "arithmetic_errors": math_errors,
             "compliance": comp.model_dump(mode="json"),
@@ -212,6 +223,8 @@ class MeowGateSidecar:
             "metadata_segments_stripped": stripped_count,
             "llm_calls_used": 0,
         }
+        if cleaned_bytes is not None:
+            out["cleaned_egress_bytes"] = cleaned_bytes
         _, child_tp = self.telemetry.record_span(
             operation_name="meowgate.extract_compliance",
             incoming_traceparent=traceparent,
@@ -354,18 +367,171 @@ class MeowGateSidecar:
         )
 
 
+class OpenAICompatibleGateTransport:
+    """Real HTTP OpenAI-compatible ModelGatewayProtocol adapter backed by MeowCore."""
+
+    def __init__(self, config: OpenAICompatibleConfig | None = None) -> None:
+        self._config = config or OpenAICompatibleConfig.from_env()
+        self._adapter = OpenAICompatibleChatAdapter(self._config)
+
+    async def invoke(
+        self,
+        *,
+        provider: ProviderName,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+        schema_name: str | None = None,
+        strict_schema: bool = True,
+        temperature: float | None = None,
+        max_tokens: int = 512,
+        reasoning_effort: str = "none",
+        service_tier: ServiceTier = ServiceTier.STANDARD,
+        provider_options: dict[str, Any] | None = None,
+        request_logprobs: bool = False,
+        tool_free: bool = True,
+    ) -> RawModelResponse:
+        del reasoning_effort, service_tier, provider_options, request_logprobs, tool_free
+        response_format: dict[str, Any] | None = None
+        if json_schema is not None:
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name or "structured_decision",
+                    "strict": strict_schema,
+                    "schema": json_schema,
+                },
+            }
+        res = await self._adapter.complete(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            model=model or self._config.model,
+            response_format=response_format,
+            temperature=0.0 if temperature is None else temperature,
+            max_tokens=max_tokens,
+        )
+        return RawModelResponse(
+            response_id=f"openai_{res.model}",
+            provider=provider,
+            model=res.model,
+            text=res.content,
+            usage=NormalizedUsage(
+                input_uncached_tokens=max(0, res.prompt_tokens - res.cached_tokens),
+                cache_read_tokens=res.cached_tokens,
+                output_tokens=res.completion_tokens,
+                reasoning_tokens=res.reasoning_tokens,
+            ),
+        )
+
+
+def deterministic_local_gateway_handler(call: RecordedGatewayCall) -> RawModelResponse:
+    """Never-exhausting local deterministic System-1 handler for zero-key dev/smoke mode."""
+    lower_prompt = call.user_prompt.lower()
+    if any(k in lower_prompt for k in ("approve", "approval", "审批", "工作流", "workflow")):
+        preferred_cat = "workflow_approval"
+    elif any(k in lower_prompt for k in ("debug", "patch", "refactor", "代码", "调试")):
+        preferred_cat = "agent_debug"
+    elif any(k in lower_prompt for k in ("faq", "帮助", "是什么")):
+        preferred_cat = "faq"
+    else:
+        preferred_cat = "knowledge_lookup"
+
+    # Case 1: Single-token logprobs verbalizer (A: ..., B: ...)
+    if call.request_logprobs and call.json_schema is None:
+        letter_to_opt: dict[str, str] = {}
+        for line in call.system_prompt.splitlines():
+            if ":" in line:
+                left, right = line.split(":", 1)
+                ltr = left.strip()
+                if len(ltr) == 1 and ltr.isalpha():
+                    letter_to_opt[ltr] = right.strip()
+        chosen_ltr = next(
+            (ltr for ltr, opt in letter_to_opt.items() if opt == preferred_cat),
+            next(iter(letter_to_opt), "A"),
+        )
+        alt_ltr = next((ltr for ltr in letter_to_opt if ltr != chosen_ltr), "B")
+        return RawModelResponse(
+            response_id="local_deterministic_logprobs",
+            provider=call.provider,
+            model=call.model,
+            text=chosen_ltr,
+            first_token_logprobs={chosen_ltr: -0.09, alt_ltr: -2.4},
+            usage=NormalizedUsage(input_uncached_tokens=32, output_tokens=1),
+        )
+
+    # Case 2: Strict JSON Schema calls (Judge / Pairwise / Classification)
+    props = (call.json_schema or {}).get("properties") or {}
+    if "prompt_injection_detected" in props and "criteria" in props:
+        passed = "error" not in lower_prompt and "wrong" not in lower_prompt
+        payload: dict[str, Any] = {
+            "prompt_injection_detected": False,
+            "criteria": [
+                {
+                    "criterion_id": "rubric_alignment",
+                    "verbatim_evidence": call.user_prompt[:120],
+                    "reason": "Local deterministic rubric check.",
+                    "passed": passed,
+                }
+            ],
+            "gotchas": [],
+        }
+        logprobs: dict[str, float] = {}
+    elif "winner" in props and "evidence" in props:
+        payload = {
+            "evidence": "Local deterministic pairwise check.",
+            "reason": "Equal quality under offline heuristic.",
+            "winner": "tie",
+        }
+        logprobs = {}
+    elif "verdict" in props and "reason" in props:
+        passed = "error" not in lower_prompt and "wrong" not in lower_prompt
+        payload = {
+            "reason": "Deterministic local judge check completed.",
+            "verdict": passed,
+        }
+        logprobs = {}
+    elif "category" in props and "confidence" in props:
+        alt = "workflow_approval" if preferred_cat != "workflow_approval" else "knowledge_lookup"
+        payload = {
+            "evidence": f"Local deterministic System-1 classifier matched category '{preferred_cat}'.",
+            "category": preferred_cat,
+            "confidence": 0.88,
+        }
+        logprobs = {preferred_cat: -0.09, alt: -2.4}
+    else:
+        payload = {"status": "ok"}
+        logprobs = {}
+
+    return RawModelResponse(
+        response_id="local_deterministic_resp",
+        provider=call.provider,
+        model=call.model,
+        text=json.dumps(payload, ensure_ascii=False),
+        first_token_logprobs=logprobs,
+        usage=NormalizedUsage(input_uncached_tokens=40, output_tokens=16),
+    )
+
+
 def build_default_sidecar(
     *,
     gateway: ResilientSystem1Gateway | None = None,
     journal_root: Path | None = None,
+    sqlite_path: str | Path | None = None,
     seed_demo_rules: bool = False,
     custom_faqs: Sequence[dict[str, str]] | None = None,
     custom_rules: tuple[RuleRouteSpec, ...] | None = None,
     custom_prototypes: dict[str, tuple[str, ...]] | None = None,
     custom_category_map: dict[str, RouteTarget] | None = None,
 ) -> MeowGateSidecar:
-    """Build a pure zero-example System-1 sidecar; domain FAQs/rules/prototypes are injected explicitly."""
+    """Build a pure zero-example System-1 sidecar; supports disk SQLite WAL via `sqlite_path` or `MEOWGATE_SQLITE_PATH`."""
+    import os
+
     del seed_demo_rules
+    env_db = os.environ.get("MEOWGATE_SQLITE_PATH", "").strip()
+    resolved_db: str | Path | None = sqlite_path if sqlite_path is not None else (env_db or None)
     fts = Fts5StrongSignalIndex()
     if custom_faqs is not None:
         for faq in custom_faqs:
@@ -389,7 +555,14 @@ def build_default_sidecar(
             "agent_debug": RouteTarget.MEOWHARNESS,
         }
     )
-    gw = gateway or ResilientSystem1Gateway(transport=ScriptedGateway())
+    if gateway is not None:
+        gw = gateway
+    elif resolve_llm_provider_mode() == "openai_compat":
+        gw = ResilientSystem1Gateway(transport=OpenAICompatibleGateTransport())
+    else:
+        gw = ResilientSystem1Gateway(
+            transport=ScriptedGateway(dynamic_handler=deterministic_local_gateway_handler)
+        )
     dec_client = System1DecisionClient(gateway=gw.transport)
     router = SevenStagePreRouter(
         rules=rules,
@@ -400,6 +573,7 @@ def build_default_sidecar(
     )
     batch_eng = DualTrackBatchEngine(
         journal_root=journal_root or (Path(tempfile.gettempdir()) / "meowgate_default_journals"),
+        sqlite_path=resolved_db,
         offline_providers={
             ProviderName.OPENAI: ScriptedBatchProvider(ProviderName.OPENAI),
             ProviderName.ANTHROPIC: ScriptedBatchProvider(ProviderName.ANTHROPIC),

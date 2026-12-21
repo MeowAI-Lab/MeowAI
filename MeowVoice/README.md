@@ -2,6 +2,14 @@
 
 `MeowVoice` 是企业级 AI 模板矩阵的第 7 根独立支柱，专用于 **实时语音客服、合规智能外呼、现场摄像头辅助排障与实时音视频陪练助手**。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 会话绑定一次性 `stream_token`、Twilio/Plivo 表单 Webhook 验签、Kill Switch 鉴权/Fail-Closed、Docker 环境变量对齐 | `Production-Ready` | 零主密钥泄露，全量通过安全负向门禁。 |
+| 双脑委派/串行级联/外呼混合状态机、VAD/截断参考管线、AG-UI SSE 与 WS 协议壳 | `Local-Reference` | 本地零 Docker 完整联调协议与控制流。 |
+| 真实 WebRTC（`aiortc`/LiveKit）、Twilio Media Streams 编解码、真实 S2S/ASR/TTS 媒体流与 Redis 共享会话 | `Extension-Hook` | 按需接入外部实时音视频厂商与媒体面集群。 |
+
 ## 核心架构亮点
 
 - **双引擎 + 2026 双范式 + 外呼混合漏斗**：

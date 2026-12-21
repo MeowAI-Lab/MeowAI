@@ -7,6 +7,8 @@ so retrieval, budget, security, memory, and control-plane state are 100% unified
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -82,10 +84,59 @@ class SessionRecord(BaseModel):
 
 
 class SessionStore:
-    """In-memory tenant-scoped Session Browser store supporting lossless `fork_session` (Ch 18)."""
+    """Tenant-scoped Session Browser store (in-memory or disk SQLite WAL) with lossless `fork_session`."""
 
-    def __init__(self) -> None:
+    def __init__(self, sqlite_path: str | Path | None = None) -> None:
         self._sessions: dict[tuple[str, str], SessionRecord] = {}
+        self._conn: sqlite3.Connection | None = None
+        if sqlite_path is not None:
+            path_str = str(sqlite_path)
+            if path_str != ":memory:":
+                Path(path_str).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(path_str, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            if path_str != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    tenant_id   TEXT NOT NULL,
+                    session_id  TEXT NOT NULL,
+                    payload     TEXT NOT NULL,
+                    updated_at  TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, session_id)
+                )
+                """
+            )
+            self._conn.commit()
+            for row in self._conn.execute("SELECT payload FROM sessions").fetchall():
+                rec = SessionRecord.model_validate_json(str(row["payload"]))
+                self._sessions[(rec.tenant_id, rec.session_id)] = rec
+
+    def _persist(self, rec: SessionRecord) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute(
+            """
+            INSERT INTO sessions (tenant_id, session_id, payload, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (tenant_id, session_id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            """,
+            (
+                rec.tenant_id,
+                rec.session_id,
+                rec.model_dump_json(),
+                rec.updated_at.isoformat(),
+            ),
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
     def get_or_create(self, ctx: RequestContext, session_id: str | None = None, *, title: str = "新会话") -> SessionRecord:
         if session_id:
@@ -99,12 +150,14 @@ class SessionStore:
             title=title[:80],
         )
         self._sessions[(ctx.tenant_id, rec.session_id)] = rec
+        self._persist(rec)
         return rec
 
     def append_turn(self, ctx: RequestContext, session_id: str, turn: SessionTurn) -> SessionRecord:
         rec = self.get_or_create(ctx, session_id, title=turn.question[:40])
         rec.turns.append(turn)
         rec.updated_at = datetime.now(UTC)
+        self._persist(rec)
         return rec
 
     def list_sessions(self, ctx: RequestContext, *, limit: int = 20, offset: int = 0) -> list[SessionRecord]:
@@ -137,6 +190,7 @@ class SessionStore:
             turns=[t.model_copy(deep=True) for t in src.turns[:cut]],
         )
         self._sessions[(ctx.tenant_id, forked.session_id)] = forked
+        self._persist(forked)
         return forked
 
 
@@ -147,6 +201,20 @@ class ActiveRunRegistry:
         self._cancelled: set[str] = set()
         self._steer_queues: dict[str, list[str]] = {}
         self._continuation_tasks: dict[str, asyncio.Task[QueryResponse]] = {}
+        self._run_owners: dict[str, tuple[str, str]] = {}
+
+    def register_owner(self, run_id: str, *, tenant_id: str, user_id: str) -> None:
+        self._run_owners.setdefault(run_id, (tenant_id, user_id))
+
+    def can_access(self, run_id: str, ctx: RequestContext) -> bool:
+        """Fail-closed run ownership check preventing cross-tenant IDOR on replay/cancel/steer."""
+        owner = self._run_owners.get(run_id)
+        if owner is None:
+            return False
+        owner_tenant, owner_user = owner
+        if owner_tenant != ctx.tenant_id:
+            return False
+        return owner_user == ctx.user_id or "admin" in ctx.acl_roles
 
     def request_abort(self, run_id: str) -> None:
         self._cancelled.add(run_id)
@@ -195,6 +263,7 @@ class ServiceContainer:
         plugins: OptionalPluginRegistry,
         default_mcp_ctx: RequestContext | None = None,
         mcp_chunk_timeout_seconds: float = 50.0,
+        session_store: SessionStore | None = None,
     ) -> None:
         self.doc_store = doc_store
         self.vector_index = vector_index
@@ -212,7 +281,7 @@ class ServiceContainer:
         self.router = System1Router()
         self.explorer = SafeDocumentExplorer(doc_store)
         self.rerank_pipeline = SixStepRerankPipeline(reranker)
-        self.sessions = SessionStore()
+        self.sessions = session_store or SessionStore()
         self.active_runs = ActiveRunRegistry()
         self.ingestion_queue = TenantIsolatedTaskQueue()
         self.ingestion_worker = IngestionWorker(
@@ -246,8 +315,8 @@ class ServiceContainer:
     async def create_local_offline(
         cls,
         *,
-        storage_mode: Literal["memory", "sqlite"] = "memory",
-        sqlite_path: str | Path = ":memory:",
+        storage_mode: Literal["memory", "sqlite"] | None = None,
+        sqlite_path: str | Path | None = None,
         initial_documents: list[Document] | None = None,
         initial_sku_rows: list[dict[str, Any]] | None = None,
         llm: ModelProvider | None = None,
@@ -257,24 +326,60 @@ class ServiceContainer:
         wiki_base_url: str | None = None,
         wiki_service_token: str | None = None,
     ) -> ServiceContainer:
-        """Build a zero-Docker, zero-API-cost container (empty by default; inject docs/rows explicitly)."""
+        """Build a zero-Docker, zero-API-cost container (supports disk SQLite WAL via `sqlite_path` or `MEOWRAG_SQLITE_PATH`)."""
+        env_sqlite = os.environ.get("MEOWRAG_SQLITE_PATH", "").strip()
+        effective_sqlite = sqlite_path if sqlite_path is not None else (env_sqlite or ":memory:")
+        effective_mode: Literal["memory", "sqlite"]
+        if storage_mode is not None:
+            effective_mode = storage_mode
+        elif sqlite_path is not None or env_sqlite:
+            effective_mode = "sqlite"
+        else:
+            effective_mode = "memory"
+
         doc_store: DocumentStore
         vector_index: VectorIndex
         event_store: EventStore
-        if storage_mode == "sqlite":
-            sq = SQLiteKnowledgeStore(sqlite_path)
+        session_store: SessionStore
+        memory_db_path: str | Path = ":memory:"
+        if effective_mode == "sqlite":
+            sq = SQLiteKnowledgeStore(effective_sqlite)
             doc_store = sq
             vector_index = sq
             event_store = sq
+            session_store = SessionStore(sqlite_path=effective_sqlite)
+            memory_db_path = effective_sqlite
         else:
             mem = InMemoryKnowledgeStore()
             doc_store = mem
             vector_index = mem
             event_store = InMemoryEventStore()
+            session_store = SessionStore()
 
-        embedding = MockEmbeddingProvider()
-        reranker = MockRerankerProvider()
-        model = llm or MockLLMProvider()
+        embedding: EmbeddingProvider
+        reranker: RerankerProvider
+        model: ModelProvider
+        from meowcore.adapters import OpenAICompatibleConfig, resolve_llm_provider_mode
+
+        if llm is not None:
+            model = llm
+            embedding = MockEmbeddingProvider()
+            reranker = MockRerankerProvider()
+        elif resolve_llm_provider_mode() == "openai_compat":
+            from meowrag.gateway.openai_compat import (
+                HttpRAGReranker,
+                OpenAICompatibleRAGEmbedding,
+                OpenAICompatibleRAGModel,
+            )
+
+            cfg = OpenAICompatibleConfig.from_env()
+            model = OpenAICompatibleRAGModel(cfg)
+            embedding = OpenAICompatibleRAGEmbedding(cfg)
+            reranker = HttpRAGReranker(cfg) if cfg.rerank_base_url else MockRerankerProvider()
+        else:
+            model = MockLLMProvider()
+            embedding = MockEmbeddingProvider()
+            reranker = MockRerankerProvider()
         control = RuntimeControlPlane()
         sql_track = SafeReadOnlySQLTrack(seed_rows=initial_sku_rows or [])
         aux: Any = None
@@ -301,12 +406,13 @@ class ServiceContainer:
             llm=model,
             embedding=embedding,
             reranker=reranker,
-            memory_store=PersistentMemoryStore(":memory:"),
+            memory_store=PersistentMemoryStore(memory_db_path),
             control_plane=control,
             approval_manager=ApprovalManager(registry=PinnedKeyRegistry(), control_plane=control),
             sql_track=sql_track,
             plugins=plugins,
             mcp_chunk_timeout_seconds=mcp_chunk_timeout_seconds,
+            session_store=session_store,
         )
         docs_to_seed: list[Document] = list(initial_documents) if initial_documents is not None else []
         if docs_to_seed:
@@ -326,15 +432,23 @@ class ServiceContainer:
                     await aux.index_document(doc_ctx, doc, chunk_markdown_document(doc))
         return container
 
-    async def execute_query(self, ctx: RequestContext, req: QueryRequest) -> QueryResponse:
+    async def execute_query(
+        self,
+        ctx: RequestContext,
+        req: QueryRequest,
+        *,
+        emit_completed: bool = True,
+    ) -> QueryResponse:
         """Unified query execution shared by REST sync, REST SSE, and MCP `kb_ask`."""
         self.control_plane.assert_service_available()
+        self.active_runs.register_owner(ctx.run_id, tenant_id=ctx.tenant_id, user_id=ctx.user_id)
         route = self.router.route(ctx, req.question, corpus_version=self.corpus_version)
 
         # 0-Token Entity-Guarded Public FAQ Short-Circuit
         if route.route == "faq_cache_hit" and route.matched_faq is not None:
             await self.event_store.append(ctx.run_id, "plan_updated", {"route": "faq_cache_hit"})
-            await self.event_store.append(ctx.run_id, "completed", {"turns_used": 0, "refused": False})
+            if emit_completed:
+                await self.event_store.append(ctx.run_id, "completed", {"turns_used": 0, "refused": False})
             events = await self.event_store.replay_since(ctx.run_id, 0)
             return QueryResponse(
                 run_id=ctx.run_id,
@@ -351,18 +465,23 @@ class ServiceContainer:
         from meowrag.domain.context import bind_request_context
 
         with bind_request_context(ctx):
-            return await self.harness.run(req)
+            return await self.harness.run(req, emit_completed=emit_completed)
 
     async def shutdown(self) -> None:
         self.ready = False
+        self.sessions.close()
         self.memory_store.close()
         self.sql_track.close()
         if isinstance(self.doc_store, SQLiteKnowledgeStore):
             self.doc_store.close()
 
     def build_health_payload(self) -> dict[str, Any]:
+        ks = "global_kill" if self.control_plane.kill_switch_active else "normal"
         return {
             "status": "ready" if self.ready else "draining",
+            "ready": self.ready,
+            "service": "MeowRAG",
+            "kill_switch": ks,
             "kill_switch_active": self.control_plane.kill_switch_active,
             "shedded_tools": sorted(self.control_plane.shedded_tools),
         }

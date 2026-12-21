@@ -18,8 +18,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import hmac
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,6 +30,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 from meowcore.crypto import canonicalize_jcs as _meowcore_jcs_str
+from meowcore.crypto import (
+    issue_hmac_ui_challenge as _meowcore_issue_hmac,
+)
+from meowcore.crypto import (
+    verify_hmac_ui_challenge as _meowcore_verify_hmac,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowrag.domain.context import RequestContext
@@ -62,17 +66,16 @@ def create_hmac_challenge(
     payload_sha256: str,
     expires_at: datetime,
 ) -> str:
-    """Create a stateless Canonical JSON + HMAC-SHA256 UI approval challenge token."""
-    body = canonicalize_jcs(
+    """Create a stateless Canonical JSON + HMAC-SHA256 UI approval challenge via `meowcore.crypto`."""
+    return _meowcore_issue_hmac(
         {
             "ticket_id": ticket_id,
             "tenant_id": tenant_id,
             "payload_sha256": payload_sha256,
             "expires_at": expires_at.isoformat(),
-        }
+        },
+        secret_key.decode("utf-8"),
     )
-    sig = hmac.new(secret_key, body, hashlib.sha256).hexdigest()
-    return f"{base64.urlsafe_b64encode(body).decode('ascii')}.{sig}"
 
 
 def verify_hmac_challenge(
@@ -84,27 +87,16 @@ def verify_hmac_challenge(
     expected_payload_sha256: str,
     now: datetime | None = None,
 ) -> None:
-    try:
-        b64_body, sig = token.split(".", 1)
-        body = base64.urlsafe_b64decode(b64_body.encode("ascii"))
-    except Exception as exc:
-        raise ReceiptVerificationError("Malformed HMAC challenge token.") from exc
-
-    expected_sig = hmac.new(secret_key, body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected_sig):
-        raise ReceiptVerificationError("HMAC challenge signature mismatch.")
-
-    data = json.loads(body.decode("utf-8"))
-    if (
-        data.get("ticket_id") != expected_ticket_id
-        or data.get("tenant_id") != expected_tenant_id
-        or data.get("payload_sha256") != expected_payload_sha256
-    ):
-        raise ReceiptVerificationError("HMAC challenge binding mismatch.")
-
-    expires_at = datetime.fromisoformat(data["expires_at"])
-    if (now or datetime.now(UTC)) > expires_at:
-        raise ReceiptVerificationError("HMAC challenge token has expired.")
+    ok, code, _ = _meowcore_verify_hmac(
+        token,
+        secret_key.decode("utf-8"),
+        expected_ticket_id=expected_ticket_id,
+        expected_tenant_id=expected_tenant_id,
+        expected_action_digest=expected_payload_sha256,
+        now=now,
+    )
+    if not ok:
+        raise ReceiptVerificationError(f"HMAC challenge verification failed ({code}).")
 
 
 @dataclass(frozen=True, slots=True)

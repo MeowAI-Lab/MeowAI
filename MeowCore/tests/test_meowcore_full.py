@@ -353,20 +353,91 @@ def test_billing_observability_governance_llm_eval_and_protocol() -> None:
     assert cohens_kappa(["a", "b", "a", "b"], ["a", "b", "a", "b"]) == 1.0
     assert run_four_verifier_probes().probes_healthy is True
 
-    # Protocol + mount_standard_ops_routes
+    # Protocol + mount_standard_ops_routes (fail-closed admin auth)
+    app_unconfigured = FastAPI()
+    mount_standard_ops_routes(app_unconfigured, service_name="unconfigured-svc", version="1.0.0")
+    assert TestClient(app_unconfigured).post("/v1/admin/kill-switch", json={"level": "global_kill"}).status_code == 401
+
     app = FastAPI()
-    ks = mount_standard_ops_routes(app, service_name="test-svc", version="1.0.0")
+    ks = mount_standard_ops_routes(
+        app,
+        service_name="test-svc",
+        version="1.0.0",
+        admin_bearer_token="test-admin-secret-token",
+    )
     client = TestClient(app)
     assert client.get("/healthz").json()["kill_switch"] == "normal"
-    resp_new = client.post("/v1/admin/kill-switch", json={"level": "tool_shedding", "reason": "drill"})
+    # Anonymous call must be rejected (401)
+    assert client.post("/v1/admin/kill-switch", json={"level": "tool_shedding"}).status_code == 401
+    # Unknown kill-switch level must fail-closed (422)
+    admin_hdr = {"Authorization": "Bearer test-admin-secret-token"}
+    assert client.post("/v1/admin/kill-switch", json={"level": "unknown_xyz"}, headers=admin_hdr).status_code == 422
+    assert ks.state.level == StandardKillSwitchLevel.NORMAL
+    resp_new = client.post(
+        "/v1/admin/kill-switch",
+        json={"level": "tool_shedding", "reason": "drill"},
+        headers=admin_hdr,
+    )
     assert resp_new.status_code == 200 and ks.state.level == StandardKillSwitchLevel.TOOL_SHEDDING
-    resp_legacy = client.post("/v1/admin/kill-switch", json={"active": True, "reason": "legacy"})
+    resp_legacy = client.post(
+        "/v1/admin/kill-switch",
+        json={"active": True, "reason": "legacy"},
+        headers=admin_hdr,
+    )
     assert resp_legacy.status_code == 200 and ks.state.level == StandardKillSwitchLevel.GLOBAL_KILL
 
     sse = format_agui_sse("TEXT_MESSAGE_CONTENT", {"delta": "hi"}, seq=3)
     assert "id: 3" in sse and "event: TEXT_MESSAGE_CONTENT" in sse
     assert parse_org_and_trace_headers({"X-Tenant-Id": "t-9"})["org_id"] == "t-9"
     assert MeowErrorEnvelope(code="ERR", message="fail").retryable is False
+
+
+def test_wave0_settings_ssrf_and_signed_bearer_security() -> None:
+    from meowcore import (
+        BearerAuthError,
+        MeowBaseSettings,
+        issue_signed_bearer_token,
+        verify_signed_bearer_token,
+    )
+
+    # W0-11: Reject weak default secrets in production/staging, allow strong secret containing "device"
+    for env in ("prod", "production", "staging"):
+        with pytest.raises(ValueError, match="FAIL_CLOSED_SECRET_VIOLATION"):
+            MeowBaseSettings(environment=env)
+    ok_cfg = MeowBaseSettings(
+        environment="production",
+        hmac_secret="strong-device-hmac-signing-key-9f8e7d6c5b4a3210",
+    )
+    assert ok_cfg.environment == "production"
+
+    # W0-07: SSRF blocks 6to4 loopback, CGNAT, IPv4-mapped IPv6, doc range
+    for forbidden in ("2002:7f00:1::", "100.64.0.1", "::ffff:127.0.0.1", "2001:db8::1"):
+        bad, _ = is_forbidden_ip(forbidden)
+        assert bad is True, f"Expected {forbidden} blocked"
+
+    # Signed Bearer token verification
+    secret = "strong-signing-key-for-bearer-tokens-0123456789"
+    tok = issue_signed_bearer_token(
+        secret=secret,
+        tenant_id="tenant-a",
+        user_id="alice",
+        roles=("admin",),
+        audience="meowgate",
+    )
+    claims = verify_signed_bearer_token(f"Bearer {tok}", secret=secret, expected_audience="meowgate")
+    assert claims.tenant_id == "tenant-a" and "admin" in claims.roles
+
+    with pytest.raises(BearerAuthError) as missing_exc:
+        verify_signed_bearer_token(None, secret=secret)
+    assert missing_exc.value.status_code == 401
+
+    with pytest.raises(BearerAuthError) as forged_exc:
+        verify_signed_bearer_token("Bearer tenant:t2:admin", secret=secret)
+    assert forged_exc.value.status_code == 401
+
+    with pytest.raises(BearerAuthError) as aud_exc:
+        verify_signed_bearer_token(f"Bearer {tok}", secret=secret, expected_audience="other-svc")
+    assert aud_exc.value.status_code == 403
 
 
 def test_golden_vectors_contract_matches_meowcore() -> None:
@@ -379,3 +450,210 @@ def test_golden_vectors_contract_matches_meowcore() -> None:
     for hvec in data["hmac_challenge_vectors"]:
         actual = issue_hmac_ui_challenge(hvec["payload"], hvec["hmac_secret"])
         assert actual == hvec["expected_challenge"], hvec["name"]
+
+
+async def test_wave1_jcs_rfc8785_router_sharding_passk_and_openai_adapters() -> None:
+    import httpx
+
+    from meowcore import (
+        HttpRerankAdapter,
+        OpenAICompatibleChatAdapter,
+        OpenAICompatibleConfig,
+        OpenAICompatibleEmbeddingAdapter,
+        bernoulli_pass_pow_k,
+        exact_pass_hat_k,
+    )
+
+    # W1-11: Exact RFC 8785 / ES2015 float serialization
+    assert canonicalize_jcs(1e-7) == "1e-7"
+    assert canonicalize_jcs(-1.5e-7) == "-1.5e-7"
+    assert canonicalize_jcs(1e-6) == "0.000001"
+    assert canonicalize_jcs(1e20) == "100000000000000000000"
+    assert canonicalize_jcs(1e21) == "1e+21"
+    assert canonicalize_jcs(-0.0) == "0"
+
+    # W1-11: UnifiedModelRouter distributes RPM shards across s0..s3
+    router = UnifiedModelRouter()
+    keys = [
+        router.prepare_request(
+            org_id="org-sharded",
+            target_provider="openai",
+            model_id="gpt-4o-mini",
+            system_prefix="sys",
+            frozen_tools=["search"],
+        ).prompt_cache_key
+        for _ in range(4)
+    ]
+    assert [k.rsplit("_", 1)[1] for k in keys] == ["s0", "s1", "s2", "s3"]
+    explicit_key = router.prepare_request(
+        org_id="org-sharded",
+        target_provider="openai",
+        model_id="gpt-4o-mini",
+        system_prefix="sys",
+        frozen_tools=["search"],
+        rpm_shard_bucket=3,
+    ).prompt_cache_key
+    assert explicit_key.endswith("_s3")
+
+    # W1-11: Unambiguous hypergeometric pass^k vs Bernoulli p^k
+    assert exact_pass_hat_k(10, 8, 3) == 0.4667
+    assert bernoulli_pass_pow_k(10, 8, 3) == 0.512
+
+    # W1-01: OpenAI-compatible Chat, Stream, Embedding, Rerank HTTP adapters
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer sk-test-key"
+        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path.endswith("/chat/completions") and body.get("stream"):
+            sse = (
+                'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"lo"}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "content": "Checking KB",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {"name": "kb_search", "arguments": '{"query":"SLA"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "prompt_tokens_details": {"cached_tokens": 80},
+                        "completion_tokens_details": {"reasoning_tokens": 10},
+                    },
+                },
+            )
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": 1, "embedding": [0.0, 1.0]},
+                        {"index": 0, "embedding": [1.0, 0.0]},
+                    ]
+                },
+            )
+        if request.url.path.endswith("/rerank"):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": 0, "relevance_score": 0.25},
+                        {"index": 1, "relevance_score": 0.92},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = OpenAICompatibleConfig(base_url="https://api.example.test/v1", api_key="sk-test-key", model="gpt-4o-mini")
+    transport = httpx.MockTransport(_mock_handler)
+
+    chat = OpenAICompatibleChatAdapter(cfg, transport=transport)
+    res = await chat.complete([{"role": "user", "content": "Hi"}])
+    assert res.content == "Checking KB"
+    assert len(res.tool_calls) == 1 and res.tool_calls[0].arguments == {"query": "SLA"}
+    assert res.prompt_tokens == 120 and res.cached_tokens == 80 and res.reasoning_tokens == 10
+
+    chunks = [c async for c in chat.stream([{"role": "user", "content": "Hi"}])]
+    assert "".join(c["choices"][0]["delta"]["content"] for c in chunks) == "Hello"
+
+    emb = OpenAICompatibleEmbeddingAdapter(cfg, transport=transport)
+    vecs = await emb.embed(["doc0", "doc1"])
+    assert vecs == [[1.0, 0.0], [0.0, 1.0]]
+
+    rerank = HttpRerankAdapter(cfg, transport=transport)
+    ranked = await rerank.rerank("SLA", ["doc0", "doc1"], top_n=2)
+    assert ranked == [(1, 0.92), (0, 0.25)]
+
+
+def test_wave3_unified_ops_ssrf_hmac_and_contracts() -> None:
+    """W3-01/02/03: Verify /readyz, unified SSRF, snake/camel HMAC challenge parity & error/SSE envelopes."""
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from meowcore import (
+        MeowErrorEnvelope,
+        format_agui_sse,
+        normalize_kill_switch_level,
+        resolve_allowed_hosts,
+        validate_url_ssrf,
+    )
+
+    # 1. Unified SSRF validation blocks CGNAT, 6to4, IMDS, DoH and allows public pinned IPs
+    for bad_url in (
+        "http://100.64.0.1/internal",
+        "http://[2002:7f00:1::]/loopback",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://dns.google/dns-query",
+    ):
+        with pytest.raises(SsrfBlockedError):
+            validate_url_ssrf(bad_url)
+    pinned = validate_url_ssrf(
+        "https://docs.example.org/spec",
+        resolver=lambda _h, _p: ["93.184.216.34"],
+    )
+    assert pinned.pinned_ip == "93.184.216.34"
+
+    # 2. HMAC UI challenge verifies both camelCase (Console) and snake_case (RAG/Wiki) payloads
+    future = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    snake_tok = issue_hmac_ui_challenge(
+        {
+            "ticket_id": "tkt_s1",
+            "tenant_id": "tenant_a",
+            "payload_sha256": "abc123",
+            "expires_at": future,
+        },
+        "unit-test-hmac-secret-32-bytes-ok!",
+    )
+    ok, code, _ = verify_hmac_ui_challenge(
+        snake_tok,
+        "unit-test-hmac-secret-32-bytes-ok!",
+        expected_ticket_id="tkt_s1",
+        expected_tenant_id="tenant_a",
+        expected_action_digest="abc123",
+    )
+    assert ok is True and code == "VERIFIED"
+
+    # 3. Unified /healthz + /readyz (200 ready -> 503 draining) + fail-closed kill-switch
+    ready_flag = {"ok": True}
+    app = FastAPI()
+    mount_standard_ops_routes(
+        app,
+        service_name="meow-test",
+        admin_bearer_token="adm-token-test-value-32bytes!",
+        readiness_probe=lambda: ready_flag["ok"],
+    )
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        rz_ok = client.get("/readyz")
+        assert rz_ok.status_code == 200 and rz_ok.json()["ready"] is True
+        ready_flag["ok"] = False
+        assert client.get("/readyz").status_code == 503
+
+        with pytest.raises(ValueError, match="MISSING_KILL_SWITCH_LEVEL"):
+            normalize_kill_switch_level()
+
+    # 4. Canonical error envelope, allowed_hosts, and AG-UI SSE frame
+    env = MeowErrorEnvelope(code="RATE_LIMITED", message="Slow down", request_id="req_42", retryable=True)
+    dumped = env.model_dump()
+    assert dumped["code"] == "RATE_LIMITED" and dumped["request_id"] == "req_42"
+    assert "meowflow" in resolve_allowed_hosts("meowflow")
+    frame = format_agui_sse("token_delta", {"delta": "hi"}, seq=7)
+    assert "id: 7\n" in frame and "event: token_delta\n" in frame and "data: " in frame

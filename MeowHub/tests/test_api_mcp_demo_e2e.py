@@ -103,10 +103,37 @@ def test_control_plane_and_egress_proxy_e2e() -> None:
         )
         assert scim.status_code == 200 and scim.json()["tombstone_set"] is True
 
-        ks = ctrl.post("/v1/admin/kill-switch", json={"level": "global_kill", "reason": "drill"})
+        # W0-02 & W0-10: Kill Switch requires admin auth & fails closed on unknown levels
+        assert ctrl.post("/v1/admin/kill-switch", json={"level": "global_kill"}).status_code == 401
+        assert (
+            ctrl.post(
+                "/v1/admin/kill-switch",
+                json={"level": "global_kill"},
+                headers={"Authorization": "Bearer wrong-admin-token"},
+            ).status_code
+            == 403
+        )
+        admin_hdr = {"Authorization": f"Bearer {settings.admin_bearer_token}"}
+        ks = ctrl.post(
+            "/v1/admin/kill-switch",
+            json={"level": "global_kill", "reason": "drill"},
+            headers=admin_hdr,
+        )
         assert ks.status_code == 200 and ks.json()["allow_any_execution"] is False
+        assert (
+            ctrl.post(
+                "/v1/admin/kill-switch",
+                json={"level": "invalid_level_typo"},
+                headers=admin_hdr,
+            ).status_code
+            == 422
+        )
         assert ctrl.post("/v1/sessions", json={"harness_kind": "codex"}).status_code == 503
-        ctrl.post("/v1/admin/kill-switch", json={"level": "normal", "reason": "restore"})
+        ctrl.post(
+            "/v1/admin/kill-switch",
+            json={"level": "normal", "reason": "restore"},
+            headers=admin_hdr,
+        )
 
         assert ctrl.post(f"/v1/sessions/{sid}/abort").json()["aborted"] is True
 

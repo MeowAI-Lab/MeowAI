@@ -30,7 +30,7 @@ async def test_meowflow_meowwiki_read_grounding_and_acl_isolation() -> None:
                 acl_roles=("engineer",),
                 source_uri="wiki://entities/err-sys-402",
                 locator="slug=entities/err-sys-402@v2",
-                verbatim_text="ERR-SYS-402 排查第一步：确认 PROTO-2 接口供电处于标称范围 16V±2V。",
+                verbatim_text="ERR-SYS-402 排查第一步：确认标准服务端口健康探针返回 HTTP 200。",
                 score=0.92,
             ),
             EvidenceItem(
@@ -66,9 +66,9 @@ async def test_meowflow_meowwiki_read_grounding_and_acl_isolation() -> None:
 
     # VerbatimCitationGate passes valid chunk://1 and strips fabricated chunk://99!
     sanitized, violations = VerbatimCitationGate.verify_response(
-        text="依据 [chunk://1] 需先测 16V±2V，另有伪造来源 [chunk://99]。",
+        text="依据 [chunk://1] 需先确认 HTTP 200，另有伪造来源 [chunk://99]。",
         registry=registry,
-        required_quotes=("16V±2V",),
+        required_quotes=("HTTP 200",),
     )
     assert "[chunk://1]" in sanitized
     assert "[UNVERIFIED_CITATION_STRIPPED]" in sanitized

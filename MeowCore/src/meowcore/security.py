@@ -21,6 +21,7 @@ import socket
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -43,12 +44,20 @@ _GENERIC_SECRET_RE = re.compile(
 _WINDOWS_SFN_RE = re.compile(r"^(?:vscode|vs[0-9a-f]{4}|gemini|gem[0-9a-f]{3})~\d+", re.IGNORECASE)
 _PROTECTED_METADATA_SEGMENTS = frozenset({".git", ".vscode", ".gemini", ".claude", ".codex", ".husky"})
 
+PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("SECRET", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})\b")),
+    ("IDCARD", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")),
+    ("PHONE", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
+    ("BANKCARD", re.compile(r"(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)")),
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+)
+
 _PII_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("api_key", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED_API_KEY]"),
     ("bearer_jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
     ("cn_mobile", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[REDACTED_PHONE]"),
-    ("cn_id_card", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"), "[REDACTED_ID_CARD]"),
+    ("cn_id_card", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"), "[REDACTED_CN_ID]"),
     ("bank_card", re.compile(r"(?<!\d)(?:62|4|5[1-5])\d{14,17}(?!\d)"), "[REDACTED_BANK_CARD]"),
 )
 
@@ -141,7 +150,8 @@ def is_forbidden_ip(ip_str: str) -> tuple[bool, str]:
         return True, "CGNAT_100_64_BLOCKED"
 
     if (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -410,6 +420,75 @@ class FailClosedPiiRedactor:
                 redacted_text="[REDACTED_PII_GATEWAY_FAIL_CLOSED]",
                 triggered_labels=["fail_closed_error"],
             )
+
+
+def validate_url_ssrf(
+    url: str,
+    *,
+    allowed_hosts: set[str] | frozenset[str] | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> PinnedDialTarget:
+    """Unified fail-closed URL SSRF validator with DNS pinning across all Meow templates.
+
+    Blocks non-http(s) schemes, embedded credentials, CGNAT/6to4/Teredo/IPv4-mapped IPv6/IMDS/
+    private/loopback addresses, obfuscated numeric IPv4 literals, and DoH endpoints.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise SsrfBlockedError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise SsrfBlockedError("Credentials in URL are forbidden.")
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise SsrfBlockedError("URL hostname is empty.")
+    if allowed_hosts is not None and hostname not in allowed_hosts:
+        raise SsrfBlockedError(f"Hostname {hostname!r} not in SSRF allowlist.")
+    if hostname in _BLOCKED_DOH_HOSTS:
+        raise SsrfBlockedError(f"SSRF_BLOCKED_DOH_ENDPOINT:{hostname}")
+
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+
+    def _default_resolver(h: str, p: int) -> list[str]:
+        infos = socket.getaddrinfo(h, p, type=socket.SOCK_STREAM)
+        ips: list[str] = []
+        for info in infos:
+            addr = info[4][0]
+            if isinstance(addr, str) and addr not in ips:
+                ips.append(addr)
+        return ips
+
+    resolve_fn = resolver or _default_resolver
+    obf = _parse_numeric_ipv4_obfuscation(hostname)
+    if obf is not None:
+        resolved_ips = [str(obf)]
+    else:
+        try:
+            ipaddress.ip_address(hostname.strip("[]"))
+            resolved_ips = [hostname.strip("[]")]
+        except ValueError:
+            try:
+                resolved_ips = resolve_fn(hostname, port)
+            except Exception as exc:
+                raise SsrfBlockedError(f"DNS resolution failed for {hostname!r}.") from exc
+
+    if not resolved_ips:
+        raise SsrfBlockedError(f"No IP addresses resolved for {hostname!r}.")
+
+    for ip_str in resolved_ips:
+        bad, reason = is_forbidden_ip(ip_str)
+        if bad:
+            raise SsrfBlockedError(
+                f"SSRF blocked: {hostname!r} resolves to forbidden IP {ip_str} ({reason})."
+            )
+
+    return PinnedDialTarget(
+        scheme=parsed.scheme.lower(),
+        hostname=hostname,
+        port=port,
+        path=parsed.path or "/",
+        pinned_ip=resolved_ips[0],
+        sni_host=hostname,
+    )
 
 
 # ---------------------------------------------------------------------------

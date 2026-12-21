@@ -46,6 +46,20 @@ async def test_egress_metadata_stream_scrubber_pii_and_blind_gatekeeper() -> Non
     jpeg = b"\xff\xd8\xff\xe1\x00\x14Exif\x00\x00GPS:12.3,45.6\xff\xda\x01\x02\xff\xd9"
     clean_jpg, n_jpg = strip_egress_file_metadata(mime_type="image/jpeg", raw=jpeg)
     assert n_jpg == 1 and b"GPS:" not in clean_jpg
+    # W0-09: Sidecar MUST return cleaned_egress_bytes instead of discarding stripped output
+    from meowgate.domain.models import Principal
+    from meowgate.surfaces.sidecar_sdk import build_default_sidecar
+
+    sc = build_default_sidecar()
+    sc_out, _ = await sc.extract_and_check_compliance(
+        document_text="Invoice INV-1 Total 100.00",
+        principal=Principal(tenant_id="t1", user_id="u1", roles=("engineer",), scopes=("read",)),
+        mime_type="image/jpeg",
+        raw_bytes=jpeg,
+    )
+    assert sc_out["metadata_segments_stripped"] == 1
+    assert isinstance(sc_out.get("cleaned_egress_bytes"), bytes)
+    assert b"GPS:" not in sc_out["cleaned_egress_bytes"]
     pdf = b"%PDF-1.7 /Author (Alice Secret) /Annots [1 0 R] endobj"
     clean_pdf, n_pdf = strip_egress_file_metadata(mime_type="application/pdf", raw=pdf)
     assert n_pdf == 2 and b"Alice Secret" not in clean_pdf

@@ -21,8 +21,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.protocol import KillSwitchPayload, make_bearer_admin_dependency
 from pydantic import BaseModel, Field
 
 from meowhub import __version__
@@ -37,7 +39,7 @@ class CreateHostedSessionRequest(BaseModel):
     principal_id: str = "usr_lead_eng"
     org_id: str = "org-default"
     team_id: str = "platform-team"
-    project_id: str = "bus-gateway-v3"
+    project_id: str = "default-project"
     harness_kind: HarnessKind = HarnessKind.CLAUDE_CODE
     permission_tier: UnifiedPermissionTier = UnifiedPermissionTier.STRICT_ASK
     model_id: str = ""
@@ -58,31 +60,23 @@ class ApproveHitlRequest(BaseModel):
     presented_args: dict[str, Any] | None = None
 
 
-class KillSwitchRequest(BaseModel):
-    level: str = "normal"
-    reason: str = "ops_console"
+_HUB_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
+    StandardKillSwitchLevel.NORMAL: KillSwitchLevel.NORMAL,
+    StandardKillSwitchLevel.DEGRADED_READ_ONLY: KillSwitchLevel.DEGRADED_READ_ONLY,
+    StandardKillSwitchLevel.TOOL_SHEDDING: KillSwitchLevel.SHED_WRITES_AND_NEW_SANDBOX,
+    StandardKillSwitchLevel.GLOBAL_KILL: KillSwitchLevel.GLOBAL_KILL,
+}
 
 
 class BenchmarkRequest(BaseModel):
     trials: int = Field(default=3, ge=1, le=10)
 
 
-def _normalize_ks(raw: str) -> KillSwitchLevel:
-    mapping = {
-        "normal": KillSwitchLevel.NORMAL,
-        "degraded": KillSwitchLevel.DEGRADED_READ_ONLY,
-        "degraded_read_only": KillSwitchLevel.DEGRADED_READ_ONLY,
-        "read_only": KillSwitchLevel.SHED_WRITES_AND_NEW_SANDBOX,
-        "shed_writes_and_new_sandbox": KillSwitchLevel.SHED_WRITES_AND_NEW_SANDBOX,
-        "global_kill": KillSwitchLevel.GLOBAL_KILL,
-    }
-    return mapping.get(raw.lower(), KillSwitchLevel.NORMAL)
-
-
 def create_control_app(runtime: MeowHubRuntime | None = None) -> FastAPI:
     rt = runtime or MeowHubRuntime(HubSettings())
     app = FastAPI(title="MeowHub Multi-Harness Unified Hosting Gateway", version=__version__)
     app.state.runtime = rt
+    require_admin = make_bearer_admin_dependency(admin_token=rt.settings.admin_bearer_token)
 
     # Explicit non-wildcard CORS allowlist (never `*` with credentials!)
     app.add_middleware(
@@ -235,10 +229,24 @@ def create_control_app(runtime: MeowHubRuntime | None = None) -> FastAPI:
     async def soc2_evidence(org_id: str = "org-default") -> dict[str, Any]:
         return rt.audit.export_soc2_evidence_bundle(org_id=org_id)
 
-    @app.post("/v1/admin/kill-switch")
-    async def set_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
-        lv = _normalize_ks(req.level)
-        st = rt.kill_switch.set_level(lv, reason=req.reason)
+    @app.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "ready": True,
+            "service": rt.settings.service_name,
+            "version": __version__,
+            "kill_switch": rt.kill_switch.state.level.value,
+        }
+
+    @app.post("/v1/admin/kill-switch", dependencies=[Depends(require_admin)])
+    async def set_kill_switch(req: KillSwitchPayload) -> dict[str, Any]:
+        try:
+            std_lv = normalize_kill_switch_level(level=req.level, active=req.active)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        lv = _HUB_KS_MAP[std_lv]
+        st = rt.kill_switch.set_level(lv, reason=req.reason or "ops_console")
         return {
             "level": st.level.value,
             "reason": st.reason,

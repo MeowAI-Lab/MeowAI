@@ -52,6 +52,11 @@ _FORBIDDEN_FUNCTIONS_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_.]*)", re.IGNORECASE)
+_FROM_CLAUSE_RE = re.compile(
+    r"\bFROM\s+(.*?)(?=\bWHERE\b|\bGROUP\b|\bHAVING\b|\bORDER\b|\bLIMIT\b|\bUNION\b|\bINTERSECT\b|\bEXCEPT\b|\)|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_QUOTED_IDENT_RE = re.compile(r'["`\[]\s*[a-zA-Z_][a-zA-Z0-9_.]*\s*["`\]]')
 _LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
 _SELECT_STAR_RE = re.compile(r"\bSELECT\s+(?:DISTINCT\s+)?(?:\w+\.)?\*", re.IGNORECASE)
 
@@ -140,7 +145,28 @@ class SafeReadOnlySQLTrack:
         if fn:
             raise SQLGuardViolationError(f"Check 4 failed: forbidden function/catalog {fn.group(0)!r}.")
 
-        # Check 5: Table whitelist
+        # Check 5: Table whitelist + forbid quoted identifiers & implicit comma joins (prevents FROM t1, t2 tenant bypass!)
+        if _QUOTED_IDENT_RE.search(stripped_trailing):
+            raise SQLGuardViolationError(
+                "Check 5 failed: quoted table/column identifiers are forbidden in read-only SQL track."
+            )
+        for from_match in _FROM_CLAUSE_RE.finditer(stripped_trailing):
+            from_segment = from_match.group(1)
+            # Strip nested parentheses (e.g. JOIN ... ON fn(a, b)) before checking for top-level commas
+            depth = 0
+            top_level_chars: list[str] = []
+            for ch in from_segment:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif depth == 0:
+                    top_level_chars.append(ch)
+            if "," in "".join(top_level_chars):
+                raise SQLGuardViolationError(
+                    "Check 5 failed: implicit comma joins (FROM t1, t2) are forbidden; use explicit JOIN."
+                )
+
         referenced = [m.group(1).lower() for m in _TABLE_REF_RE.finditer(stripped_trailing)]
         if not referenced:
             raise SQLGuardViolationError("Check 5 failed: SELECT must reference an allowed table.")
@@ -178,13 +204,21 @@ class SafeReadOnlySQLTrack:
         await self.validate_sql(sql)
         normalized_sql = sql.strip().rstrip(";").strip()
 
-        # Check 8 runtime enforcement: rewrite table references to tenant-scoped subqueries
-        # so the query can NEVER observe rows belonging to any other tenant!
+        # Check 8 runtime enforcement: rewrite EVERY table reference to a tenant-scoped subquery
+        # preserving explicit aliases so the query can NEVER observe another tenant's rows!
         scoped_sql = normalized_sql
         for tbl in self._allowed_tables:
+            def _rewrite_table(match: re.Match[str], table_name: str = tbl) -> str:
+                kw = match.group(1)
+                tail = match.group(2) or ""
+                if tail:
+                    return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id){tail}"
+                return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id) AS {table_name}"
+
             scoped_sql = re.sub(
-                rf"\b(FROM|JOIN)\s+{re.escape(tbl)}\b",
-                rf"\1 (SELECT * FROM {tbl} WHERE tenant_id = :_ctx_tenant_id)",
+                rf"\b(FROM|JOIN)\s+{re.escape(tbl)}\b"
+                rf"(\s+(?:AS\s+)?(?!WHERE\b|JOIN\b|LEFT\b|RIGHT\b|INNER\b|OUTER\b|CROSS\b|ON\b|GROUP\b|HAVING\b|ORDER\b|LIMIT\b|UNION\b)[a-zA-Z_][a-zA-Z0-9_]*)?",
+                _rewrite_table,
                 scoped_sql,
                 flags=re.IGNORECASE,
             )

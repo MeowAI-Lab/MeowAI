@@ -24,14 +24,20 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--permission-mode", choices=[m.value for m in PermissionMode], default="dontAsk")
 
     serve_p = sub.add_parser("serve", help="Start unified REST+SSE/AG-UI + ACP + FastMCP HTTP server (:8090)")
-    serve_p.add_argument("host", nargs="?", default="127.0.0.1")
-    serve_p.add_argument("port", nargs="?", type=int, default=8090)
+    serve_p.add_argument("--host", dest="opt_host", default=None, help="Bind host (default 127.0.0.1)")
+    serve_p.add_argument("--port", dest="opt_port", type=int, default=None, help="Bind port (default 8090)")
+    serve_p.add_argument("--sqlite-path", default=None, help="Disk SQLite WAL persistence path")
+    serve_p.add_argument("pos_host", nargs="?", default=None)
+    serve_p.add_argument("pos_port", nargs="?", type=int, default=None)
 
-    sub.add_parser("mcp-stdio", help="Start FastMCP over Stdio (all logs strictly on stderr)")
+    mcp_p = sub.add_parser("mcp-stdio", help="Start FastMCP over Stdio (all logs strictly on stderr)")
+    mcp_p.add_argument("--sqlite-path", default=None)
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import os
+
     args = build_parser().parse_args(argv)
     if args.command == "info":
         payload = {
@@ -63,14 +69,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         from meowharness.surfaces import create_app
 
-        uvicorn.run(create_app(MeowHarnessService()), host=str(args.host), port=int(args.port))
+        host = str(args.opt_host or args.pos_host or "127.0.0.1")
+        port = int(args.opt_port if args.opt_port is not None else (args.pos_port if args.pos_port is not None else 8090))
+        db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
+        uvicorn.run(create_app(MeowHarnessService(sqlite_path=db_path)), host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
         logging.basicConfig(stream=sys.stderr, level=logging.INFO)
         from meowharness.surfaces import build_mcp_server
 
-        build_mcp_server(MeowHarnessService()).run(transport="stdio")
+        db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
+        build_mcp_server(MeowHarnessService(sqlite_path=db_path)).run(transport="stdio")
         return 0
 
     return 1

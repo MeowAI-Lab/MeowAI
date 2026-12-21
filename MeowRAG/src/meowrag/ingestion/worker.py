@@ -91,6 +91,25 @@ class TenantIsolatedTaskQueue:
             checked += 1
         return None
 
+    def lease_job(self, job_id: str) -> IngestionJob | None:
+        """Pop a specific queued job by ID (prevents upload endpoint from consuming another tenant's job)."""
+        for tenant_id in list(self._tenant_ring):
+            q = self._tenant_queues.get(tenant_id)
+            if not q:
+                continue
+            for idx, candidate in enumerate(q):
+                if candidate.job_id == job_id:
+                    del q[idx]
+                    if not q:
+                        del self._tenant_queues[tenant_id]
+                        self._tenant_ring.remove(tenant_id)
+                    self._fencing_counter += 1
+                    candidate.fencing_token = self._fencing_counter
+                    candidate.attempts += 1
+                    self._inflight[candidate.job_id] = candidate
+                    return candidate
+        return None
+
     def ack(self, job_id: str) -> None:
         self._inflight.pop(job_id, None)
 
@@ -131,7 +150,16 @@ class IngestionWorker:
         job = self._queue.lease_next()
         if job is None:
             return None
+        return await self._process_leased_job(job)
 
+    async def process_job(self, job_id: str) -> dict[str, Any] | None:
+        """Process one specific job_id directly (isolated from other tenants' queued work)."""
+        job = self._queue.lease_job(job_id)
+        if job is None:
+            return None
+        return await self._process_leased_job(job)
+
+    async def _process_leased_job(self, job: IngestionJob) -> dict[str, Any]:
         doc_key = (job.tenant_id, job.doc_id)
         try:
             text, parse_meta = await self._parser.parse_bytes(
@@ -149,9 +177,15 @@ class IngestionWorker:
                 acl_roles=job.acl_roles | {"public"},
             )
 
-            # Incremental SHA-256 skip if document content is completely unchanged
+            # A-15: Skip ONLY when content AND title/category/acl_roles are ALL unchanged!
             existing = await self._doc_store.get_document(ctx, job.doc_id)
-            if existing is not None and existing.content_hash == content_hash:
+            if (
+                existing is not None
+                and existing.content_hash == content_hash
+                and existing.title == job.title
+                and existing.category == job.category
+                and existing.acl_roles == job.acl_roles
+            ):
                 self._queue.ack(job.job_id)
                 return {
                     "job_id": job.job_id,
@@ -187,8 +221,11 @@ class IngestionWorker:
             )
             chunks = chunk_markdown_document(doc)
 
-            # embed_before_replace: compute & validate ALL vectors BEFORE touching stores!
-            vectors = await self._embedding.embed([c.content for c in chunks], role="document")
+            # embed_before_replace: embed contextual index_text while preserving pure verbatim content!
+            vectors = await self._embedding.embed(
+                [c.index_text or c.content for c in chunks],
+                role="document",
+            )
             await validate_finite_vectors(vectors, expected_dim=self._embedding.dimension)
             embedded_chunks = [
                 c.model_copy(update={"embedding": vec})

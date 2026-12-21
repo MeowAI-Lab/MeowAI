@@ -26,11 +26,19 @@ def exact_pass_at_k(n: int, c: int, k: int) -> float:
 
 
 def exact_pass_hat_k(n: int, c: int, k: int) -> float:
-    """Exact Yao et al. (2024) reliability `pass^k` = C(c, k) / C(n, k)."""
+    """Exact Yao et al. (2024) without-replacement hypergeometric `pass^k` = C(c, k) / C(n, k)."""
     if n <= 0 or k <= 0 or k > n or c < k:
         return 0.0
     c_clamped = min(c, n)
     return round(math.comb(c_clamped, k) / math.comb(n, k), 4)
+
+
+def bernoulli_pass_pow_k(n: int, c: int, k: int) -> float:
+    """i.i.d. Bernoulli plug-in reliability estimate `(c / n) ** k` (with-replacement)."""
+    if n <= 0 or k <= 0 or c <= 0:
+        return 0.0
+    p = min(c, n) / n
+    return round(p**k, 4)
 
 
 def cohens_kappa(rater_a: Sequence[Any], rater_b: Sequence[Any]) -> float:

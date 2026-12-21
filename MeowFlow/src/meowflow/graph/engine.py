@@ -211,8 +211,18 @@ class StateGraph:
 
         async def _run_subgraph(state: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
             sub_thread = f"{ctx.thread_id}::sub::{name}::{ctx.step}"
-            child_input = input_mapper(copy.deepcopy(state))
-            sub_result = await subgraph.ainvoke(child_input, thread_id=sub_thread)
+            if ctx.resume_command is not None:
+                sub_result = await subgraph.aresume(ctx.resume_command, thread_id=sub_thread)
+            else:
+                child_input = input_mapper(copy.deepcopy(state))
+                sub_result = await subgraph.ainvoke(child_input, thread_id=sub_thread)
+            # FLOW-03: Never swallow child HITL interrupt; propagate InterruptSignal to parent graph!
+            if sub_result.status == "interrupted" and sub_result.pending_interrupt is not None:
+                raise InterruptSignal(
+                    ticket_id=str(sub_result.pending_interrupt["ticket_id"]),
+                    action_digest=str(sub_result.pending_interrupt["action_digest"]),
+                    payload=dict(sub_result.pending_interrupt.get("payload", {})),
+                )
             return output_mapper(copy.deepcopy(state), sub_result.state)
 
         return self.add_node(name, _run_subgraph)
@@ -277,6 +287,7 @@ class CompiledGraph:
         self._generation_fence = generation_fence
         self._active_runs: dict[str, _ActiveThreadRun] = {}
         self._thread_locks: dict[str, asyncio.Lock] = {}
+        self._admission_locks: dict[str, asyncio.Lock] = {}
 
         flat_edges = [(src, dst) for src, dsts in edges.items() for dst in dsts]
         self.topology_hash = TimeTravelGuard.compute_topology_hash(
@@ -300,13 +311,101 @@ class CompiledGraph:
             self._thread_locks[thread_id] = lock
         return lock
 
+    def _get_admission_lock(self, thread_id: str) -> asyncio.Lock:
+        lock = self._admission_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._admission_locks[thread_id] = lock
+        return lock
+
+    @staticmethod
+    def _serialize_tasks(tasks: Sequence[_ScheduledTask]) -> list[dict[str, Any]]:
+        return [
+            {
+                "task_id": t.task_id,
+                "node_name": t.node_name,
+                "send_payload": copy.deepcopy(t.send_payload),
+            }
+            for t in tasks
+        ]
+
+    @staticmethod
+    def _deserialize_tasks(
+        checkpoint: CheckpointRecord,
+        *,
+        step_override: int | None = None,
+    ) -> list[_ScheduledTask]:
+        raw_meta = checkpoint.state.get("__meowflow_scheduled_tasks__")
+        if isinstance(raw_meta, list) and raw_meta:
+            out: list[_ScheduledTask] = []
+            for item in raw_meta:
+                if isinstance(item, dict) and "node_name" in item:
+                    out.append(
+                        _ScheduledTask(
+                            task_id=str(item["task_id"]),
+                            node_name=str(item["node_name"]),
+                            send_payload=(
+                                copy.deepcopy(item["send_payload"])
+                                if isinstance(item.get("send_payload"), dict)
+                                else None
+                            ),
+                        )
+                    )
+            if out:
+                return out
+        step_num = checkpoint.step if step_override is None else step_override
+        return [
+            _ScheduledTask(task_id=f"step{step_num}:{n}", node_name=n)
+            for n in checkpoint.next_nodes
+        ]
+
+    @staticmethod
+    def _serialize_gotos(gotos: Sequence[str | Send]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for g in gotos:
+            if isinstance(g, Send):
+                out.append(
+                    {
+                        "kind": "send",
+                        "node": g.node,
+                        "payload": copy.deepcopy(g.payload),
+                        "task_id": g.task_id,
+                    }
+                )
+            else:
+                out.append({"kind": "node", "node": str(g)})
+        return out
+
+    @staticmethod
+    def _deserialize_gotos(raw: Any) -> list[str | Send]:
+        if not isinstance(raw, list):
+            return []
+        out: list[str | Send] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") == "send":
+                out.append(
+                    Send(
+                        node=str(item["node"]),
+                        payload=dict(item.get("payload") or {}),
+                        task_id=str(item["task_id"]) if item.get("task_id") else None,
+                    )
+                )
+            elif "node" in item:
+                out.append(str(item["node"]))
+        return out
+
     async def _reconstruct_state(
         self,
         *,
         thread_id: str,
         checkpoint: CheckpointRecord,
     ) -> dict[str, Any]:
-        restored = self._schema.restore_from_checkpoint(checkpoint.state)
+        clean_state = {
+            k: v for k, v in checkpoint.state.items() if k != "__meowflow_scheduled_tasks__"
+        }
+        restored = self._schema.restore_from_checkpoint(clean_state)
         for ch_name, ch in self._schema.channels.items():
             if not isinstance(ch, DeltaChannel):
                 continue
@@ -341,8 +440,11 @@ class CompiledGraph:
         generation: int,
         delta_writes: dict[str, list[Any]],
         base_snapshots: dict[str, tuple[int, list[Any]]],
+        scheduled_tasks: Sequence[_ScheduledTask] | None = None,
     ) -> CheckpointRecord:
         serialized = self._schema.serialize_for_checkpoint(state)
+        if scheduled_tasks:
+            serialized["__meowflow_scheduled_tasks__"] = self._serialize_tasks(scheduled_tasks)
         for ch_name, ch in self._schema.channels.items():
             if not isinstance(ch, DeltaChannel):
                 continue
@@ -431,87 +533,109 @@ class CompiledGraph:
         recursion_limit: int = 25,
         double_texting: DoubleTextingStrategy = DoubleTextingStrategy.REJECT,
     ) -> GraphRunResult:
-        existing = self._active_runs.get(thread_id)
+        # FLOW-05: Atomic Double-Texting admission check + reservation under per-thread admission lock!
         rollback_target: str | None = None
-        if existing is not None and not existing.done_event.is_set():
-            if double_texting == DoubleTextingStrategy.REJECT:
-                raise WorkflowBlockedError(
-                    f"Double texting rejected: thread '{thread_id}' already running ({existing.run_id})"
-                )
-            if double_texting == DoubleTextingStrategy.INTERRUPT:
-                existing.cancel_event.set()
-                await existing.done_event.wait()
-            elif double_texting == DoubleTextingStrategy.ROLLBACK:
-                rollback_target = existing.rollback_checkpoint_id
-                existing.cancel_event.set()
-                await existing.done_event.wait()
-            elif double_texting == DoubleTextingStrategy.ENQUEUE:
-                await existing.done_event.wait()
-
-        async with self._get_lock(thread_id):
-            blocked, reason = await self._runtime.is_lineage_blocked(thread_id=thread_id)
-            if blocked:
-                raise WorkflowBlockedError(f"Thread '{thread_id}' lineage blocked: {reason}")
-            self._effect_ledger.assert_safe_to_advance(thread_id)
-
-            latest = (
-                await self._runtime.load_checkpoint_record(
-                    thread_id=thread_id, checkpoint_id=rollback_target
-                )
-                if rollback_target
-                else await self._runtime.load_latest_record(thread_id=thread_id)
-            )
-            if latest is not None and latest.next_nodes and latest.pending_interrupt is None:
-                # Resume mid-run crash recovery from latest checkpoint!
-                state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
-                if input_state:
-                    state = self._schema.apply_writes(
-                        state, {k: [v] for k, v in input_state.items()}
+        reserved_active: _ActiveThreadRun | None = None
+        while True:
+            wait_target: _ActiveThreadRun | None = None
+            async with self._get_admission_lock(thread_id):
+                existing = self._active_runs.get(thread_id)
+                if existing is not None and not existing.done_event.is_set():
+                    if double_texting == DoubleTextingStrategy.REJECT:
+                        raise WorkflowBlockedError(
+                            f"Double texting rejected: thread '{thread_id}' already running ({existing.run_id})"
+                        )
+                    if double_texting == DoubleTextingStrategy.INTERRUPT:
+                        existing.cancel_event.set()
+                        wait_target = existing
+                    elif double_texting == DoubleTextingStrategy.ROLLBACK:
+                        rollback_target = existing.rollback_checkpoint_id
+                        existing.cancel_event.set()
+                        wait_target = existing
+                    elif double_texting == DoubleTextingStrategy.ENQUEUE:
+                        wait_target = existing
+                else:
+                    reserved_active = _ActiveThreadRun(
+                        run_id=self._env.id_gen.next_id("run"),
+                        cancel_event=asyncio.Event(),
+                        done_event=asyncio.Event(),
+                        rollback_checkpoint_id=rollback_target,
                     )
-                start_tasks = [
-                    _ScheduledTask(task_id=f"step{latest.step}:{n}", node_name=n)
-                    for n in latest.next_nodes
-                ]
+                    self._active_runs[thread_id] = reserved_active
+                    break
+            if wait_target is not None:
+                await wait_target.done_event.wait()
+
+        assert reserved_active is not None
+        try:
+            async with self._get_lock(thread_id):
+                blocked, reason = await self._runtime.is_lineage_blocked(thread_id=thread_id)
+                if blocked:
+                    raise WorkflowBlockedError(f"Thread '{thread_id}' lineage blocked: {reason}")
+                self._effect_ledger.assert_safe_to_advance(thread_id)
+
+                latest = (
+                    await self._runtime.load_checkpoint_record(
+                        thread_id=thread_id, checkpoint_id=rollback_target
+                    )
+                    if rollback_target
+                    else await self._runtime.load_latest_record(thread_id=thread_id)
+                )
+                if latest is not None and latest.next_nodes and latest.pending_interrupt is None:
+                    # Resume mid-run crash recovery from latest checkpoint (preserving Send payloads!)
+                    state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
+                    if input_state:
+                        state = self._schema.apply_writes(
+                            state, {k: [v] for k, v in input_state.items()}
+                        )
+                    start_tasks = self._deserialize_tasks(latest)
+                    return await self._execute_loop(
+                        thread_id=thread_id,
+                        owner_id=owner_id,
+                        state=state,
+                        tasks=start_tasks,
+                        start_step=latest.step,
+                        parent_checkpoint_id=latest.checkpoint_id,
+                        recursion_limit=recursion_limit,
+                        resume_command=None,
+                        recover_checkpoint_id=latest.checkpoint_id,
+                        pre_reserved_active=reserved_active,
+                    )
+
+                base_state = (
+                    await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
+                    if latest is not None
+                    else self._schema.initial_state()
+                )
+                state = (
+                    self._schema.apply_writes(base_state, {k: [v] for k, v in input_state.items()})
+                    if input_state
+                    else base_state
+                )
+                initial_step = (latest.step + 1) if latest is not None else 0
+                start_tasks = self._resolve_next_tasks(
+                    completed_nodes=[START],
+                    explicit_gotos=[],
+                    state=state,
+                    step=initial_step,
+                )
                 return await self._execute_loop(
                     thread_id=thread_id,
                     owner_id=owner_id,
                     state=state,
                     tasks=start_tasks,
-                    start_step=latest.step,
-                    parent_checkpoint_id=latest.checkpoint_id,
+                    start_step=initial_step,
+                    parent_checkpoint_id=latest.checkpoint_id if latest is not None else None,
                     recursion_limit=recursion_limit,
                     resume_command=None,
-                    recover_checkpoint_id=latest.checkpoint_id,
+                    recover_checkpoint_id=None,
+                    pre_reserved_active=reserved_active,
                 )
-
-            base_state = (
-                await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
-                if latest is not None
-                else self._schema.initial_state()
-            )
-            state = (
-                self._schema.apply_writes(base_state, {k: [v] for k, v in input_state.items()})
-                if input_state
-                else base_state
-            )
-            initial_step = (latest.step + 1) if latest is not None else 0
-            start_tasks = self._resolve_next_tasks(
-                completed_nodes=[START],
-                explicit_gotos=[],
-                state=state,
-                step=initial_step,
-            )
-            return await self._execute_loop(
-                thread_id=thread_id,
-                owner_id=owner_id,
-                state=state,
-                tasks=start_tasks,
-                start_step=initial_step,
-                parent_checkpoint_id=latest.checkpoint_id if latest is not None else None,
-                recursion_limit=recursion_limit,
-                resume_command=None,
-                recover_checkpoint_id=None,
-            )
+        except BaseException:
+            reserved_active.done_event.set()
+            if self._active_runs.get(thread_id) is reserved_active:
+                self._active_runs.pop(thread_id, None)
+            raise
 
     async def aresume(
         self,
@@ -539,6 +663,10 @@ class CompiledGraph:
             state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
             gate_node = str(latest.pending_interrupt["node_name"])
             start_tasks = [_ScheduledTask(task_id=f"step{latest.step}:{gate_node}", node_name=gate_node)]
+            sibling_completed = [
+                str(n) for n in (latest.pending_interrupt.get("sibling_completed_nodes") or [])
+            ]
+            sibling_gotos = self._deserialize_gotos(latest.pending_interrupt.get("sibling_gotos"))
             return await self._execute_loop(
                 thread_id=thread_id,
                 owner_id=owner_id,
@@ -549,6 +677,8 @@ class CompiledGraph:
                 recursion_limit=recursion_limit,
                 resume_command=resume_command,
                 recover_checkpoint_id=None,
+                carried_completed_nodes=sibling_completed,
+                carried_gotos=sibling_gotos,
             )
 
     async def atime_travel(
@@ -630,21 +760,31 @@ class CompiledGraph:
         recursion_limit: int,
         resume_command: ResumeCommand | None,
         recover_checkpoint_id: str | None,
+        pre_reserved_active: _ActiveThreadRun | None = None,
+        carried_completed_nodes: list[str] | None = None,
+        carried_gotos: list[str | Send] | None = None,
     ) -> GraphRunResult:
-        run_id = self._env.id_gen.next_id("run")
+        if pre_reserved_active is not None:
+            active = pre_reserved_active
+            active.rollback_checkpoint_id = parent_checkpoint_id
+            run_id = active.run_id
+        else:
+            run_id = self._env.id_gen.next_id("run")
+            active = _ActiveThreadRun(
+                run_id=run_id,
+                cancel_event=asyncio.Event(),
+                done_event=asyncio.Event(),
+                rollback_checkpoint_id=parent_checkpoint_id,
+            )
+            self._active_runs[thread_id] = active
         generation = self._generation_fence.acquire(thread_id=thread_id, owner_id=owner_id)
-        active = _ActiveThreadRun(
-            run_id=run_id,
-            cancel_event=asyncio.Event(),
-            done_event=asyncio.Event(),
-            rollback_checkpoint_id=parent_checkpoint_id,
-        )
-        self._active_runs[thread_id] = active
         events: list[RunEvent] = []
         base_snapshots: dict[str, tuple[int, list[Any]]] = {}
         current_cp_id = parent_checkpoint_id or self._env.id_gen.next_id("cp")
         step = start_step
         pending_resume = resume_command
+        pending_carried_nodes = list(carried_completed_nodes or [])
+        pending_carried_gotos = list(carried_gotos or [])
         steps_executed = 0
 
         try:
@@ -661,6 +801,7 @@ class CompiledGraph:
                     generation=generation,
                     delta_writes={},
                     base_snapshots=base_snapshots,
+                    scheduled_tasks=tasks,
                 )
 
             while tasks:
@@ -706,7 +847,9 @@ class CompiledGraph:
                 ) -> tuple[_ScheduledTask, dict[str, Any], list[str | Send]]:
                     if task.task_id in cached_writes:
                         cached = cached_writes[task.task_id]
-                        return task, copy.deepcopy(cached.writes), []
+                        cached_payload = copy.deepcopy(cached.writes)
+                        raw_gotos = cached_payload.pop("__meowflow_gotos__", None)
+                        return task, cached_payload, self._deserialize_gotos(raw_gotos)
                     node_fn = self._nodes[task.node_name]
                     ctx = NodeContext(
                         thread_id=thread_id,
@@ -735,13 +878,16 @@ class CompiledGraph:
                             gotos = list(out.goto)
                     elif isinstance(out, dict):
                         writes = dict(out)
+                    persisted_writes = copy.deepcopy(writes)
+                    if gotos:
+                        persisted_writes["__meowflow_gotos__"] = self._serialize_gotos(gotos)
                     await self._runtime.put_writes(
                         PendingWriteRecord(
                             thread_id=thread_id,
                             checkpoint_id=anchor_cp,
                             task_id=task.task_id,
                             node_name=task.node_name,
-                            writes=writes,
+                            writes=persisted_writes,
                             created_at_utc=self._env.clock.now_utc(),
                         )
                     )
@@ -782,25 +928,34 @@ class CompiledGraph:
                     raise first_error
 
                 if interrupt_hit is not None:
+                    # FLOW-01: Preserve completed sibling branch writes & transitions before interrupting!
                     int_task, sig = interrupt_hit
+                    interrupted_state = (
+                        self._schema.apply_writes(state, writes_by_channel)
+                        if writes_by_channel
+                        else state
+                    )
                     interrupt_cp = self._env.id_gen.next_id("cp")
-                    pending_int = {
+                    pending_int: dict[str, Any] = {
                         "ticket_id": sig.ticket_id,
                         "action_digest": sig.action_digest,
                         "node_name": int_task.node_name,
                         "payload": sig.payload,
+                        "sibling_completed_nodes": list(completed_nodes),
+                        "sibling_gotos": self._serialize_gotos(explicit_gotos),
                     }
                     await self._persist_checkpoint(
                         thread_id=thread_id,
                         checkpoint_id=interrupt_cp,
                         parent_checkpoint_id=current_cp_id,
                         step=step,
-                        state=state,
+                        state=interrupted_state,
                         next_nodes=(int_task.node_name,),
                         pending_interrupt=pending_int,
                         generation=generation,
-                        delta_writes={},
+                        delta_writes=delta_writes,
                         base_snapshots=base_snapshots,
+                        scheduled_tasks=[int_task],
                     )
                     return GraphRunResult(
                         thread_id=thread_id,
@@ -808,12 +963,18 @@ class CompiledGraph:
                         status="interrupted",
                         step=step,
                         checkpoint_id=interrupt_cp,
-                        state=copy.deepcopy(state),
+                        state=copy.deepcopy(interrupted_state),
                         pending_interrupt=pending_int,
                         events=events,
                     )
 
                 state = self._schema.apply_writes(state, writes_by_channel)
+                if pending_carried_nodes:
+                    completed_nodes = pending_carried_nodes + completed_nodes
+                    pending_carried_nodes = []
+                if pending_carried_gotos:
+                    explicit_gotos = pending_carried_gotos + explicit_gotos
+                    pending_carried_gotos = []
                 step += 1
                 steps_executed += 1
                 next_tasks = self._resolve_next_tasks(
@@ -837,6 +998,7 @@ class CompiledGraph:
                         generation=generation,
                         delta_writes=delta_writes,
                         base_snapshots=base_snapshots,
+                        scheduled_tasks=next_tasks,
                     )
                     current_cp_id = next_cp_id
                 tasks = next_tasks

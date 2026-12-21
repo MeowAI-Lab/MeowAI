@@ -189,7 +189,7 @@ class MeowHubRuntime:
         principal_id: str = "usr_lead_eng",
         org_id: str = "org-default",
         team_id: str = "platform-team",
-        project_id: str = "bus-gateway-v3",
+        project_id: str = "default-project",
         harness_kind: HarnessKind = HarnessKind.CLAUDE_CODE,
         permission_tier: UnifiedPermissionTier = UnifiedPermissionTier.STRICT_ASK,
         model_id: str = "",

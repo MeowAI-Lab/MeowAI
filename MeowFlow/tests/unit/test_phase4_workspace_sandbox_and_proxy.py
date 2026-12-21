@@ -186,16 +186,59 @@ def test_ssrf_dns_pinning_zero_credential_proxy_and_safe_archive_guard() -> None
 async def test_sandbox_tiers_probe_docker_flags_orphan_journal_and_bus_gated_ptc(
     tmp_path: Path,
 ) -> None:
-    # 1. LocalOS Fail-Closed probe refuses unsandboxed host fallback!
+    # 1. LocalOS Fail-Closed probe refuses unsandboxed host fallback & executes wrapped argv!
     broken_local = LocalOSSandboxBackend(workspace_root=tmp_path, probe_fn=lambda: False)
     with pytest.raises(PolicyDeniedError, match="refusing fail-open fallback"):
         await broken_local.reset()
     assert "--unshare-net" in broken_local.build_wrapped_argv(["echo", "hi"], target_os="linux")
     assert "(deny network*)" in broken_local.build_seatbelt_profile()
 
-    # 2. HardenedDockerSandbox verifies all 6 mandatory flags + UID 10001 + PendingStartJournal cleanup
+    # Verify LocalOSSandboxBackend passes wrapped argv (NOT raw *argv) into create_subprocess_exec
+    recorded_exec: list[tuple[str, ...]] = []
+
+    async def _fake_exec(*cmd: str, **_kwargs: object) -> object:
+        recorded_exec.append(tuple(cmd))
+
+        class _Proc:
+            returncode = 0
+            pid = 12345
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return (b"sandboxed_ok\n", b"")
+
+        return _Proc()
+
+    import asyncio as _asyncio
+    orig_exec = _asyncio.create_subprocess_exec
+    _asyncio.create_subprocess_exec = _fake_exec  # type: ignore[assignment]
+    try:
+        local_sb = LocalOSSandboxBackend(workspace_root=tmp_path, probe_fn=lambda: True)
+        res = await local_sb.exec_shell(["/bin/echo", "hi"])
+        assert res["exit_code"] == 0
+        assert recorded_exec, "Expected create_subprocess_exec to be called"
+        assert recorded_exec[0][0] in {"sandbox-exec", "bwrap"}
+        assert recorded_exec[0][-2:] == ("/bin/echo", "hi")
+    finally:
+        _asyncio.create_subprocess_exec = orig_exec
+
+    # 2. HardenedDockerSandbox fails closed without runner; passes all 6 flags + UID 10001 with runner
     journal = PendingStartJournal(tmp_path / "pending")
-    async with HardenedDockerSandboxBackend(sandbox_id="doc_1", journal=journal) as docker_sb:
+    async with HardenedDockerSandboxBackend(sandbox_id="doc_no_runner", journal=journal) as unbacked_docker:
+        with pytest.raises(PolicyDeniedError, match="refusing simulated exit_code=0"):
+            await unbacked_docker.exec_shell(["python3", "-I", "roi.py"])
+    assert await journal.list_orphans() == []
+
+    captured_docker: list[list[str]] = []
+
+    async def _docker_runner(argv: object, env: dict[str, str], timeout_s: float) -> dict[str, object]:
+        del env, timeout_s
+        cmd = [str(x) for x in argv]  # type: ignore[union-attr]
+        captured_docker.append(cmd)
+        return {"exit_code": 0, "stdout": "ok", "stderr": "", "docker_argv": cmd}
+
+    async with HardenedDockerSandboxBackend(
+        sandbox_id="doc_1", journal=journal, runner=_docker_runner
+    ) as docker_sb:
         assert len(await journal.list_orphans()) == 1
         out = await docker_sb.exec_shell(["python3", "-I", "roi.py"])
         argv = out["docker_argv"]
@@ -204,10 +247,12 @@ async def test_sandbox_tiers_probe_docker_flags_orphan_journal_and_bus_gated_ptc
         assert "10001:10001" in argv
     assert await journal.list_orphans() == []  # cleaned up via async context manager try...finally!
 
-    # 3. MicroVM StandbyPrewarmPool + K8s NetworkPolicy
+    # 3. MicroVM StandbyPrewarmPool + K8s NetworkPolicy + Fail-Closed without runner
     vm = MicroVMSandboxBackend(provider="k8s_pod", journal=journal)
     await vm.reset()
     assert vm.leased_vm_id == "warm_vm_1"
+    with pytest.raises(PolicyDeniedError, match="refusing simulated exit_code=0"):
+        await vm.exec_shell(["echo", "hi"])
     netpol = vm.build_k8s_network_policy()
     assert netpol["kind"] == "NetworkPolicy"
     assert netpol["spec"]["egress"][0]["ports"][0]["port"] == 53

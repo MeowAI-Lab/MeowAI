@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
+from meowcore.config_base import resolve_allowed_hosts
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from meowflow.transports.mcp_server import build_mcp_server
@@ -35,9 +36,12 @@ class DnsRebindingGuardMiddleware(BaseHTTPMiddleware):
 def create_app(
     service: MeowFlowService | None = None,
     *,
-    allowed_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1", "testserver"}),
+    allowed_hosts: frozenset[str] | None = None,
 ) -> FastAPI:
     svc = service or MeowFlowService()
+    effective_hosts = (
+        allowed_hosts if allowed_hosts is not None else resolve_allowed_hosts("meowflow")
+    )
     mcp = build_mcp_server(svc)
     mcp_http_app = mcp.http_app(path="/")
 
@@ -52,7 +56,7 @@ def create_app(
         version="0.1.0",
         lifespan=_shared_lifespan,
     )
-    app.add_middleware(DnsRebindingGuardMiddleware, allowed_hosts=allowed_hosts)
+    app.add_middleware(DnsRebindingGuardMiddleware, allowed_hosts=effective_hosts)
     app.include_router(build_rest_router(svc))
     app.mount("/mcp", mcp_http_app)
     return app

@@ -140,7 +140,10 @@ class FailClosedPiiGateway:
     def mask_for_model(self, text: str) -> str:
         """Mask PII before LLM call; Fail-Closed returns '[REDACTED]' on ANY internal error."""
         try:
-            masked = self._custom_detector(text) if self._custom_detector is not None else text
+            from meowcore.security import strip_invisible_unicode
+
+            cleaned = strip_invisible_unicode(text)
+            masked = self._custom_detector(cleaned) if self._custom_detector is not None else cleaned
             masked = _CN_PHONE_RE.sub(lambda m: self._next_placeholder("PHONE", m.group(0)), masked)
             masked = _EMAIL_RE.sub(lambda m: self._next_placeholder("EMAIL", m.group(0)), masked)
             masked = _CN_ID_RE.sub(lambda m: self._next_placeholder("IDCARD", m.group(0)), masked)
@@ -151,7 +154,10 @@ class FailClosedPiiGateway:
     def mask_for_hitl_reviewer(self, text: str) -> str:
         """Irreversible Need-to-Know PII masking for human approval UI cards (Fail-Closed)."""
         try:
-            masked = self._custom_detector(text) if self._custom_detector is not None else text
+            from meowcore.security import strip_invisible_unicode
+
+            cleaned = strip_invisible_unicode(text)
+            masked = self._custom_detector(cleaned) if self._custom_detector is not None else cleaned
             masked = _CN_PHONE_RE.sub(lambda m: f"{m.group(1)}****{m.group(3)}", masked)
             masked = _EMAIL_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", masked)
             masked = _CN_ID_RE.sub("[REDACTED_ID]", masked)

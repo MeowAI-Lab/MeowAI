@@ -3,12 +3,21 @@
 # NOTE: Intentionally omit `from __future__ import annotations` so FastAPI resolves Annotated[Principal, Depends(...)] cleanly!
 
 import json
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from meowcore.config_base import validate_production_secret
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.protocol import (
+    BearerAuthError,
+    KillSwitchPayload,
+    issue_signed_bearer_token,
+    make_bearer_admin_dependency,
+    verify_signed_bearer_token,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowgate.domain.errors import MeowGateError
@@ -82,26 +91,108 @@ class KillSwitchApiRequest(BaseModel):
     shed_lanes: list[str] | None = None
 
 
+DEFAULT_DEV_GATE_HMAC_SECRET = "meowgate-dev-hmac-secret-must-be-32bytes-min!"
+DEFAULT_DEV_GATE_ADMIN_TOKEN = "meowgate-dev-admin-token"
+
+
+def issue_gate_bearer_token(
+    *,
+    secret: str = DEFAULT_DEV_GATE_HMAC_SECRET,
+    tenant_id: str = "tenant_default",
+    user_id: str = "usr_default",
+    roles: tuple[str, ...] = ("engineer",),
+    scopes: tuple[str, ...] = ("read", "write"),
+    audience: str = "meowgate",
+    ttl_seconds: int = 3600,
+) -> str:
+    """Issue an HMAC-SHA256 signed Bearer token accepted by MeowGate."""
+    return issue_signed_bearer_token(
+        secret=secret,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        roles=roles,
+        scopes=scopes,
+        audience=audience,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def build_bearer_verifier(
+    *,
+    hmac_secret: str = DEFAULT_DEV_GATE_HMAC_SECRET,
+    expected_audience: str = "meowgate",
+) -> Callable[..., Principal]:
+    """Build a fail-closed HMAC-SHA256 Bearer verifier preventing unsigned/forged identities."""
+
+    def verify_bearer_principal(
+        authorization: str | None = Header(default=None),
+        x_audience: str | None = Header(default=None),
+    ) -> Principal:
+        if x_audience is not None and x_audience != expected_audience:
+            raise HTTPException(
+                status_code=403,
+                detail="RFC 8707 audience mismatch; token passthrough forbidden.",
+            )
+        try:
+            claims = verify_signed_bearer_token(
+                authorization,
+                secret=hmac_secret,
+                expected_audience=expected_audience,
+            )
+        except BearerAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+        return Principal(
+            tenant_id=claims.tenant_id,
+            user_id=claims.user_id,
+            roles=claims.roles,
+            scopes=claims.scopes,
+        )
+
+    return verify_bearer_principal
+
+
 def verify_bearer_principal(
     authorization: str | None = Header(default=None),
     x_audience: str | None = Header(default=None),
 ) -> Principal:
-    """Server-side identity extraction preventing IDOR & RFC 8707 Token Passthrough."""
-    if x_audience is not None and x_audience != "meowgate":
-        raise HTTPException(status_code=403, detail="RFC 8707 audience mismatch; token passthrough forbidden.")
-    if not authorization or not authorization.startswith("Bearer "):
-        return Principal(tenant_id="tenant_default", user_id="svc_local", roles=("engineer",), scopes=("read", "write"))
-    token = authorization.removeprefix("Bearer ").strip()
-    if token.startswith("tenant:"):
-        parts = token.split(":")
-        tid = parts[1] if len(parts) > 1 and parts[1] else "tenant_default"
-        uid = parts[2] if len(parts) > 2 and parts[2] else "user_jwt"
-        return Principal(tenant_id=tid, user_id=uid, roles=("engineer",), scopes=("read", "write"))
-    return Principal(tenant_id="tenant_default", user_id="jwt_verified", roles=("engineer",), scopes=("read", "write"))
+    """Default signed Bearer verifier (delegates to HMAC-SHA256 verification; NEVER trusts unsigned tokens)."""
+    secret = os.environ.get("MEOWGATE_HMAC_SECRET", DEFAULT_DEV_GATE_HMAC_SECRET)
+    return build_bearer_verifier(hmac_secret=secret)(
+        authorization=authorization,
+        x_audience=x_audience,
+    )
 
 
-def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_000) -> APIRouter:
+def build_rest_router(
+    sidecar: MeowGateSidecar,
+    *,
+    max_body_bytes: int = 2_000_000,
+    auth_hmac_secret: str | None = None,
+    admin_bearer_token: str | None = None,
+    environment: str | None = None,
+) -> APIRouter:
     router = APIRouter()
+    resolved_env = environment or os.environ.get("MEOWGATE_ENV", "dev")
+    resolved_secret = auth_hmac_secret or os.environ.get("MEOWGATE_HMAC_SECRET", DEFAULT_DEV_GATE_HMAC_SECRET)
+    resolved_admin_token = admin_bearer_token or os.environ.get(
+        "MEOWGATE_ADMIN_TOKEN", DEFAULT_DEV_GATE_ADMIN_TOKEN
+    )
+    validate_production_secret(resolved_secret, field_name="MEOWGATE_HMAC_SECRET", environment=resolved_env)
+    validate_production_secret(
+        resolved_admin_token,
+        field_name="MEOWGATE_ADMIN_TOKEN",
+        environment=resolved_env,
+        min_length=24,
+    )
+    auth_dep = build_bearer_verifier(hmac_secret=resolved_secret)
+    admin_dep = make_bearer_admin_dependency(
+        admin_token=resolved_admin_token,
+        hmac_secret=resolved_secret,
+        expected_audience="meowgate",
+    )
+
+    AuthPrincipal = Annotated[Principal, Depends(auth_dep)]
+    AdminPrincipal = Annotated[dict[str, Any], Depends(admin_dep)]
 
     async def _enforce_body_limit(request: Request) -> None:
         raw_len = request.headers.get("content-length")
@@ -119,8 +210,9 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
         return {
             "status": "ok",
             "service": "MeowGate",
+            "kill_switch": ks_level,
             "kill_switch_level": ks_level,
-            "kill_switch": {
+            "kill_switch_detail": {
                 "level": ks_level,
                 "global_kill": sidecar.kill_switch.global_kill,
                 "shed_lanes": sorted(sidecar.kill_switch.shed_lanes),
@@ -128,12 +220,26 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
             },
         }
 
+    @router.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        ks_level = (
+            "global_kill"
+            if sidecar.kill_switch.global_kill
+            else ("tool_shedding" if sidecar.kill_switch.shed_lanes else "normal")
+        )
+        return {
+            "status": "ready",
+            "ready": True,
+            "service": "MeowGate",
+            "kill_switch": ks_level,
+        }
+
     @router.post("/v1/admin/kill-switch")
-    async def set_kill_switch(body: KillSwitchApiRequest) -> dict[str, Any]:
+    async def set_kill_switch(body: KillSwitchPayload, _admin: AdminPrincipal) -> dict[str, Any]:
         try:
             resolved = normalize_kill_switch_level(level=body.level, active=body.active)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if resolved == StandardKillSwitchLevel.NORMAL:
             sidecar.kill_switch.global_kill = False
             sidecar.kill_switch.shed_lanes.clear()
@@ -182,7 +288,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     async def route_request(
         body: RouteApiRequest,
         response: Response,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
         traceparent: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         try:
@@ -198,7 +304,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     async def extract_compliance(
         body: ComplianceApiRequest,
         response: Response,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
         traceparent: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         try:
@@ -217,7 +323,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     async def guard_ingress(
         body: GuardIngressApiRequest,
         response: Response,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
         traceparent: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         verdict, child_tp = await sidecar.guard_ingress(
@@ -230,7 +336,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     async def guard_action(
         body: GuardActionApiRequest,
         response: Response,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
         traceparent: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         verdict, child_tp = await sidecar.guard_action_blind(
@@ -249,7 +355,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     async def judge_output(
         body: JudgeApiRequest,
         response: Response,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
         traceparent: Annotated[str | None, Header()] = None,
     ) -> dict[str, Any]:
         verdict, child_tp = await sidecar.judge_output(
@@ -267,7 +373,7 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
     @router.post("/v1/batches", status_code=202, dependencies=[Depends(_enforce_body_limit)])
     async def submit_batch(
         body: SubmitBatchApiRequest,
-        principal: Annotated[Principal, Depends(verify_bearer_principal)],
+        principal: AuthPrincipal,
     ) -> dict[str, Any]:
         del principal
         rec = await sidecar.submit_offline_batch(
@@ -280,7 +386,11 @@ def build_rest_router(sidecar: MeowGateSidecar, *, max_body_bytes: int = 2_000_0
         return rec.model_dump(mode="json")
 
     @router.get("/v1/batches/{provider}/{batch_id}/stream")
-    async def stream_batch_jsonl(provider: ProviderName, batch_id: str) -> StreamingResponse:
+    async def stream_batch_jsonl(
+        provider: ProviderName,
+        batch_id: str,
+        _principal: AuthPrincipal,
+    ) -> StreamingResponse:
         """Streams completed batch items as NDJSON/JSONL with Nginx proxy_buffering disabled."""
         try:
             results = await sidecar.batch_engine.get_offline_batch_results(provider=provider, batch_id=batch_id)

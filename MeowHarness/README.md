@@ -2,6 +2,15 @@
 
 **「纯 Harness（极简原生异步 `while` 循环，八大重型外围载具）」企业级通用服务模板**：0 图编排框架，原生异步事件溯源主循环 + 八大重型外围载具，支持**交互式会话**（CLI / 无头 `-p` / REST+SSE·AG-UI / ACP+FastMCP HTTP & Stdio）与**可选常驻守护 Daemon**（Heartbeat / Cron `dry_run=True` / 慢工具后台卸载 `<task_notification>`）双形态。
 
+## 能力就绪度矩阵（Capability Readiness Matrix）
+
+| 能力模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| `PureHarnessLoop` 单次运行隔离（Budget/DoomLoop/FIDES）、配对 `tool_result` 错误处理、沙箱 Fail-Closed | `Production-Ready` | 接入真实默认服务装配，支持 CLI `--host`/`--port` 与 HTTP 安全负向门禁。 |
+| OpenAI-Compatible 模型适配器、PlanMode/Hooks/Verifier 治理主脊 | `Production-Ready` | 配置 `MEOW_LLM_PROVIDER=openai_compat` 即切换真实模型推理。 |
+| 磁盘 SQLite WAL 会话/运行/事件持久化、`LocalWorkspaceFS`、本地诊断工具 | `Local-Reference` | 通过 `MEOWHARNESS_SQLITE_PATH` / `--sqlite-path` 实现零 Docker 重启续读。 |
+| Docker/MicroVM 生产沙箱与外置 Repo 自动化执行器 | `Extension-Hook` | 保留标准 `SandboxRuntimeProtocol` 与扩展钩子，按需接入容器运行时。 |
+
 ## 架构总览
 
 - **极简内核**：`src/meowharness/core/loop.py`（`PureHarnessLoop` + 唯一治理主脊 `execute_governed_tool` + `LiveTurnControl` Hard Abort / Steer）与 `src/meowharness/core/transcript.py`（不可变 `session.v1.jsonl` + SQLite FTS5 BM25 + `fork` / `rewind` / 孤儿调用修复 / Tombstone）。

@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import json
 from typing import Any, Literal
+from urllib.parse import parse_qsl
 
 from fastapi import (
+    Depends,
     FastAPI,
     Header,
     HTTPException,
@@ -31,6 +33,8 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import StreamingResponse
+from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.protocol import KillSwitchPayload, make_bearer_admin_dependency
 from pydantic import BaseModel, Field
 
 from meowvoice import __version__
@@ -89,30 +93,16 @@ class WebRtcOfferRequest(BaseModel):
     preferred_codec: AudioCodec = AudioCodec.OPUS_FRAME
 
 
-class KillSwitchRequest(BaseModel):
-    level: str | None = None
-    active: bool | None = None
-    reason: str = "ops_console"
+_VOICE_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
+    StandardKillSwitchLevel.NORMAL: KillSwitchLevel.NORMAL,
+    StandardKillSwitchLevel.DEGRADED_READ_ONLY: KillSwitchLevel.DEGRADED_AUDIO_ONLY,
+    StandardKillSwitchLevel.TOOL_SHEDDING: KillSwitchLevel.READ_ONLY_INBOUND,
+    StandardKillSwitchLevel.GLOBAL_KILL: KillSwitchLevel.GLOBAL_KILL,
+}
 
 
 class EvalRunRequest(BaseModel):
     runs_per_case: int = Field(default=3, ge=1, le=10)
-
-
-def _normalize_kill_switch_level(raw: str | None, *, active: bool | None = None) -> KillSwitchLevel:
-    if raw is None and active is not None:
-        return KillSwitchLevel.GLOBAL_KILL if active else KillSwitchLevel.NORMAL
-    mapping = {
-        "normal": KillSwitchLevel.NORMAL,
-        "degraded": KillSwitchLevel.DEGRADED_AUDIO_ONLY,
-        "degraded_audio_only": KillSwitchLevel.DEGRADED_AUDIO_ONLY,
-        "degraded_read_only": KillSwitchLevel.READ_ONLY_INBOUND,
-        "read_only": KillSwitchLevel.READ_ONLY_INBOUND,
-        "read_only_inbound": KillSwitchLevel.READ_ONLY_INBOUND,
-        "tool_shedding": KillSwitchLevel.READ_ONLY_INBOUND,
-        "global_kill": KillSwitchLevel.GLOBAL_KILL,
-    }
-    return mapping.get((raw or "normal").lower(), KillSwitchLevel.NORMAL)
 
 
 def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
@@ -122,6 +112,7 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
         version=__version__,
     )
     app.state.runtime = rt
+    require_admin = make_bearer_admin_dependency(admin_token=rt.settings.admin_bearer_token)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
@@ -302,13 +293,18 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         raw_body = await request.body()
+        content_type = (request.headers.get("content-type") or "").lower()
         params: dict[str, str] = {}
-        try:
-            parsed = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-            if isinstance(parsed, dict):
-                params = {str(k): str(v) for k, v in parsed.items()}
-        except Exception:
-            params = {}
+        body_text = raw_body.decode("utf-8", errors="replace") if raw_body else ""
+        if "application/x-www-form-urlencoded" in content_type:
+            params = {k: v for k, v in parse_qsl(body_text, keep_blank_values=True)}
+        elif body_text:
+            try:
+                parsed = json.loads(body_text)
+                if isinstance(parsed, dict):
+                    params = {str(k): str(v) for k, v in parsed.items()}
+            except Exception:
+                params = {k: v for k, v in parse_qsl(body_text, keep_blank_values=True)}
 
         norm_provider = provider.lower()
         if norm_provider == "twilio":
@@ -350,10 +346,14 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
 
         fmt = negotiated_telephony_format(norm_provider)
         ctx = await rt.create_session(direction="inbound", audio_format=fmt)
+        ephemeral_stream_token = rt.ws_governor.issue_ephemeral_stream_token(
+            session_id=ctx.session_id,
+            ttl_seconds=300,
+        )
         twiml = build_twiml_stream_response(
             wss_url=f"wss://{validated_host}/v1/voice/ws/{ctx.session_id}",
             session_id=ctx.session_id,
-            stream_token=rt.settings.auth_bearer_token,
+            stream_token=ephemeral_stream_token,
         )
         return Response(content=twiml, media_type="application/xml")
 
@@ -366,7 +366,7 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
             token = websocket.headers.get("authorization", "").removeprefix("Bearer ").strip()
             if not token:
                 token = websocket.query_params.get("token", "")
-            rt.ws_governor.authenticate(guard_state, token)
+            rt.ws_governor.authenticate(guard_state, token, session_id=session_id)
             rt.get_session(session_id)
         except (WsSecurityError, KeyError) as exc:
             code = exc.ws_close_code if isinstance(exc, WsSecurityError) else 4404
@@ -377,7 +377,7 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
         try:
             while True:
                 raw_text = await websocket.receive_text()
-                rt.ws_governor.check_live_session(guard_state, token)
+                rt.ws_governor.check_live_session(guard_state, token, session_id=session_id)
                 if len(raw_text.encode("utf-8")) > rt.settings.ws_preauth_max_payload_bytes:
                     raise WsSecurityError("WS_PAYLOAD_TOO_LARGE", "Payload exceeded limit", 1009)
                 msg = json.loads(raw_text)
@@ -410,10 +410,24 @@ def create_app(runtime: MeowVoiceRuntime | None = None) -> FastAPI:
         except WebSocketDisconnect:
             return
 
-    @app.post("/v1/admin/kill-switch")
-    async def set_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
-        level = _normalize_kill_switch_level(req.level, active=req.active)
-        state = rt.kill_switch.set_level(level, reason=req.reason)
+    @app.get("/readyz")
+    async def readyz() -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "ready": True,
+            "service": rt.settings.service_name,
+            "version": __version__,
+            "kill_switch": rt.kill_switch.state.level.value,
+        }
+
+    @app.post("/v1/admin/kill-switch", dependencies=[Depends(require_admin)])
+    async def set_kill_switch(req: KillSwitchPayload) -> dict[str, Any]:
+        try:
+            std_level = normalize_kill_switch_level(level=req.level, active=req.active)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        level = _VOICE_KS_MAP[std_level]
+        state = rt.kill_switch.set_level(level, reason=req.reason or "ops_console")
         return {
             "level": state.level.value,
             "reason": state.reason,

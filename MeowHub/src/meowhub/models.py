@@ -105,7 +105,7 @@ class BillingAttribution(BaseModel):
     org_id: str = "org-default"
     cost_center: str = "CC-RD-01"
     team_id: str = "platform-team"
-    project_id: str = "bus-gateway-v3"
+    project_id: str = "default-project"
     principal_id: str = "usr_lin"
     harness_id: str = HarnessKind.CLAUDE_CODE.value
     model_id: str = "claude-sonnet-4-6"

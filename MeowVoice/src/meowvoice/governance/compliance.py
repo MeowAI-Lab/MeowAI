@@ -67,25 +67,14 @@ class PciPauseRecordingGate:
 
 
 class FailClosedPiiRedactor:
-    """Streaming Fail-Closed PII redactor for Chinese/international phones, IDs, and bank cards."""
-
-    _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-        ("[REDACTED_BANK_CARD]", re.compile(r"\b(?:\d[ -]*?){16,19}\b")),
-        ("[REDACTED_CN_ID]", re.compile(r"\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b")),
-        ("[REDACTED_PHONE]", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
-        ("[REDACTED_EMAIL]", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    )
+    """Streaming Fail-Closed PII redactor delegated to `meowcore.security.FailClosedPiiRedactor`."""
 
     @classmethod
     def redact(cls, text: str) -> str:
-        """Fail-closed: if regex engine ever fails unexpectedly, mask entire string."""
-        try:
-            out = text
-            for replacement, pattern in cls._PATTERNS:
-                out = pattern.sub(replacement, out)
-            return out
-        except Exception:
-            return "[REDACTED_FAIL_CLOSED]"
+        """Fail-closed: delegates to MeowCore unified PII redactor (strips invisible Unicode + masks)."""
+        from meowcore.security import FailClosedPiiRedactor as _CorePiiRedactor
+
+        return _CorePiiRedactor().redact(text).redacted_text
 
 
 class VoiceprintIsolationGuard:

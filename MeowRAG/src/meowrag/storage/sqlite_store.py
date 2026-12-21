@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     title        TEXT NOT NULL,
     section_path TEXT NOT NULL,
     content      TEXT NOT NULL,
+    index_text   TEXT NOT NULL DEFAULT '',
     start_line   INTEGER NOT NULL,
     end_line     INTEGER NOT NULL,
     page_no      INTEGER,
@@ -95,12 +96,20 @@ class SQLiteKnowledgeStore:
         recency_half_life_days: float = 365.0,
     ) -> None:
         self._db_path = str(db_path)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._rrf_k = rrf_k
         self._recency_half_life_days = recency_half_life_days
         self._lock = asyncio.Lock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SQLITE_DDL)
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(chunks)").fetchall()
+        }
+        if "index_text" not in cols:
+            self._conn.execute("ALTER TABLE chunks ADD COLUMN index_text TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     def close(self) -> None:
@@ -126,6 +135,8 @@ class SQLiteKnowledgeStore:
     @staticmethod
     def _row_to_chunk(row: sqlite3.Row) -> Chunk:
         raw_emb = row["embedding"]
+        row_cols = set(row.keys())
+        idx_text = str(row["index_text"]) if "index_text" in row_cols else ""
         return Chunk(
             tenant_id=row["tenant_id"],
             chunk_id=row["chunk_id"],
@@ -133,6 +144,7 @@ class SQLiteKnowledgeStore:
             title=row["title"],
             section_path=row["section_path"],
             content=row["content"],
+            index_text=idx_text,
             start_line=int(row["start_line"]),
             end_line=int(row["end_line"]),
             page_no=int(row["page_no"]) if row["page_no"] is not None else None,
@@ -196,10 +208,10 @@ class SQLiteKnowledgeStore:
                     cur.execute(
                         """
                         INSERT INTO chunks (
-                            tenant_id, chunk_id, doc_id, title, section_path, content,
+                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text,
                             start_line, end_line, page_no, acl_roles, updated_at,
                             content_hash, embedding, taint_level, metadata
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             ch.tenant_id,
@@ -208,6 +220,7 @@ class SQLiteKnowledgeStore:
                             ch.title,
                             ch.section_path,
                             ch.content,
+                            ch.index_text,
                             ch.start_line,
                             ch.end_line,
                             ch.page_no,
@@ -239,12 +252,13 @@ class SQLiteKnowledgeStore:
                     cur.execute(
                         """
                         INSERT INTO chunks (
-                            tenant_id, chunk_id, doc_id, title, section_path, content,
+                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text,
                             start_line, end_line, page_no, acl_roles, updated_at,
                             content_hash, embedding, taint_level, metadata
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
                             content = excluded.content,
+                            index_text = excluded.index_text,
                             content_hash = excluded.content_hash,
                             embedding = excluded.embedding,
                             updated_at = excluded.updated_at
@@ -256,6 +270,7 @@ class SQLiteKnowledgeStore:
                             ch.title,
                             ch.section_path,
                             ch.content,
+                            ch.index_text,
                             ch.start_line,
                             ch.end_line,
                             ch.page_no,
@@ -450,7 +465,8 @@ class SQLiteKnowledgeStore:
         dense: list[tuple[Chunk, float]] = []
 
         for ch in authorized:
-            c_tokens = _tokenize_cjk_and_words(f"{ch.title} {ch.section_path} {ch.content}")
+            searchable = ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
+            c_tokens = _tokenize_cjk_and_words(searchable)
             lex = (sum(1 for t in q_set if t in c_tokens) / len(q_set)) if (c_tokens and q_set) else 0.0
             if exact_codes and any(code in ch.content for code in exact_codes):
                 lex += 0.5

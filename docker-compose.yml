@@ -67,6 +67,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:-}
       REDIS_URL: ${REDIS_URL:-}
       MEOWWIKI_URL: http://meowwiki:8020
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowrag
+      MEOWRAG_SQLITE_PATH: /data/meowrag.db
+    volumes:
+      - meowai_state:/data
 
   meowwiki:
     build:
@@ -78,6 +82,10 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-}
       REDIS_URL: ${REDIS_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowwiki
+      MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
+    volumes:
+      - meowai_state:/data
 
   # ============================================================================
   # Layer 3 · Routing & Execution (MeowGate :8095 + MeowFlow :8010 + MeowHarness :8090)
@@ -89,6 +97,11 @@ services:
     profiles: ["gate", "sop", "harness", "all"]
     ports:
       - "8095:8095"
+    environment:
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowgate
+      MEOWGATE_SQLITE_PATH: /data/meowgate.db
+    volumes:
+      - meowai_state:/data
 
   meowflow:
     build:
@@ -97,6 +110,11 @@ services:
     profiles: ["sop", "voice", "all"]
     ports:
       - "8010:8010"
+    environment:
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowflow
+      MEOWFLOW_SQLITE_PATH: /data/meowflow.db
+    volumes:
+      - meowai_state:/data
 
   meowharness:
     build:
@@ -105,6 +123,11 @@ services:
     profiles: ["harness", "hub", "all"]
     ports:
       - "8090:8090"
+    environment:
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowharness
+      MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
+    volumes:
+      - meowai_state:/data
 
   # ============================================================================
   # Layer 1-2 · Realtime Voice (:8030) & Multi-Harness Hosting Gateway (:8040/:8041)
@@ -117,9 +140,10 @@ services:
     ports:
       - "8030:8030"
     environment:
-      MEOWRAG_URL: http://meowrag:8000
-      MEOWWIKI_URL: http://meowwiki:8020
-      MEOWFLOW_URL: http://meowflow:8010
+      MEOWVOICE_MEOWRAG_URL: http://meowrag:8000
+      MEOWVOICE_MEOWWIKI_URL: http://meowwiki:8020
+      MEOWVOICE_MEOWFLOW_URL: http://meowflow:8010
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowvoice
 
   meowhub:
     build:
@@ -129,7 +153,13 @@ services:
     ports:
       - "8040:8040"
     environment:
-      MEOWHARNESS_URL: http://meowharness:8090
+      MEOWHUB_MEOWHARNESS_URL: http://meowharness:8090
+      MEOWHUB_MEOWRAG_URL: http://meowrag:8000
+      MEOWHUB_MEOWWIKI_URL: http://meowwiki:8020
+      MEOWHUB_MEOWFLOW_URL: http://meowflow:8010
+      MEOWHUB_MEOWGATE_URL: http://meowgate:8095
+      MEOWHUB_MEOWVOICE_URL: http://meowvoice:8030
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub
 
   meowhub-proxy:
     build:
@@ -168,3 +198,4 @@ services:
 volumes:
   meowai_pgdata:
   meowai_minio:
+  meowai_state:

@@ -40,17 +40,21 @@ def normalize_kill_switch_level(
     level: str | None = None,
     active: bool | None = None,
 ) -> StandardKillSwitchLevel:
-    """Normalize standardized `{level}` OR legacy `{active: bool}` into `StandardKillSwitchLevel`."""
+    """Normalize standardized `{level}` OR legacy `{active: bool}` into `StandardKillSwitchLevel` (Fail-Closed)."""
     if level is not None:
         raw = level.strip().lower()
         aliases: dict[str, StandardKillSwitchLevel] = {
             "normal": StandardKillSwitchLevel.NORMAL,
             "off": StandardKillSwitchLevel.NORMAL,
+            "degraded": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "degraded_read_only": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "degraded_audio_only": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "read_only": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+            "read_only_inbound": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+            "human_fallback": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "tool_shedding": StandardKillSwitchLevel.TOOL_SHEDDING,
             "shed_tools": StandardKillSwitchLevel.TOOL_SHEDDING,
+            "shed_writes_and_new_sandbox": StandardKillSwitchLevel.TOOL_SHEDDING,
             "global_kill": StandardKillSwitchLevel.GLOBAL_KILL,
             "kill": StandardKillSwitchLevel.GLOBAL_KILL,
         }
@@ -59,7 +63,7 @@ def normalize_kill_switch_level(
         raise ValueError(f"UNSUPPORTED_KILL_SWITCH_LEVEL:{level}")
     if active is not None:
         return StandardKillSwitchLevel.GLOBAL_KILL if active else StandardKillSwitchLevel.NORMAL
-    return StandardKillSwitchLevel.NORMAL
+    raise ValueError("MISSING_KILL_SWITCH_LEVEL")
 
 
 @dataclass

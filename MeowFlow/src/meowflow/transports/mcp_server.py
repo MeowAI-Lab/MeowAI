@@ -65,7 +65,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
     )
     async def flow_start_run(query: str, session_id: str | None = None) -> str:
-        rec = service.start_run(principal=principal, query=query, session_id=session_id)
+        rec = await service.astart_run(principal=principal, query=query, session_id=session_id)
         return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
 
     @mcp.resource("flow://status")

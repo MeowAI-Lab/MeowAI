@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from meowcore.config_base import MeowBaseSettings, validate_production_secret
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic_settings import SettingsConfigDict
 
 
 class RuntimeProfile(StrEnum):
@@ -32,7 +33,7 @@ class ManagedHardLocks(BaseModel):
     disable_auto_mode: bool = False
 
 
-class HubSettings(BaseSettings):
+class HubSettings(MeowBaseSettings):
     """Strict runtime configuration for MeowHub (:8040 control plane + :8041 egress proxy)."""
 
     model_config = SettingsConfigDict(
@@ -42,6 +43,7 @@ class HubSettings(BaseSettings):
     )
 
     service_name: str = "meowhub"
+    environment: str = "dev"
     profile: RuntimeProfile = RuntimeProfile.LOCAL_ZERO_DOCKER
     control_host: str = "127.0.0.1"
     control_port: int = 8040
@@ -84,17 +86,44 @@ class HubSettings(BaseSettings):
     serverless_time_slice_s: float = 750.0  # Vercel workflow-harness 750s slice standard
 
     # Optional external storage (production profile)
-    database_url: str | None = None
-    redis_url: str | None = None
+    database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHUB_DATABASE_URL", "DATABASE_URL", "database_url"),
+    )
+    redis_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHUB_REDIS_URL", "REDIS_URL", "redis_url"),
+    )
 
-    # All 7 sibling enterprise template URLs
-    meowrag_url: str = "http://127.0.0.1:8000"
-    meowflow_url: str = "http://127.0.0.1:8010"
-    meowwiki_url: str = "http://127.0.0.1:8020"
-    meowvoice_url: str = "http://127.0.0.1:8030"
-    meowharness_url: str = "http://127.0.0.1:8090"
-    meowgate_url: str = "http://127.0.0.1:8095"
-    meowconsole_url: str = "http://127.0.0.1:3000"
+    # All 7 sibling enterprise template URLs (accept both prefixed MEOWHUB_* and Docker Compose env vars)
+    meowrag_url: str = Field(
+        default="http://127.0.0.1:8000",
+        validation_alias=AliasChoices("MEOWHUB_MEOWRAG_URL", "MEOWRAG_URL", "meowrag_url"),
+    )
+    meowflow_url: str = Field(
+        default="http://127.0.0.1:8010",
+        validation_alias=AliasChoices("MEOWHUB_MEOWFLOW_URL", "MEOWFLOW_URL", "meowflow_url"),
+    )
+    meowwiki_url: str = Field(
+        default="http://127.0.0.1:8020",
+        validation_alias=AliasChoices("MEOWHUB_MEOWWIKI_URL", "MEOWWIKI_URL", "meowwiki_url"),
+    )
+    meowvoice_url: str = Field(
+        default="http://127.0.0.1:8030",
+        validation_alias=AliasChoices("MEOWHUB_MEOWVOICE_URL", "MEOWVOICE_URL", "meowvoice_url"),
+    )
+    meowharness_url: str = Field(
+        default="http://127.0.0.1:8090",
+        validation_alias=AliasChoices("MEOWHUB_MEOWHARNESS_URL", "MEOWHARNESS_URL", "meowharness_url"),
+    )
+    meowgate_url: str = Field(
+        default="http://127.0.0.1:8095",
+        validation_alias=AliasChoices("MEOWHUB_MEOWGATE_URL", "MEOWGATE_URL", "meowgate_url"),
+    )
+    meowconsole_url: str = Field(
+        default="http://127.0.0.1:3000",
+        validation_alias=AliasChoices("MEOWHUB_MEOWCONSOLE_URL", "MEOWCONSOLE_URL", "meowconsole_url"),
+    )
 
     @field_validator("hmac_signing_secret")
     @classmethod
@@ -134,4 +163,17 @@ class HubSettings(BaseSettings):
             raise ValueError(
                 "SECURITY REDLINE: Egress proxy auto-redirects must remain False (anti-GHSA-565j)"
             )
+        effective_env = "production" if self.profile == RuntimeProfile.PRODUCTION else self.environment
+        validate_production_secret(
+            self.hmac_signing_secret, field_name="hmac_signing_secret", environment=effective_env, min_length=32
+        )
+        validate_production_secret(
+            self.vault_master_key_hex, field_name="vault_master_key_hex", environment=effective_env, min_length=64
+        )
+        validate_production_secret(
+            self.admin_bearer_token, field_name="admin_bearer_token", environment=effective_env, min_length=24
+        )
+        validate_production_secret(
+            self.scim_bearer_token, field_name="scim_bearer_token", environment=effective_env, min_length=24
+        )
         return self

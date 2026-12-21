@@ -10,8 +10,93 @@ Enforces common startup invariants across all 7 Python templates:
 
 from __future__ import annotations
 
+import os
+import re
+
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "testserver", "::1"})
+
+
+def resolve_allowed_hosts(
+    service_name: str,
+    *,
+    extra_hosts: tuple[str, ...] = (),
+    env_vars: tuple[str, ...] = (),
+) -> frozenset[str]:
+    """Build DNS-rebinding allowlist combining localhost, container service names, and env overrides.
+
+    Allows inter-container Docker Compose calls (e.g. `http://meowflow:8010`) without returning 403,
+    while still blocking untrusted external Host headers (`evil.example`).
+    """
+    svc = service_name.strip().lower()
+    hosts: set[str] = set(DEFAULT_LOCAL_HOSTS)
+    if svc:
+        hosts.update({svc, f"{svc}.local", f"{svc}.internal"})
+    for h in extra_hosts:
+        cleaned = h.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    all_env_vars = ("MEOW_ALLOWED_HOSTS", f"{svc.upper()}_ALLOWED_HOSTS", *env_vars)
+    for var in all_env_vars:
+        raw = os.environ.get(var, "")
+        if not raw:
+            continue
+        for item in raw.split(","):
+            cleaned = item.strip().lower()
+            if cleaned:
+                hosts.add(cleaned)
+    return frozenset(hosts)
+
+DEV_ENVIRONMENTS: frozenset[str] = frozenset(
+    {"dev", "development", "local", "test", "testing", "local_zero_docker"}
+)
+
+_WEAK_SECRET_TOKEN_RE = re.compile(
+    r"(?:^|[-_.:/\s])(dev|placeholder|changeme|change[-_]in[-_]prod|dummy|insecure)(?:$|[-_.:/\s])",
+    re.IGNORECASE,
+)
+
+_KNOWN_WEAK_DEFAULTS: frozenset[str] = frozenset(
+    {
+        "meowcore-dev-hmac-secret-must-be-32bytes-minimum!",
+        "meowconsole-dev-hmac-secret-change-in-prod",
+        "meowvoice-dev-token",
+        "meowhub-dev-admin-token",
+        "meowhub-dev-scim-token",
+        "twilio-dev-auth-token",
+        "plivo-dev-auth-token",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }
+)
+
+
+def is_dev_environment(environment: str) -> bool:
+    """Return True only for explicitly local/dev/test environments."""
+    return environment.strip().lower() in DEV_ENVIRONMENTS
+
+
+def validate_production_secret(
+    secret: str,
+    *,
+    field_name: str,
+    environment: str,
+    min_length: int = 32,
+) -> None:
+    """Fail-closed validation forbidding weak/default/placeholder secrets outside dev/test."""
+    if is_dev_environment(environment):
+        return
+    cleaned = secret.strip()
+    if len(cleaned) < min_length:
+        raise ValueError(
+            f"FAIL_CLOSED_SECRET_VIOLATION: {field_name} must be >= {min_length} chars in '{environment}'"
+        )
+    lowered = cleaned.lower()
+    if lowered in _KNOWN_WEAK_DEFAULTS or _WEAK_SECRET_TOKEN_RE.search(cleaned):
+        raise ValueError(
+            f"FAIL_CLOSED_SECRET_VIOLATION: dev/placeholder {field_name} forbidden in '{environment}'"
+        )
 
 
 class MeowBaseSettings(BaseSettings):
@@ -20,7 +105,7 @@ class MeowBaseSettings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
 
     service_name: str = Field(default="meow-service")
-    environment: str = Field(default="dev", description="dev | staging | prod")
+    environment: str = Field(default="dev", description="dev | staging | production")
     telemetry_privacy_mode: str = Field(
         default="metadata_only",
         description="MUST remain 'metadata_only' in enterprise deployments.",
@@ -53,10 +138,10 @@ class MeowBaseSettings(BaseSettings):
             raise ValueError(
                 "FAIL_CLOSED_CORS_VIOLATION: wildcard '*' origin cannot be combined with allow_credentials=True"
             )
-        if self.environment.lower() == "prod" and (
-            "dev" in self.hmac_secret.lower() or "placeholder" in self.hmac_secret.lower()
-        ):
-            raise ValueError(
-                "FAIL_CLOSED_SECRET_VIOLATION: dev/placeholder HMAC secret forbidden in prod"
-            )
+        validate_production_secret(
+            self.hmac_secret,
+            field_name="hmac_secret",
+            environment=self.environment,
+            min_length=32,
+        )
         return self

@@ -177,11 +177,46 @@ async def test_workspace_fs_repomap_checkpointer_proxy_archive_and_bus_gated_ptc
     with pytest.raises(TerminalBusinessError, match="Read-before-Write"):
         await LocalWorkspaceFS(ws).edit_file("core.py", "255", "254")
 
-    # LocalOS Fail-Closed probe + Docker 6 flags + PendingStartJournal
+    # LocalOS Fail-Closed probe + wrapped execution + Docker 6 flags + Fail-Closed unbacked runner
     with pytest.raises(PolicyDeniedError, match="fail-open"):
         await LocalOSSandboxBackend(workspace_root=ws, probe_fn=lambda: False).reset()
+
+    recorded_exec: list[tuple[str, ...]] = []
+
+    async def _fake_exec(*cmd: str, **_kwargs: object) -> object:
+        recorded_exec.append(tuple(cmd))
+
+        class _Proc:
+            returncode = 0
+            pid = 54321
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return (b"ok\n", b"")
+
+        return _Proc()
+
+    import asyncio as _asyncio
+    orig_exec = _asyncio.create_subprocess_exec
+    _asyncio.create_subprocess_exec = _fake_exec  # type: ignore[assignment]
+    try:
+        local_sb = LocalOSSandboxBackend(workspace_root=ws, probe_fn=lambda: True)
+        await local_sb.exec_shell(["/bin/echo", "hi"])
+        assert recorded_exec and recorded_exec[0][0] in {"sandbox-exec", "bwrap"}
+        assert recorded_exec[0][-2:] == ("/bin/echo", "hi")
+    finally:
+        _asyncio.create_subprocess_exec = orig_exec
+
     journal = PendingStartJournal(tmp_path / "pending")
-    async with HardenedDockerSandboxBackend(sandbox_id="d1", journal=journal) as doc:
+    async with HardenedDockerSandboxBackend(sandbox_id="d_unbacked", journal=journal) as doc_unbacked:
+        with pytest.raises(PolicyDeniedError, match="refusing simulated exit_code=0"):
+            await doc_unbacked.exec_shell(["python3", "-I", "app.py"])
+    assert await journal.list_orphans() == []
+
+    async def _docker_runner(argv: object, env: dict[str, str], timeout_s: float) -> dict[str, object]:
+        del env, timeout_s
+        return {"exit_code": 0, "stdout": "", "stderr": "", "docker_argv": [str(x) for x in argv]}  # type: ignore[union-attr]
+
+    async with HardenedDockerSandboxBackend(sandbox_id="d1", journal=journal, runner=_docker_runner) as doc:
         assert len(await journal.list_orphans()) == 1
         argv = (await doc.exec_shell(["python3", "-I", "app.py"]))["docker_argv"]
         for flag in MANDATORY_DOCKER_HARDENING_FLAGS:

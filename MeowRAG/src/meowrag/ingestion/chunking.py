@@ -115,7 +115,7 @@ def chunk_markdown_document(
             return
         idx = len(chunks) + 1
         body = "\n\n".join(buf_texts)
-        contextual_content = f"[上下文路径: {buf_section}]\n{body}"
+        contextual_index_text = f"[上下文路径: {buf_section}]\n{body}"
         chunks.append(
             Chunk(
                 chunk_id=f"{doc.doc_id}::c{idx:03d}",
@@ -123,7 +123,8 @@ def chunk_markdown_document(
                 tenant_id=doc.tenant_id,
                 title=doc.title,
                 section_path=buf_section,
-                content=contextual_content,
+                content=body,
+                index_text=contextual_index_text,
                 start_line=buf_start,
                 end_line=buf_end,
                 acl_roles=doc.acl_roles,

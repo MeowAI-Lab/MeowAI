@@ -20,14 +20,19 @@ def _run_serve(
     port: int = 8000,
     *,
     wiki_url: str | None = None,
+    sqlite_path: str | None = None,
 ) -> None:
+    import os
+
     import uvicorn
 
     from meowrag.transports.app import create_app
 
+    resolved_db = sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"
     container = asyncio.run(
         ServiceContainer.create_local_offline(
-            storage_mode="memory",
+            storage_mode="sqlite",
+            sqlite_path=resolved_db,
             aux_retriever="wiki_hot_brain" if wiki_url else "none",
             wiki_base_url=wiki_url,
         )
@@ -36,14 +41,18 @@ def _run_serve(
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 
-def _run_mcp_stdio(*, wiki_url: str | None = None) -> None:
+def _run_mcp_stdio(*, wiki_url: str | None = None, sqlite_path: str | None = None) -> None:
+    import os
+
     # CRITICAL for MCP Stdio: route ALL logging to stderr so stdout carries pure JSON-RPC only!
     logging.basicConfig(stream=sys.stderr, level=logging.INFO)
     from meowrag.transports.mcp.server import build_mcp_server
 
+    resolved_db = sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"
     container = asyncio.run(
         ServiceContainer.create_local_offline(
-            storage_mode="memory",
+            storage_mode="sqlite",
+            sqlite_path=resolved_db,
             aux_retriever="wiki_hot_brain" if wiki_url else "none",
             wiki_base_url=wiki_url,
         )
@@ -52,7 +61,7 @@ def _run_mcp_stdio(*, wiki_url: str | None = None) -> None:
     mcp.run(transport="stdio")
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="meowrag",
         description="MeowRAG Pure Enterprise Knowledge Retrieval & Agentic RAG CLI",
@@ -62,8 +71,15 @@ def main() -> None:
     sub.add_parser("version", help="Print MeowRAG version")
 
     p_serve = sub.add_parser("serve", help="Run unified HTTP REST + SSE + MCP server (empty KB)")
-    p_serve.add_argument("host", nargs="?", default="127.0.0.1")
-    p_serve.add_argument("port", nargs="?", type=int, default=8000)
+    p_serve.add_argument("pos_host", nargs="?", default=None)
+    p_serve.add_argument("pos_port", nargs="?", type=int, default=None)
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument(
+        "--sqlite-path",
+        default=None,
+        help="Disk SQLite WAL persistence path (default: $MEOWRAG_SQLITE_PATH or .meowrag_state.db)",
+    )
     p_serve.add_argument(
         "--wiki-url",
         default=None,
@@ -71,21 +87,28 @@ def main() -> None:
     )
 
     p_mcp = sub.add_parser("mcp-stdio", help="Run standard MCP Stdio server (logs to stderr only)")
+    p_mcp.add_argument("--sqlite-path", default=None)
     p_mcp.add_argument(
         "--wiki-url",
         default=None,
         help="Optional external MeowWiki base URL for Hot-Brain channel",
     )
+    return parser
 
-    ns = parser.parse_args()
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    ns = parser.parse_args(argv)
     if not ns.command or ns.command == "version":
         print(f"meowrag {__version__}")
         return
     if ns.command == "serve":
-        _run_serve(ns.host, ns.port, wiki_url=ns.wiki_url)
+        host = ns.host or ns.pos_host or "127.0.0.1"
+        port = ns.port if ns.port is not None else (ns.pos_port if ns.pos_port is not None else 8000)
+        _run_serve(host, port, wiki_url=ns.wiki_url, sqlite_path=ns.sqlite_path)
         return
     if ns.command == "mcp-stdio":
-        _run_mcp_stdio(wiki_url=ns.wiki_url)
+        _run_mcp_stdio(wiki_url=ns.wiki_url, sqlite_path=ns.sqlite_path)
         return
 
 
