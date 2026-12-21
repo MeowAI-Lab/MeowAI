@@ -11,7 +11,9 @@ Pipeline order (strictly enforced):
 
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 from collections import defaultdict
 from datetime import UTC, datetime
 
@@ -137,6 +139,9 @@ class SixStepRerankPipeline:
         mmr_lambda: float = 0.75,
         score_floor: float = 0.12,
         enable_long_context_reorder: bool = True,
+        rerank_timeout_seconds: float = 5.0,
+        circuit_failure_threshold: int = 3,
+        circuit_recovery_seconds: float = 30.0,
     ) -> None:
         self._reranker = reranker
         self._rrf_k = rrf_k
@@ -144,6 +149,41 @@ class SixStepRerankPipeline:
         self._mmr_lambda = mmr_lambda
         self._score_floor = score_floor
         self._enable_lcr = enable_long_context_reorder
+        self._rerank_timeout = max(0.01, float(rerank_timeout_seconds))
+        self._circuit_failure_threshold = max(1, int(circuit_failure_threshold))
+        self._circuit_recovery_seconds = max(0.1, float(circuit_recovery_seconds))
+        self._consecutive_failures: int = 0
+        self._circuit_open_until: float = 0.0
+        self._last_degraded: bool = False
+        self._last_degraded_reason: str | None = None
+
+    @property
+    def last_degraded(self) -> bool:
+        return self._last_degraded
+
+    @property
+    def last_degraded_reason(self) -> str | None:
+        return self._last_degraded_reason
+
+    @property
+    def circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    @staticmethod
+    def _tag_degraded(items: list[RetrievedEvidence], reason: str) -> list[RetrievedEvidence]:
+        tagged: list[RetrievedEvidence] = []
+        for ev in items:
+            new_meta = dict(ev.chunk.metadata)
+            new_meta["rerank_degraded"] = True
+            new_meta["rerank_fallback_reason"] = reason
+            tagged.append(
+                ev.model_copy(
+                    update={
+                        "chunk": ev.chunk.model_copy(update={"metadata": new_meta}),
+                    }
+                )
+            )
+        return tagged
 
     async def execute(
         self,
@@ -153,14 +193,37 @@ class SixStepRerankPipeline:
         top_k: int = 6,
         now: datetime | None = None,
     ) -> list[RetrievedEvidence]:
+        self._last_degraded = False
+        self._last_degraded_reason = None
+
         # Step 1: Weighted RRF Fusion
         fused = rrf_fuse(channels, rrf_k=self._rrf_k)
         if not fused:
             return []
 
-        # Step 2: Cross-Encoder Reranking (keep wider pool before Recency Decay & MMR!)
+        # Step 2: Cross-Encoder Reranking with timeout + circuit-breaker graceful fallback to RRF
         candidate_pool_size = max(top_k * 3, 18)
-        reranked = await self._reranker.rerank(query, fused[:candidate_pool_size], top_k=candidate_pool_size)
+        candidates = fused[:candidate_pool_size]
+        now_mono = time.monotonic()
+        if now_mono < self._circuit_open_until:
+            self._last_degraded = True
+            self._last_degraded_reason = "rerank_circuit_open"
+            reranked = self._tag_degraded(candidates, self._last_degraded_reason)
+        else:
+            try:
+                reranked = await asyncio.wait_for(
+                    self._reranker.rerank(query, candidates, top_k=candidate_pool_size),
+                    timeout=self._rerank_timeout,
+                )
+                self._consecutive_failures = 0
+                self._circuit_open_until = 0.0
+            except Exception as exc:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= self._circuit_failure_threshold:
+                    self._circuit_open_until = time.monotonic() + self._circuit_recovery_seconds
+                self._last_degraded = True
+                self._last_degraded_reason = f"rerank_fallback:{type(exc).__name__}"
+                reranked = self._tag_degraded(candidates, self._last_degraded_reason)
 
         # Step 3: Recency Decay BEFORE Top-K Cut
         decayed = apply_recency_decay(reranked, half_life_days=self._half_life, now=now)

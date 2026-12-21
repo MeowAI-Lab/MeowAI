@@ -36,7 +36,7 @@ from meowrag.gateway.mock_provider import (
 from meowrag.harness.loop import AgenticRAGHarness
 from meowrag.harness.router import System1Router
 from meowrag.ingestion.chunking import chunk_markdown_document
-from meowrag.ingestion.parsers.hybrid_parser import HybridDocumentParser
+from meowrag.ingestion.parsers import build_document_parser_from_env
 from meowrag.ingestion.worker import IngestionWorker, TenantIsolatedTaskQueue
 from meowrag.integrations.wiki_client import RemoteWikiHotBrainClient
 from meowrag.memory.store import PersistentMemoryStore
@@ -286,7 +286,7 @@ class ServiceContainer:
         self.ingestion_queue = TenantIsolatedTaskQueue()
         self.ingestion_worker = IngestionWorker(
             queue=self.ingestion_queue,
-            parser=HybridDocumentParser(),
+            parser=plugins.heavy_document_parser or build_document_parser_from_env(),
             embedding=embedding,
             doc_store=doc_store,
             vector_index=vector_index,
@@ -395,7 +395,7 @@ class ServiceContainer:
         plugins = OptionalPluginRegistry(
             wiki_compiler=None,
             graph_or_tree_retriever=aux,
-            heavy_document_parser=HybridDocumentParser(),
+            heavy_document_parser=build_document_parser_from_env(),
             sql_track=sql_track,
         )
         container = cls(
@@ -431,6 +431,101 @@ class ServiceContainer:
                     )
                     await aux.index_document(doc_ctx, doc, chunk_markdown_document(doc))
         return container
+
+    @classmethod
+    async def create_from_settings(
+        cls,
+        settings: Any | None = None,
+        *,
+        aux_retriever: Literal["none", "graph_rag", "page_index", "wiki_hot_brain"] | None = None,
+        ensure_pg_schema: bool = False,
+    ) -> ServiceContainer:
+        """Production-ready factory: auto-selects PG16+Redis8 when DATABASE_URL/REDIS_URL are set, else SQLite/Memory."""
+        from meowrag.config import RAGSettings
+
+        cfg = settings if settings is not None else RAGSettings()
+        effective_aux: Literal["none", "graph_rag", "page_index", "wiki_hot_brain"] = (
+            aux_retriever
+            if aux_retriever is not None
+            else ("wiki_hot_brain" if cfg.meowwiki_url else "none")
+        )
+
+        if cfg.database_url:
+            from meowcore.adapters import OpenAICompatibleConfig, resolve_llm_provider_mode
+
+            from meowrag.storage.postgres.store import PostgresKnowledgeStore
+
+            pg = PostgresKnowledgeStore(cfg.database_url)
+            await pg.open()
+            if ensure_pg_schema:
+                await pg.ensure_schema()
+
+            event_store: EventStore
+            if cfg.redis_url:
+                from meowrag.storage.redis.streams import RedisEventStore
+
+                event_store = RedisEventStore.from_url(cfg.redis_url)
+            else:
+                event_store = InMemoryEventStore()
+
+            model: ModelProvider
+            embedding: EmbeddingProvider
+            reranker: RerankerProvider
+            if resolve_llm_provider_mode() == "openai_compat":
+                from meowrag.gateway.openai_compat import (
+                    HttpRAGReranker,
+                    OpenAICompatibleRAGEmbedding,
+                    OpenAICompatibleRAGModel,
+                )
+
+                llm_cfg = OpenAICompatibleConfig.from_env()
+                model = OpenAICompatibleRAGModel(llm_cfg)
+                embedding = OpenAICompatibleRAGEmbedding(llm_cfg)
+                reranker = HttpRAGReranker(llm_cfg) if llm_cfg.rerank_base_url else MockRerankerProvider()
+            else:
+                model = MockLLMProvider()
+                embedding = MockEmbeddingProvider()
+                reranker = MockRerankerProvider()
+
+            control = RuntimeControlPlane()
+            sql_track = SafeReadOnlySQLTrack(seed_rows=[])
+            aux: Any = None
+            if effective_aux == "graph_rag":
+                aux = LightweightGraphRAGRetriever()
+            elif effective_aux == "page_index":
+                aux = PageIndexTreeRetriever()
+            elif effective_aux == "wiki_hot_brain" and cfg.meowwiki_url:
+                aux = RemoteWikiHotBrainClient(
+                    wiki_base_url=cfg.meowwiki_url,
+                    wiki_jwt_secret=os.environ.get("MEOWWIKI_JWT_SECRET") or None,
+                )
+            plugins = OptionalPluginRegistry(
+                wiki_compiler=None,
+                graph_or_tree_retriever=aux,
+                heavy_document_parser=build_document_parser_from_env(),
+                sql_track=sql_track,
+            )
+            return cls(
+                doc_store=pg,
+                vector_index=pg,
+                spill_store=InMemoryBlobSpillStore(),
+                event_store=event_store,
+                llm=model,
+                embedding=embedding,
+                reranker=reranker,
+                memory_store=PersistentMemoryStore(":memory:"),
+                control_plane=control,
+                approval_manager=ApprovalManager(registry=PinnedKeyRegistry(), control_plane=control),
+                sql_track=sql_track,
+                plugins=plugins,
+            )
+
+        return await cls.create_local_offline(
+            storage_mode="sqlite" if cfg.sqlite_path else "memory",
+            sqlite_path=cfg.sqlite_path or ":memory:",
+            aux_retriever=effective_aux,
+            wiki_base_url=cfg.meowwiki_url,
+        )
 
     async def execute_query(
         self,
@@ -474,6 +569,21 @@ class ServiceContainer:
         self.sql_track.close()
         if isinstance(self.doc_store, SQLiteKnowledgeStore):
             self.doc_store.close()
+        elif hasattr(self.doc_store, "close"):
+            res = self.doc_store.close()
+            if asyncio.iscoroutine(res):
+                await res
+        ev_obj: Any = self.event_store
+        if hasattr(ev_obj, "close") and ev_obj is not self.doc_store:
+            ev_res = ev_obj.close()
+            if asyncio.iscoroutine(ev_res):
+                await ev_res
+        for adapter in (self.llm, self.embedding, self.reranker):
+            aclose_fn = getattr(adapter, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if asyncio.iscoroutine(res):
+                    await res
 
     def build_health_payload(self) -> dict[str, Any]:
         ks = "global_kill" if self.control_plane.kill_switch_active else "normal"

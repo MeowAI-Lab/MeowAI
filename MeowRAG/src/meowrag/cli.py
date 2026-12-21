@@ -25,18 +25,34 @@ def _run_serve(
     import os
 
     import uvicorn
+    from meowcore.config_base import assert_single_worker_for_sqlite
 
+    from meowrag.config import RAGSettings
     from meowrag.transports.app import create_app
 
-    resolved_db = sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"
-    container = asyncio.run(
-        ServiceContainer.create_local_offline(
-            storage_mode="sqlite",
-            sqlite_path=resolved_db,
-            aux_retriever="wiki_hot_brain" if wiki_url else "none",
-            wiki_base_url=wiki_url,
+    cfg = RAGSettings()
+    resolved_wiki = wiki_url or cfg.meowwiki_url
+    if cfg.database_url and not sqlite_path:
+        container = asyncio.run(
+            ServiceContainer.create_from_settings(
+                cfg.model_copy(update={"meowwiki_url": resolved_wiki}),
+                ensure_pg_schema=True,
+            )
         )
-    )
+    else:
+        resolved_db = sqlite_path or cfg.sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"
+        assert_single_worker_for_sqlite(database_url=cfg.database_url, sqlite_path=resolved_db)
+        container = asyncio.run(
+            ServiceContainer.create_local_offline(
+                storage_mode="sqlite",
+                sqlite_path=resolved_db,
+                aux_retriever="wiki_hot_brain" if resolved_wiki else "none",
+                wiki_base_url=resolved_wiki,
+            )
+        )
+    from meowcore.http_ops import configure_runtime_logging
+
+    configure_runtime_logging("MeowRAG", level=logging.INFO, stream=sys.stderr)
     app = create_app(container)
     uvicorn.run(app, host=host, port=port, log_level="info")
 
@@ -44,8 +60,10 @@ def _run_serve(
 def _run_mcp_stdio(*, wiki_url: str | None = None, sqlite_path: str | None = None) -> None:
     import os
 
-    # CRITICAL for MCP Stdio: route ALL logging to stderr so stdout carries pure JSON-RPC only!
-    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+    from meowcore.http_ops import configure_runtime_logging
+
+    # CRITICAL for MCP Stdio: route ALL structured JSON logs to stderr so stdout carries pure JSON-RPC only!
+    configure_runtime_logging("MeowRAG", level=logging.INFO, stream=sys.stderr, force=True)
     from meowrag.transports.mcp.server import build_mcp_server
 
     resolved_db = sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"

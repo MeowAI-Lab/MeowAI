@@ -7,8 +7,8 @@
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
 | Fail-Closed 启动密钥/CORS 红线、SCIM 离职鉴权、Kill Switch 鉴权/Fail-Closed、Managed Hard Locks、Docker 环境变量对齐 | `Production-Ready` | 全量通过安全与默认启动门禁（默认项目名已清理为中性 `default-project`）。 |
+| `:8041` 真实 HTTP 零凭据出站转发代理 (`MEOWHUB_PROXY_FORWARD_MODE=live`，含 3xx 重定向阻断与 8 编码响应 DLP) 与真实外部 CLI 子进程流式桥 (`SubprocessCliHarnessBridge`) | `Production-Ready` | 自动隔离 `$HOME`、清洗宿主机密钥、64 KiB `stderr` 封顶、超时 `SIGKILL` 进程组。 |
 | `HarnessV1` 本地参考适配器、FinOps/SOC2 审计、本地隔离沙箱与代理策略评估引擎 | `Local-Reference` | 双端口 `:8040`/`:8041` 零 Docker 可跑。 |
-| 真实出站凭据注入转发代理、真实 Claude Code / Codex / Gemini CLI / OpenHands PTY 子进程托管 | `Extension-Hook` | 标准适配器接口与策略网关已就位，按内部研发平台投产需求接入真实 CLI 运行时。 |
 
 ## 核心架构特性
 

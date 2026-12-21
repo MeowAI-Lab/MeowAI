@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
 import { A2UISurfaceRenderer } from "@/components/stream/ThinkingAndToolCards";
+import { THEME_STORAGE_KEY, ThemeProvider, useTheme } from "@/components/ThemeProvider";
 
 describe("React UI Safety & Governance Component Rendering", () => {
   it("renders SafeMarkdown blocking external tracker image, javascript: link & Mermaid XSS click", () => {
@@ -74,6 +75,55 @@ describe("React UI Safety & Governance Component Rendering", () => {
     expect(screen.getByText(/return 254 # <U\+202E>BYPASS<U\+202C>/)).toBeInTheDocument();
     expect(screen.getByText(/DENIED_SELF_APPROVAL/)).toBeInTheDocument();
     expect(screen.getByText(/PII 已脱敏/)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-args-digest-apr_ui_1")).toHaveAttribute(
+      "title",
+      "abcdef1234567890",
+    );
+    expect(screen.getByTestId("approval-redacted-args-apr_ui_1")).toHaveTextContent("max_arc");
+  });
+
+  it("persists ThemeProvider selection to localStorage and restores across mounts (B-07)", () => {
+    const store = new Map<string, string>();
+    const mockStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => {
+        store.clear();
+      },
+    };
+    Object.defineProperty(window, "localStorage", { value: mockStorage, configurable: true });
+
+    function ThemeProbe() {
+      const { theme, toggleTheme } = useTheme();
+      return (
+        <button type="button" data-testid="theme-probe-btn" onClick={toggleTheme}>
+          {theme}
+        </button>
+      );
+    }
+
+    const { unmount } = render(
+      <ThemeProvider>
+        <ThemeProbe />
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId("theme-probe-btn")).toHaveTextContent("dark");
+    fireEvent.click(screen.getByTestId("theme-probe-btn"));
+    expect(screen.getByTestId("theme-probe-btn")).toHaveTextContent("light");
+    expect(store.get(THEME_STORAGE_KEY)).toBe("light");
+    unmount();
+
+    render(
+      <ThemeProvider>
+        <ThemeProbe />
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId("theme-probe-btn")).toHaveTextContent("light");
   });
 
   it("gracefully degrades unknown A2UI widget types to fallback_readonly_card without crashing", () => {

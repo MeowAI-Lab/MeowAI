@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from meowcore.tool_validation import ToolArgumentValidator
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.core.transcript import EventSourcedTranscriptStore
@@ -193,6 +194,7 @@ class PureHarnessLoop:
         idempotency_key: str | None = None,
         *,
         receipts: tuple[SignedReceipt, SignedReceipt] | None = None,
+        human_response_override: str | None = None,
         run_fides: FidesGuard | None = None,
         run_doom_loop: DoomLoopDetector | None = None,
     ) -> ToolResult:
@@ -200,21 +202,64 @@ class PureHarnessLoop:
         fides_guard = run_fides or self.fides
         doom_guard = run_doom_loop or self.doom_loop
         self.circuit_breaker.assert_closed(tool.spec.name)
-        fides_guard.assert_tool_safe(tool_name=tool.spec.name, arguments=call.arguments)
+
+        # Wave C-06: 4th HITL decision `respond` — human directly answers and SKIPS risky tool execution!
+        if human_response_override is not None:
+            cleaned_reply = human_response_override.strip()
+            if not cleaned_reply:
+                raise PolicyDeniedError(
+                    "Decision 'respond' requires non-empty human_response_override.",
+                    rule_id="HUMAN_RESPONSE_REQUIRED",
+                )
+            return ToolResult(
+                call_id=call.call_id,
+                tool_name=tool.spec.name,
+                envelope=ToolResultEnvelope.success(
+                    {
+                        "responded_by_human": True,
+                        "tool_executed": False,
+                        "response_text": cleaned_reply,
+                    },
+                    idempotency_key=idempotency_key,
+                ),
+                is_error=False,
+            )
+
+        # Wave A-05: Strict server-side JSON Schema argument validation BEFORE authz or execution
+        schema = tool.spec.input_schema
+        enforce_schema = schema if (schema.get("properties") or schema.get("required")) else None
+        val = ToolArgumentValidator.validate(enforce_schema, call.arguments)
+        if not val.ok:
+            invalid_tr = ToolResult(
+                call_id=call.call_id,
+                tool_name=tool.spec.name,
+                envelope=ToolResultEnvelope.failure(
+                    error_code=val.error_code or "INVALID_ARGUMENTS",
+                    hint=val.hint or "Fix tool arguments to match the tool JSON Schema.",
+                ),
+                is_error=True,
+            )
+            doom_guard.observe_tool(
+                tool_name=tool.spec.name, arguments=call.arguments, is_error=True
+            )
+            return invalid_tr
+
+        validated_args = val.arguments
+        fides_guard.assert_tool_safe(tool_name=tool.spec.name, arguments=validated_args)
         await self.policy.authorize_tool(
             spec=tool.spec,
-            arguments=call.arguments,
+            arguments=validated_args,
             principal=principal,
             mode=self.plan_mode.mode,
             receipts=receipts,
         )
         await self.hooks.dispatch(
             HookEvent.PRE_TOOL_USE,
-            {"tool_name": tool.spec.name, "arguments": call.arguments, "surface": surface},
+            {"tool_name": tool.spec.name, "arguments": validated_args, "surface": surface},
         )
         try:
             env = await tool.execute(
-                arguments=call.arguments,
+                arguments=validated_args,
                 principal=principal,
                 idempotency_key=idempotency_key,
             )
@@ -357,7 +402,12 @@ class PureHarnessLoop:
         ]
         if self.transcript is not None:
             for m in messages:
-                self.transcript.append(session_id=session_id, tenant_id=principal.tenant_id, message=m)
+                await asyncio.to_thread(
+                    self.transcript.append,
+                    session_id=session_id,
+                    tenant_id=principal.tenant_id,
+                    message=m,
+                )
 
         steps_used = 0
         pause_turns = 0
@@ -485,7 +535,12 @@ class PureHarnessLoop:
             messages.append(response.message)
             final_answer = response.message.content
             if self.transcript is not None:
-                self.transcript.append(session_id=session_id, tenant_id=principal.tenant_id, message=response.message)
+                await asyncio.to_thread(
+                    self.transcript.append,
+                    session_id=session_id,
+                    tenant_id=principal.tenant_id,
+                    message=response.message,
+                )
 
             if response.stop_reason == StopReason.REFUSAL:
                 return HarnessRunResult(
@@ -570,7 +625,12 @@ class PureHarnessLoop:
                     )
                     messages.append(t_msg)
                     if self.transcript is not None:
-                        self.transcript.append(session_id=session_id, tenant_id=principal.tenant_id, message=t_msg)
+                        await asyncio.to_thread(
+                            self.transcript.append,
+                            session_id=session_id,
+                            tenant_id=principal.tenant_id,
+                            message=t_msg,
+                        )
                 continue
 
             # No tool calls -> Mandatory Stop Hook + External Ground-Truth Verifier Gate!

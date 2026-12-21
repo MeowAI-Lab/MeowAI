@@ -1,5 +1,8 @@
 name: MeowAI 9-Repo Enterprise CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, master]
@@ -20,6 +23,84 @@ jobs:
           python-version: "3.11"
       - name: Run zero-example purity gate
         run: python3 scripts/check_domain_purity.py
+
+  security-supply-chain:
+    name: Supply-Chain Audit & Secret Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Audit Python dependencies (pip-audit on MeowCore)
+        working-directory: MeowCore
+        run: uv run --with pip-audit pip-audit --strict
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: MeowConsole/package-lock.json
+      - name: Audit Node production dependencies (npm audit --omit=dev)
+        working-directory: MeowConsole
+        run: npm audit --omit=dev --audit-level=high
+
+  eval-gate:
+    name: Domain-Agnostic Golden Eval-Gate (pass@1 & pass^k)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Sync MeowCore
+        working-directory: MeowCore
+        run: uv sync --extra dev
+      - name: Run GoldenEvalRunner + Four Verifier Probes CI Gate
+        run: uv run --project MeowCore python scripts/run_eval_gate.py
+
+  extras-smoke:
+    name: Optional Extras Smoke Probe (${{ matrix.repo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: MeowCore
+            extras: "--extra dev --extra otel"
+            filter: "wave4 or wave_b or wave_c"
+          - repo: MeowRAG
+            extras: "--extra dev --extra server --extra security --extra storage --extra pdf --extra graph"
+            filter: "wave4 or wave_b or wave_c"
+          - repo: MeowWiki
+            extras: "--extra dev --extra server --extra security --extra storage"
+            filter: "wave4 or wave_c"
+          - repo: MeowFlow
+            extras: "--extra dev --extra server --extra security --extra durable --extra temporal"
+            filter: "wave4 or wave_b or wave_c"
+          - repo: MeowVoice
+            extras: "--extra dev --extra production"
+            filter: "wave4 or wave_b or wave_c"
+          - repo: MeowHub
+            extras: "--extra dev --extra production"
+            filter: "wave4 or wave_b or wave_c"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+      - name: Install optional extras
+        working-directory: ${{ matrix.repo }}
+        run: uv sync ${{ matrix.extras }}
+      - name: Probe optional plugin paths (mypy + pytest)
+        working-directory: ${{ matrix.repo }}
+        run: |
+          uv run mypy src
+          uv run pytest -q -k "${{ matrix.filter }}"
 
   python-suite:
     name: Python CI (${{ matrix.repo }})

@@ -12,9 +12,9 @@
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
 | `StateGraph` 内核（并行中断/Send/子图/Double-Texting 原子锁/过期租约/Outbox 并发锁） | `Production-Ready` | 已接入默认服务装配与 REST/MCP 闭环，覆盖并发/崩溃恢复回归测试。 |
-| Fail-Closed 沙箱包装、OPA/规则鉴权、Kill Switch 鉴权、OpenAI-Compatible 适配 | `Production-Ready` | 杜绝裸命令绕过；配置 `MEOW_LLM_PROVIDER=openai_compat` 即可驱动真模型。 |
+| Fail-Closed 沙箱包装、真实 `DockerCliSandboxRunner` (`MEOWFLOW_SANDBOX_MODE=docker`)、OPA/规则鉴权、Kill Switch 鉴权、OpenAI-Compatible 适配 | `Production-Ready` | 杜绝裸命令绕过；配置 `MEOW_LLM_PROVIDER=openai_compat` 即可驱动真模型。 |
+| `PsycopgDbosStore` (PG16+RLS+Advisory Lock+Outbox) 与 `TemporalLiveRuntimeBridge` (Client/Worker/Signal) | `Production-Ready` / `Extension-Hook` | 按需安装 `uv sync --extra durable` (PG16) 或 `uv sync --extra temporal` (Temporal) 即可连接外部集群。 |
 | 磁盘 SQLite WAL Checkpointer + 会话/运行/事件持久化 | `Local-Reference` | 通过 `MEOWFLOW_SQLITE_PATH` / `--sqlite-path` 支持跨进程重启恢复 HITL 中断。 |
-| DBOS/PG16 集群、Temporal Worker、Docker/MicroVM 容器执行器 | `Extension-Hook` | 标准 `DurableExecutionBackend` / `SandboxRuntimeProtocol` 已就位，按需接入外置基础设施。 |
 
 ## 快速开始
 

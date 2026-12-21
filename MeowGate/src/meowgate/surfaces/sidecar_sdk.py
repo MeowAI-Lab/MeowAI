@@ -38,6 +38,7 @@ from meowgate.engines.batch import (
     BatchVsCachedCostAdvisor,
     DualTrackBatchEngine,
     OnlineBatchReport,
+    build_offline_batch_providers_from_env,
 )
 from meowgate.engines.extraction import (
     CompiledPolicyBundle,
@@ -346,6 +347,13 @@ class MeowGateSidecar:
             system_prompt=system_prompt,
         )
 
+    async def aclose(self) -> None:
+        aclose_fn = getattr(self.gateway.transport, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if hasattr(res, "__await__"):
+                await res
+
     @staticmethod
     def advise_batch_vs_cached(
         *,
@@ -373,6 +381,9 @@ class OpenAICompatibleGateTransport:
     def __init__(self, config: OpenAICompatibleConfig | None = None) -> None:
         self._config = config or OpenAICompatibleConfig.from_env()
         self._adapter = OpenAICompatibleChatAdapter(self._config)
+
+    async def aclose(self) -> None:
+        await self._adapter.aclose()
 
     async def invoke(
         self,
@@ -574,10 +585,6 @@ def build_default_sidecar(
     batch_eng = DualTrackBatchEngine(
         journal_root=journal_root or (Path(tempfile.gettempdir()) / "meowgate_default_journals"),
         sqlite_path=resolved_db,
-        offline_providers={
-            ProviderName.OPENAI: ScriptedBatchProvider(ProviderName.OPENAI),
-            ProviderName.ANTHROPIC: ScriptedBatchProvider(ProviderName.ANTHROPIC),
-            ProviderName.GEMINI: ScriptedBatchProvider(ProviderName.GEMINI),
-        },
+        offline_providers=build_offline_batch_providers_from_env(),
     )
     return MeowGateSidecar(router=router, gateway=gw, batch_engine=batch_eng)

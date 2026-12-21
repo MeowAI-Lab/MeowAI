@@ -1,8 +1,10 @@
-"""Zero-Docker persistent SQLite3 DocumentStore, VectorIndex & EventStore.
+"""Wave A-03 & A-04: Non-Blocking Zero-Docker SQLite WAL + FTS5 DocumentStore, VectorIndex & EventStore.
 
-Provides a restart-safe local persistence tier using Python stdlib `sqlite3`
-while enforcing the exact same tenant/ACL Pre-Filtering, `embed_before_replace`
-ACID semantics, UTF-8 cursor pagination, and RRF hybrid search as PostgreSQL.
+Upgrades over naive SQLite storage:
+- Uses `threading.Lock` + `asyncio.to_thread` on every DB operation so SQLite I/O NEVER blocks the async event loop.
+- Maintains a transactional CJK-bigram SQLite FTS5 virtual table (`chunks_fts`) so lexical search uses
+  SQL-level FTS5 BM25 + `LIMIT` pre-filtering instead of loading every chunk of a tenant into Python.
+- Bounds dense fallback scans (`max_dense_scan`) while enforcing strict tenant/ACL Pre-Filtering and ACID writes.
 """
 
 from __future__ import annotations
@@ -12,10 +14,14 @@ import json
 import math
 import re
 import sqlite3
+import threading
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from meowcore.schema_version import ensure_sqlite_schema_version
+from meowcore.text_search import build_cjk_search_tokens, build_fts5_match_expr
 
 from meowrag.domain.context import RequestContext
 from meowrag.domain.models import (
@@ -28,7 +34,6 @@ from meowrag.domain.models import (
     RunEvent,
     TaintLevel,
 )
-from meowrag.gateway.mock_provider import _tokenize_cjk_and_words
 from meowrag.storage.memory_store import _cosine_similarity, utf8_truncate_lines
 
 _SQLITE_DDL = """
@@ -52,27 +57,35 @@ CREATE TABLE IF NOT EXISTS documents (
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
-    tenant_id    TEXT NOT NULL,
-    chunk_id     TEXT NOT NULL,
-    doc_id       TEXT NOT NULL,
-    title        TEXT NOT NULL,
-    section_path TEXT NOT NULL,
-    content      TEXT NOT NULL,
-    index_text   TEXT NOT NULL DEFAULT '',
-    start_line   INTEGER NOT NULL,
-    end_line     INTEGER NOT NULL,
-    page_no      INTEGER,
-    acl_roles    TEXT NOT NULL,
-    updated_at   TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    embedding    TEXT,
-    taint_level  TEXT NOT NULL,
-    metadata     TEXT NOT NULL,
+    tenant_id     TEXT NOT NULL,
+    chunk_id      TEXT NOT NULL,
+    doc_id        TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    section_path  TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    index_text    TEXT NOT NULL DEFAULT '',
+    search_tokens TEXT NOT NULL DEFAULT '',
+    start_line    INTEGER NOT NULL,
+    end_line      INTEGER NOT NULL,
+    page_no       INTEGER,
+    acl_roles     TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    embedding     TEXT,
+    taint_level   TEXT NOT NULL,
+    metadata      TEXT NOT NULL,
     PRIMARY KEY (tenant_id, chunk_id),
     FOREIGN KEY (tenant_id, doc_id) REFERENCES documents (tenant_id, doc_id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_sqlite_chunks_tenant_doc ON chunks (tenant_id, doc_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    tenant_id UNINDEXED,
+    chunk_id UNINDEXED,
+    doc_id UNINDEXED,
+    search_tokens
+);
 
 CREATE TABLE IF NOT EXISTS run_events (
     run_id     TEXT NOT NULL,
@@ -86,7 +99,7 @@ CREATE TABLE IF NOT EXISTS run_events (
 
 
 class SQLiteKnowledgeStore:
-    """Zero-Docker persistent SQLite implementation of DocumentStore, VectorIndex & EventStore."""
+    """Non-blocking zero-Docker SQLite WAL + FTS5 DocumentStore, VectorIndex & EventStore."""
 
     def __init__(
         self,
@@ -94,26 +107,56 @@ class SQLiteKnowledgeStore:
         *,
         rrf_k: int = 60,
         recency_half_life_days: float = 365.0,
+        max_dense_scan: int = 500,
     ) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._rrf_k = rrf_k
         self._recency_half_life_days = recency_half_life_days
-        self._lock = asyncio.Lock()
+        self._max_dense_scan = max(50, max_dense_scan)
+        self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SQLITE_DDL)
-        cols = {
-            str(r["name"])
-            for r in self._conn.execute("PRAGMA table_info(chunks)").fetchall()
-        }
-        if "index_text" not in cols:
-            self._conn.execute("ALTER TABLE chunks ADD COLUMN index_text TEXT NOT NULL DEFAULT ''")
-        self._conn.commit()
+        with self._lock:
+            self._conn.executescript(_SQLITE_DDL)
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(chunks)").fetchall()
+            }
+            if "index_text" not in cols:
+                self._conn.execute("ALTER TABLE chunks ADD COLUMN index_text TEXT NOT NULL DEFAULT ''")
+            if "search_tokens" not in cols:
+                self._conn.execute("ALTER TABLE chunks ADD COLUMN search_tokens TEXT NOT NULL DEFAULT ''")
+            # Backfill FTS5 if legacy DB had rows before chunks_fts existed
+            fts_count = int(self._conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0])
+            chunk_count = int(self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            if chunk_count > 0 and fts_count == 0:
+                rows = self._conn.execute(
+                    "SELECT tenant_id, chunk_id, doc_id, title, section_path, content, index_text FROM chunks"
+                ).fetchall()
+                for r in rows:
+                    searchable = str(r["index_text"] or f"{r['title']} {r['section_path']} {r['content']}")
+                    toks = build_cjk_search_tokens(searchable)
+                    self._conn.execute(
+                        "UPDATE chunks SET search_tokens = ? WHERE tenant_id = ? AND chunk_id = ?",
+                        (toks, r["tenant_id"], r["chunk_id"]),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO chunks_fts (tenant_id, chunk_id, doc_id, search_tokens) VALUES (?, ?, ?, ?)",
+                        (r["tenant_id"], r["chunk_id"], r["doc_id"], toks),
+                    )
+            self._conn.commit()
+            self.schema_info = ensure_sqlite_schema_version(
+                self._conn,
+                component="meowrag_sqlite",
+                expected_version=2,
+                description="Documents, chunks with CJK FTS5 search_tokens, and run_events",
+            )
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     @staticmethod
     def _row_to_doc(row: sqlite3.Row) -> Document:
@@ -156,14 +199,8 @@ class SQLiteKnowledgeStore:
             metadata=json.loads(row["metadata"]),
         )
 
-    async def upsert_document(self, doc: Document, chunks: list[Chunk]) -> None:
-        for ch in chunks:
-            if ch.tenant_id != doc.tenant_id or ch.doc_id != doc.doc_id:
-                raise ValueError("Chunk tenant_id/doc_id must match parent Document.")
-            if ch.embedding is not None and not all(math.isfinite(v) for v in ch.embedding):
-                raise ValueError(f"Non-finite embedding detected in chunk {ch.chunk_id}.")
-
-        async with self._lock:
+    def _upsert_document_sync(self, doc: Document, chunks: list[Chunk]) -> None:
+        with self._lock:
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE")
@@ -201,17 +238,24 @@ class SQLiteKnowledgeStore:
                     ),
                 )
                 cur.execute(
+                    "DELETE FROM chunks_fts WHERE tenant_id = ? AND doc_id = ?",
+                    (doc.tenant_id, doc.doc_id),
+                )
+                cur.execute(
                     "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
                     (doc.tenant_id, doc.doc_id),
                 )
                 for ch in chunks:
+                    toks = build_cjk_search_tokens(
+                        ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
+                    )
                     cur.execute(
                         """
                         INSERT INTO chunks (
-                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text,
+                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text, search_tokens,
                             start_line, end_line, page_no, acl_roles, updated_at,
                             content_hash, embedding, taint_level, metadata
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             ch.tenant_id,
@@ -221,6 +265,7 @@ class SQLiteKnowledgeStore:
                             ch.section_path,
                             ch.content,
                             ch.index_text,
+                            toks,
                             ch.start_line,
                             ch.end_line,
                             ch.page_no,
@@ -232,33 +277,43 @@ class SQLiteKnowledgeStore:
                             json.dumps(ch.metadata, ensure_ascii=False),
                         ),
                     )
+                    cur.execute(
+                        "INSERT INTO chunks_fts (tenant_id, chunk_id, doc_id, search_tokens) VALUES (?, ?, ?, ?)",
+                        (ch.tenant_id, ch.chunk_id, ch.doc_id, toks),
+                    )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
 
-    async def upsert_chunks(self, chunks: list[Chunk]) -> None:
-        if not chunks:
-            return
+    async def upsert_document(self, doc: Document, chunks: list[Chunk]) -> None:
         for ch in chunks:
+            if ch.tenant_id != doc.tenant_id or ch.doc_id != doc.doc_id:
+                raise ValueError("Chunk tenant_id/doc_id must match parent Document.")
             if ch.embedding is not None and not all(math.isfinite(v) for v in ch.embedding):
                 raise ValueError(f"Non-finite embedding detected in chunk {ch.chunk_id}.")
+        await asyncio.to_thread(self._upsert_document_sync, doc, chunks)
 
-        async with self._lock:
+    def _upsert_chunks_sync(self, chunks: list[Chunk]) -> None:
+        with self._lock:
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE")
                 for ch in chunks:
+                    toks = build_cjk_search_tokens(
+                        ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
+                    )
                     cur.execute(
                         """
                         INSERT INTO chunks (
-                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text,
+                            tenant_id, chunk_id, doc_id, title, section_path, content, index_text, search_tokens,
                             start_line, end_line, page_no, acl_roles, updated_at,
                             content_hash, embedding, taint_level, metadata
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
                             content = excluded.content,
                             index_text = excluded.index_text,
+                            search_tokens = excluded.search_tokens,
                             content_hash = excluded.content_hash,
                             embedding = excluded.embedding,
                             updated_at = excluded.updated_at
@@ -271,6 +326,7 @@ class SQLiteKnowledgeStore:
                             ch.section_path,
                             ch.content,
                             ch.index_text,
+                            toks,
                             ch.start_line,
                             ch.end_line,
                             ch.page_no,
@@ -282,57 +338,87 @@ class SQLiteKnowledgeStore:
                             json.dumps(ch.metadata, ensure_ascii=False),
                         ),
                     )
+                    cur.execute(
+                        "DELETE FROM chunks_fts WHERE tenant_id = ? AND chunk_id = ?",
+                        (ch.tenant_id, ch.chunk_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO chunks_fts (tenant_id, chunk_id, doc_id, search_tokens) VALUES (?, ?, ?, ?)",
+                        (ch.tenant_id, ch.chunk_id, ch.doc_id, toks),
+                    )
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
 
-    async def get_document(self, ctx: RequestContext, doc_id: str) -> Document | None:
-        async with self._lock:
+    async def upsert_chunks(self, chunks: list[Chunk]) -> None:
+        if not chunks:
+            return
+        for ch in chunks:
+            if ch.embedding is not None and not all(math.isfinite(v) for v in ch.embedding):
+                raise ValueError(f"Non-finite embedding detected in chunk {ch.chunk_id}.")
+        await asyncio.to_thread(self._upsert_chunks_sync, chunks)
+
+    def _get_document_sync(self, tenant_id: str, doc_id: str) -> Document | None:
+        with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM documents WHERE tenant_id = ? AND doc_id = ?",
-                (ctx.tenant_id, doc_id),
+                (tenant_id, doc_id),
             ).fetchone()
-        if row is None:
-            return None
-        doc = self._row_to_doc(row)
-        if not ctx.can_access_roles(doc.acl_roles):
+        return self._row_to_doc(row) if row is not None else None
+
+    async def get_document(self, ctx: RequestContext, doc_id: str) -> Document | None:
+        doc = await asyncio.to_thread(self._get_document_sync, ctx.tenant_id, doc_id)
+        if doc is None or not ctx.can_access_roles(doc.acl_roles):
             return None
         return doc
+
+    def _delete_document_sync(self, tenant_id: str, doc_id: str) -> bool:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM chunks_fts WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
+            )
+            cur = self._conn.execute(
+                "DELETE FROM documents WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
 
     async def delete_document(self, ctx: RequestContext, doc_id: str) -> bool:
         doc = await self.get_document(ctx, doc_id)
         if doc is None:
             return False
-        async with self._lock:
+        return await asyncio.to_thread(self._delete_document_sync, ctx.tenant_id, doc_id)
+
+    def _delete_document_chunks_sync(self, tenant_id: str, doc_id: str) -> int:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM chunks_fts WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
+            )
             cur = self._conn.execute(
-                "DELETE FROM documents WHERE tenant_id = ? AND doc_id = ?",
-                (ctx.tenant_id, doc_id),
+                "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
+                (tenant_id, doc_id),
             )
             self._conn.commit()
-            return cur.rowcount > 0
+            return int(cur.rowcount)
 
     async def delete_document_chunks(self, ctx: RequestContext, doc_id: str) -> int:
         doc = await self.get_document(ctx, doc_id)
         if doc is None:
             return 0
-        async with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM chunks WHERE tenant_id = ? AND doc_id = ?",
-                (ctx.tenant_id, doc_id),
-            )
-            self._conn.commit()
-            return int(cur.rowcount)
+        return await asyncio.to_thread(self._delete_document_chunks_sync, ctx.tenant_id, doc_id)
 
-    async def list_documents(
+    def _list_documents_sync(
         self,
-        ctx: RequestContext,
-        *,
-        category: str | None = None,
-        prefix: str | None = None,
+        tenant_id: str,
+        category: str | None,
+        prefix: str | None,
     ) -> list[Document]:
         clauses = ["tenant_id = ?"]
-        params: list[Any] = [ctx.tenant_id]
+        params: list[Any] = [tenant_id]
         if category is not None:
             clauses.append("category = ?")
             params.append(category)
@@ -342,9 +428,18 @@ class SQLiteKnowledgeStore:
             params.extend([like, like])
 
         sql = f"SELECT * FROM documents WHERE {' AND '.join(clauses)} ORDER BY doc_id"
-        async with self._lock:
+        with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
-        docs = [self._row_to_doc(r) for r in rows]
+        return [self._row_to_doc(r) for r in rows]
+
+    async def list_documents(
+        self,
+        ctx: RequestContext,
+        *,
+        category: str | None = None,
+        prefix: str | None = None,
+    ) -> list[Document]:
+        docs = await asyncio.to_thread(self._list_documents_sync, ctx.tenant_id, category, prefix)
         return [d for d in docs if ctx.can_access_roles(d.acl_roles)]
 
     async def get_outline(self, ctx: RequestContext, doc_id: str) -> list[OutlineItem]:
@@ -425,57 +520,80 @@ class SQLiteKnowledgeStore:
                         return matches
         return matches
 
-    async def search_hybrid(
+    def _search_hybrid_sync(
         self,
         ctx: RequestContext,
         query: str,
         query_embedding: list[float] | None,
-        *,
-        top_k: int = 10,
-        category: str | None = None,
+        top_k: int,
+        category: str | None,
     ) -> list[RetrievedEvidence]:
-        # 1. SQL-level tenant & category Pre-Filtering + ACL check before ANY ranking
-        sql = (
-            "SELECT c.*, d.acl_roles AS doc_acl_roles FROM chunks c "
-            "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
-            "WHERE c.tenant_id = ?"
-        )
-        params: list[Any] = [ctx.tenant_id]
-        if category is not None:
-            sql += " AND d.category = ?"
-            params.append(category)
-
-        async with self._lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
-
-        authorized: list[Chunk] = []
-        for r in rows:
-            doc_roles = frozenset(json.loads(r["doc_acl_roles"]))
-            ch = self._row_to_chunk(r)
-            if ctx.can_access_roles(doc_roles) and ctx.can_access_roles(ch.acl_roles):
-                authorized.append(ch)
-
-        if not authorized:
-            return []
-
-        # 2. Lexical + Dense + RRF
-        q_set = set(_tokenize_cjk_and_words(query))
-        exact_codes = re.findall(r"[A-Z]{2,}(?:-[A-Z0-9]+)+", query)
+        fts_expr = build_fts5_match_expr(query)
+        fts_limit = max(top_k * 8, 64)
         lexical: list[tuple[Chunk, float]] = []
-        dense: list[tuple[Chunk, float]] = []
+        seen_chunks: dict[str, Chunk] = {}
 
-        for ch in authorized:
-            searchable = ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
-            c_tokens = _tokenize_cjk_and_words(searchable)
-            lex = (sum(1 for t in q_set if t in c_tokens) / len(q_set)) if (c_tokens and q_set) else 0.0
-            if exact_codes and any(code in ch.content for code in exact_codes):
-                lex += 0.5
-            if lex > 0:
-                lexical.append((ch, lex))
-            if query_embedding is not None and ch.embedding is not None:
-                sim = _cosine_similarity(query_embedding, ch.embedding)
-                if sim > 0:
-                    dense.append((ch, sim))
+        with self._lock:
+            # 1. SQL-level FTS5 BM25 Pre-Filtered Candidate Retrieval (zero full-tenant scan!)
+            if fts_expr:
+                fts_sql = (
+                    "SELECT c.*, d.acl_roles AS doc_acl_roles, bm25(chunks_fts) AS bm25_rank "
+                    "FROM chunks_fts f "
+                    "JOIN chunks c ON c.tenant_id = f.tenant_id AND c.chunk_id = f.chunk_id "
+                    "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
+                    "WHERE chunks_fts MATCH ? AND f.tenant_id = ?"
+                )
+                fts_params: list[Any] = [fts_expr, ctx.tenant_id]
+                if category is not None:
+                    fts_sql += " AND d.category = ?"
+                    fts_params.append(category)
+                fts_sql += " ORDER BY bm25_rank ASC LIMIT ?"
+                fts_params.append(fts_limit)
+                fts_rows = self._conn.execute(fts_sql, tuple(fts_params)).fetchall()
+                exact_codes = re.findall(r"[A-Z]{2,}(?:-[A-Z0-9]+)+", query)
+                for r in fts_rows:
+                    doc_roles = frozenset(json.loads(r["doc_acl_roles"]))
+                    ch = self._row_to_chunk(r)
+                    if not (ctx.can_access_roles(doc_roles) and ctx.can_access_roles(ch.acl_roles)):
+                        continue
+                    seen_chunks[ch.chunk_id] = ch
+                    # SQLite bm25() is more negative for stronger matches; invert to positive score
+                    lex_score = 1.0 / (1.0 + max(0.0, float(r["bm25_rank"]) + 10.0))
+                    if exact_codes and any(code in ch.content for code in exact_codes):
+                        lex_score += 0.5
+                    lexical.append((ch, lex_score))
+
+            # 2. Bounded Dense Vector Candidate Fetch (capped by max_dense_scan)
+            dense_candidates: list[Chunk] = list(seen_chunks.values())
+            if query_embedding is not None:
+                dense_sql = (
+                    "SELECT c.*, d.acl_roles AS doc_acl_roles FROM chunks c "
+                    "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
+                    "WHERE c.tenant_id = ? AND c.embedding IS NOT NULL"
+                )
+                dense_params: list[Any] = [ctx.tenant_id]
+                if category is not None:
+                    dense_sql += " AND d.category = ?"
+                    dense_params.append(category)
+                dense_sql += " ORDER BY c.updated_at DESC LIMIT ?"
+                dense_params.append(self._max_dense_scan)
+                for r in self._conn.execute(dense_sql, tuple(dense_params)).fetchall():
+                    cid = str(r["chunk_id"])
+                    if cid in seen_chunks:
+                        continue
+                    doc_roles = frozenset(json.loads(r["doc_acl_roles"]))
+                    ch = self._row_to_chunk(r)
+                    if ctx.can_access_roles(doc_roles) and ctx.can_access_roles(ch.acl_roles):
+                        seen_chunks[cid] = ch
+                        dense_candidates.append(ch)
+
+        dense: list[tuple[Chunk, float]] = []
+        if query_embedding is not None:
+            for ch in dense_candidates:
+                if ch.embedding is not None:
+                    sim = _cosine_similarity(query_embedding, ch.embedding)
+                    if sim > 0:
+                        dense.append((ch, sim))
 
         lexical.sort(key=lambda pair: pair[1], reverse=True)
         dense.sort(key=lambda pair: pair[1], reverse=True)
@@ -503,15 +621,28 @@ class SQLiteKnowledgeStore:
                 RetrievedEvidence(
                     chunk=ch,
                     score=round((raw / max_rrf) * recency, 6),
-                    source_engine="sqlite_hybrid_rrf",
+                    source_engine="sqlite_fts5_hybrid_rrf",
                 )
             )
         out.sort(key=lambda e: e.score, reverse=True)
         return out[:top_k]
 
-    async def append(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:
+    async def search_hybrid(
+        self,
+        ctx: RequestContext,
+        query: str,
+        query_embedding: list[float] | None,
+        *,
+        top_k: int = 10,
+        category: str | None = None,
+    ) -> list[RetrievedEvidence]:
+        return await asyncio.to_thread(
+            self._search_hybrid_sync, ctx, query, query_embedding, top_k, category
+        )
+
+    def _append_sync(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:
         now = datetime.now(UTC)
-        async with self._lock:
+        with self._lock:
             row = self._conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_events WHERE run_id = ?",
                 (run_id,),
@@ -524,8 +655,11 @@ class SQLiteKnowledgeStore:
             self._conn.commit()
         return RunEvent(seq=seq, run_id=run_id, event_type=event_type, payload=payload, timestamp=now)
 
-    async def replay_since(self, run_id: str, last_seq: int = 0) -> list[RunEvent]:
-        async with self._lock:
+    async def append(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:
+        return await asyncio.to_thread(self._append_sync, run_id, event_type, payload)
+
+    def _replay_since_sync(self, run_id: str, last_seq: int) -> list[RunEvent]:
+        with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC",
                 (run_id, last_seq),
@@ -540,3 +674,6 @@ class SQLiteKnowledgeStore:
             )
             for r in rows
         ]
+
+    async def replay_since(self, run_id: str, last_seq: int = 0) -> list[RunEvent]:
+        return await asyncio.to_thread(self._replay_since_sync, run_id, last_seq)

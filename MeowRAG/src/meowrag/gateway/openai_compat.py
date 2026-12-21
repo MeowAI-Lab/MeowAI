@@ -82,6 +82,9 @@ class OpenAICompatibleRAGModel:
             ),
         )
 
+    async def aclose(self) -> None:
+        await self._adapter.aclose()
+
 
 class OpenAICompatibleRAGEmbedding:
     """Implements `EmbeddingProvider` using MeowCore's OpenAI-compatible `/embeddings` adapter."""
@@ -109,6 +112,9 @@ class OpenAICompatibleRAGEmbedding:
         if vecs:
             self.dimension = len(vecs[0])
         return vecs
+
+    async def aclose(self) -> None:
+        await self._adapter.aclose()
 
 
 class HttpRAGReranker:
@@ -140,3 +146,6 @@ class HttpRAGReranker:
             if 0 <= idx < len(items):
                 out.append(items[idx].model_copy(update={"score": score}))
         return out
+
+    async def aclose(self) -> None:
+        await self._adapter.aclose()

@@ -248,6 +248,79 @@ class LocalOSSandboxBackend:
         }
 
 
+class DockerCliSandboxRunner:
+    """Wave 4 P6: Real `docker run` subprocess runner with fail-closed binary probe & timeout cleanup."""
+
+    def __init__(
+        self,
+        *,
+        docker_bin: str = "docker",
+        which_fn: Callable[[str], str | None] | None = None,
+    ) -> None:
+        self.docker_bin = docker_bin
+        self._which = which_fn or shutil.which
+
+    def is_available(self) -> bool:
+        return self._which(self.docker_bin) is not None
+
+    async def __call__(
+        self,
+        argv: Sequence[str],
+        env: dict[str, str],
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        resolved = self._which(self.docker_bin)
+        if resolved is None:
+            raise PolicyDeniedError(
+                f"Docker binary '{self.docker_bin}' not found on PATH; refusing fail-open host execution.",
+                rule_id="DOCKER_CLI_NOT_FOUND",
+            )
+        cmd = [resolved, *argv[1:]] if argv and argv[0] == "docker" else list(argv)
+        container_name: str | None = None
+        if "--name" in cmd:
+            idx = cmd.index("--name")
+            if idx + 1 < len(cmd):
+                container_name = cmd[idx + 1]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
+        except TimeoutError:
+            if sys.platform != "win32":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+            await proc.wait()
+            if container_name is not None:
+                rm_proc = await asyncio.create_subprocess_exec(
+                    resolved,
+                    "rm",
+                    "-f",
+                    container_name,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await rm_proc.wait()
+            return {
+                "exit_code": 124,
+                "stdout": "",
+                "stderr": f"Container '{container_name or 'unknown'}' timed out and was force-removed.",
+                "timed_out": True,
+            }
+        return {
+            "exit_code": proc.returncode or 0,
+            "stdout": out_b.decode("utf-8", errors="replace"),
+            "stderr": err_b.decode("utf-8", errors="replace"),
+            "timed_out": False,
+        }
+
+
 class HardenedDockerSandboxBackend:
     """L2: Docker sandbox with 6 mandatory hardening flags, UID 10001, cgroup v2 & orphan journal."""
 
@@ -256,13 +329,18 @@ class HardenedDockerSandboxBackend:
         *,
         sandbox_id: str,
         image: str = "meowharness-sandbox:0.1.0",
+        workspace_mount: Path | None = None,
         journal: PendingStartJournal | None = None,
         runner: SandboxExecRunner | None = None,
+        use_real_docker_cli: bool = False,
     ) -> None:
         self.sandbox_id = sandbox_id
         self.image = image
+        self.workspace_mount = workspace_mount.resolve() if workspace_mount is not None else None
         self._journal = journal
-        self._runner = runner
+        self._runner: SandboxExecRunner | None = (
+            runner if runner is not None else (DockerCliSandboxRunner() if use_real_docker_cli else None)
+        )
         self._closed = False
         self._steps = 0
 
@@ -271,10 +349,14 @@ class HardenedDockerSandboxBackend:
         return "hardened_docker_sandbox"
 
     def build_docker_argv(self, inner_argv: Sequence[str]) -> list[str]:
+        mount_args: list[str] = []
+        if self.workspace_mount is not None:
+            mount_args = ["-v", f"{self.workspace_mount}:/workspace:rw", "-w", "/workspace"]
         return [
             "docker", "run", "--rm", "--name", f"mh_{self.sandbox_id}",
             *MANDATORY_DOCKER_HARDENING_FLAGS,
             "--user", "10001:10001", "--cpus", "1.0", "--memory", "512m",
+            *mount_args,
             self.image, *inner_argv,
         ]
 
@@ -539,3 +621,25 @@ class SafeArchiveGuard:
                     raise PolicyDeniedError("TAR byte cap exceeded", rule_id="TAR_BOMB_DENY")
                 names.append(m.name)
         return names
+
+
+def build_sandbox_from_env(
+    *,
+    workspace_root: Path,
+    sandbox_id: str = "default",
+    mode: str | None = None,
+    docker_image: str | None = None,
+) -> NoSandboxBackend | LocalOSSandboxBackend | HardenedDockerSandboxBackend:
+    """Select sandbox tier via `MEOWHARNESS_SANDBOX_MODE=local_os|docker|none` (default `local_os`)."""
+    resolved = (mode or os.environ.get("MEOWHARNESS_SANDBOX_MODE", "local_os")).strip().lower()
+    if resolved == "docker":
+        img = docker_image or os.environ.get("MEOWHARNESS_SANDBOX_IMAGE", "meowharness-sandbox:0.1.0")
+        return HardenedDockerSandboxBackend(
+            sandbox_id=sandbox_id,
+            image=img,
+            workspace_mount=workspace_root,
+            use_real_docker_cli=True,
+        )
+    if resolved == "none":
+        return NoSandboxBackend()
+    return LocalOSSandboxBackend(workspace_root=workspace_root)

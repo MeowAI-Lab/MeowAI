@@ -5,6 +5,16 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 -- ---------------------------------------------------------------------------
+-- 0. Lightweight Schema Version Ledger (Wave C-05)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS meow_schema_versions (
+    component   TEXT        PRIMARY KEY,
+    version     INTEGER     NOT NULL,
+    description TEXT        NOT NULL DEFAULT '',
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ---------------------------------------------------------------------------
 -- 1. Authoritative Documents Table
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS documents (
@@ -36,6 +46,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     title          TEXT        NOT NULL DEFAULT '',
     section_path   TEXT        NOT NULL DEFAULT '',
     content        TEXT        NOT NULL,
+    index_text     TEXT        NOT NULL DEFAULT '',
+    search_tokens  TEXT        NOT NULL DEFAULT '',
     start_line     INTEGER     NOT NULL DEFAULT 1,
     end_line       INTEGER     NOT NULL DEFAULT 1,
     page_no        INTEGER,
@@ -44,7 +56,13 @@ CREATE TABLE IF NOT EXISTS chunks (
     content_hash   TEXT        NOT NULL,
     embedding      vector(64),
     fts_tsv        TSVECTOR GENERATED ALWAYS AS (
-        to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(section_path, '') || ' ' || coalesce(content, ''))
+        to_tsvector(
+            'simple',
+            coalesce(
+                nullif(search_tokens, ''),
+                coalesce(nullif(index_text, ''), coalesce(title, '') || ' ' || coalesce(section_path, '') || ' ' || coalesce(content, ''))
+            )
+        )
     ) STORED,
     taint_level    TEXT        NOT NULL DEFAULT 'TRUSTED',
     metadata       JSONB       NOT NULL DEFAULT '{}'::JSONB,

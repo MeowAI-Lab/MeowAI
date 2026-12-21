@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -85,17 +86,19 @@ class PersistentMemoryStore:
         *,
         write_gate: MemoryWriteGate | None = None,
     ) -> None:
-        self._lock = asyncio.Lock()
+        self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_MEMORY_DDL)
-        self._conn.commit()
+        with self._lock:
+            self._conn.executescript(_MEMORY_DDL)
+            self._conn.commit()
         self._write_gate = write_gate or MemoryWriteGate()
         # Hot profile cache mirror keyed by (tenant_id, scope, owner_id)
         self._hot_cache: dict[tuple[str, str, str], list[MemoryRecord]] = {}
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def _invalidate_cache(self, tenant_id: str, owner_id: str) -> int:
         to_del = [k for k in self._hot_cache if k[0] == tenant_id and k[2] == owner_id]
@@ -123,70 +126,73 @@ class PersistentMemoryStore:
         now = datetime.now(UTC)
         vf = valid_from or now
 
-        async with self._lock:
-            cur = self._conn.cursor()
-            try:
-                cur.execute("BEGIN IMMEDIATE")
-                prev = cur.execute(
-                    """
-                    SELECT memory_id, version FROM user_memories
-                    WHERE tenant_id = ? AND scope = ? AND owner_id = ? AND mem_key = ?
-                      AND superseded_by IS NULL
-                    ORDER BY version DESC LIMIT 1
-                    """,
-                    (ctx.tenant_id, scope, resolved_owner, key),
-                ).fetchone()
-
-                next_version = (int(prev["version"]) + 1) if prev is not None else 1
-                new_rec = MemoryRecord(
-                    tenant_id=ctx.tenant_id,
-                    scope=scope,
-                    owner_id=resolved_owner,
-                    key=key,
-                    content=decision.cleaned_content,
-                    version=next_version,
-                    valid_from=vf,
-                    valid_to=valid_to,
-                    created_at=now,
-                )
-
-                if prev is not None:
-                    cur.execute(
+        def _upsert_sync() -> MemoryRecord:
+            with self._lock:
+                cur = self._conn.cursor()
+                try:
+                    cur.execute("BEGIN IMMEDIATE")
+                    prev = cur.execute(
                         """
-                        UPDATE user_memories
-                        SET superseded_by = ?, valid_to = COALESCE(valid_to, ?)
-                        WHERE tenant_id = ? AND memory_id = ?
+                        SELECT memory_id, version FROM user_memories
+                        WHERE tenant_id = ? AND scope = ? AND owner_id = ? AND mem_key = ?
+                          AND superseded_by IS NULL
+                        ORDER BY version DESC LIMIT 1
                         """,
-                        (new_rec.memory_id, vf.isoformat(), ctx.tenant_id, prev["memory_id"]),
+                        (ctx.tenant_id, scope, resolved_owner, key),
+                    ).fetchone()
+
+                    next_version = (int(prev["version"]) + 1) if prev is not None else 1
+                    new_rec = MemoryRecord(
+                        tenant_id=ctx.tenant_id,
+                        scope=scope,
+                        owner_id=resolved_owner,
+                        key=key,
+                        content=decision.cleaned_content,
+                        version=next_version,
+                        valid_from=vf,
+                        valid_to=valid_to,
+                        created_at=now,
                     )
 
-                cur.execute(
-                    """
-                    INSERT INTO user_memories (
-                        tenant_id, memory_id, scope, owner_id, mem_key, content,
-                        version, superseded_by, valid_from, valid_to, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
-                    """,
-                    (
-                        new_rec.tenant_id,
-                        new_rec.memory_id,
-                        new_rec.scope,
-                        new_rec.owner_id,
-                        new_rec.key,
-                        new_rec.content,
-                        new_rec.version,
-                        new_rec.valid_from.isoformat(),
-                        new_rec.valid_to.isoformat() if new_rec.valid_to else None,
-                        new_rec.created_at.isoformat(),
-                    ),
-                )
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
+                    if prev is not None:
+                        cur.execute(
+                            """
+                            UPDATE user_memories
+                            SET superseded_by = ?, valid_to = COALESCE(valid_to, ?)
+                            WHERE tenant_id = ? AND memory_id = ?
+                            """,
+                            (new_rec.memory_id, vf.isoformat(), ctx.tenant_id, prev["memory_id"]),
+                        )
 
-            self._invalidate_cache(ctx.tenant_id, resolved_owner)
-            return new_rec
+                    cur.execute(
+                        """
+                        INSERT INTO user_memories (
+                            tenant_id, memory_id, scope, owner_id, mem_key, content,
+                            version, superseded_by, valid_from, valid_to, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                        """,
+                        (
+                            new_rec.tenant_id,
+                            new_rec.memory_id,
+                            new_rec.scope,
+                            new_rec.owner_id,
+                            new_rec.key,
+                            new_rec.content,
+                            new_rec.version,
+                            new_rec.valid_from.isoformat(),
+                            new_rec.valid_to.isoformat() if new_rec.valid_to else None,
+                            new_rec.created_at.isoformat(),
+                        ),
+                    )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+
+                self._invalidate_cache(ctx.tenant_id, resolved_owner)
+                return new_rec
+
+        return await asyncio.to_thread(_upsert_sync)
 
     async def query_memories(
         self,
@@ -203,20 +209,23 @@ class PersistentMemoryStore:
         ref_time = (as_of or datetime.now(UTC)).isoformat()
         placeholders = ",".join("?" for _ in scopes)
 
-        async with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT * FROM user_memories
-                WHERE tenant_id = ?
-                  AND scope IN ({placeholders})
-                  AND (scope = 'app:' OR owner_id = ?)
-                  AND superseded_by IS NULL
-                  AND valid_from <= ?
-                  AND (valid_to IS NULL OR valid_to > ?)
-                ORDER BY created_at DESC
-                """,
-                (ctx.tenant_id, *scopes, resolved_owner, ref_time, ref_time),
-            ).fetchall()
+        def _query_sync() -> list[sqlite3.Row]:
+            with self._lock:
+                return self._conn.execute(
+                    f"""
+                    SELECT * FROM user_memories
+                    WHERE tenant_id = ?
+                      AND scope IN ({placeholders})
+                      AND (scope = 'app:' OR owner_id = ?)
+                      AND superseded_by IS NULL
+                      AND valid_from <= ?
+                      AND (valid_to IS NULL OR valid_to > ?)
+                    ORDER BY created_at DESC
+                    """,
+                    (ctx.tenant_id, *scopes, resolved_owner, ref_time, ref_time),
+                ).fetchall()
+
+        rows = await asyncio.to_thread(_query_sync)
 
         records = [
             MemoryRecord(
@@ -254,35 +263,44 @@ class PersistentMemoryStore:
 
     async def clear_temp_scope(self, ctx: RequestContext) -> int:
         """Auto-clear ephemeral `temp:` scratchpad entries at turn end."""
-        async with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM user_memories WHERE tenant_id = ? AND scope = 'temp:' AND owner_id = ?",
-                (ctx.tenant_id, ctx.run_id),
-            )
-            self._conn.commit()
-            self._invalidate_cache(ctx.tenant_id, ctx.run_id)
-            return int(cur.rowcount)
+
+        def _clear_sync() -> int:
+            with self._lock:
+                cur = self._conn.execute(
+                    "DELETE FROM user_memories WHERE tenant_id = ? AND scope = 'temp:' AND owner_id = ?",
+                    (ctx.tenant_id, ctx.run_id),
+                )
+                self._conn.commit()
+                self._invalidate_cache(ctx.tenant_id, ctx.run_id)
+                return int(cur.rowcount)
+
+        return await asyncio.to_thread(_clear_sync)
 
     async def forget_owner(self, ctx: RequestContext, *, owner_id: str | None = None) -> ForgetReceipt:
         """Atomic Physical Right-to-be-Forgotten across DB + hot cache (hard delete)."""
         target_owner = owner_id or ctx.user_id
-        async with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ?",
-                (ctx.tenant_id, target_owner),
-            )
-            self._conn.commit()
-            cache_deleted = self._invalidate_cache(ctx.tenant_id, target_owner)
-            return ForgetReceipt(
-                tenant_id=ctx.tenant_id,
-                owner_id=target_owner,
-                deleted_db_rows=int(cur.rowcount),
-                deleted_cache_keys=cache_deleted,
-            )
+
+        def _forget_sync() -> ForgetReceipt:
+            with self._lock:
+                cur = self._conn.execute(
+                    "DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ?",
+                    (ctx.tenant_id, target_owner),
+                )
+                self._conn.commit()
+                cache_deleted = self._invalidate_cache(ctx.tenant_id, target_owner)
+                return ForgetReceipt(
+                    tenant_id=ctx.tenant_id,
+                    owner_id=target_owner,
+                    deleted_db_rows=int(cur.rowcount),
+                    deleted_cache_keys=cache_deleted,
+                )
+
+        return await asyncio.to_thread(_forget_sync)
 
     def dump_audit_snapshot(self, tenant_id: str) -> str:
-        rows = self._conn.execute(
-            "SELECT memory_id, scope, owner_id, version, superseded_by FROM user_memories WHERE tenant_id = ?",
-            (tenant_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT memory_id, scope, owner_id, version, superseded_by FROM user_memories WHERE tenant_id = ?",
+                (tenant_id,),
+            ).fetchall()
         return json.dumps([dict(r) for r in rows], ensure_ascii=False)

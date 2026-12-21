@@ -30,6 +30,11 @@ echo "[CI] Running Zero-Domain-Leak Purity & Single-Repo Isolation Gate"
 echo "============================================================"
 python3 "${ROOT_DIR}/scripts/check_domain_purity.py"
 
+echo "============================================================"
+echo "[CI] Running Domain-Agnostic Golden Eval-Gate (B-05)"
+echo "============================================================"
+(cd "${ROOT_DIR}/MeowCore" && uv run python "${ROOT_DIR}/scripts/run_eval_gate.py")
+
 case "${SUITE}" in
   all)
     PY_REPOS=("MeowCore" "MeowRAG" "MeowWiki" "MeowFlow" "MeowHarness" "MeowGate" "MeowVoice" "MeowHub")

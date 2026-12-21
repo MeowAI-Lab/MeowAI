@@ -16,8 +16,8 @@
 | RFC 8785 JCS / HMAC / Ed25519 / AES-256-GCM / Golden Vectors | `Production-Ready` | Byte-level parity verified against `MeowConsole` (TS). |
 | IMDSv6/CGNAT/6to4 SSRF Guard, 8-Enc DLP, Fail-Closed `MeowBaseSettings`, Signed Bearer Auth | `Production-Ready` | Enforced across all 7 backend templates. |
 | Unified OpenAI-Compatible HTTP Adapters (Chat/Stream/Embedding/Rerank) | `Production-Ready` | Zero inner retries (`inner_llm_max_retries == 0`); toggle via `MEOW_LLM_PROVIDER`. |
-| In-Process FinOps Ledger & OTel Privacy Collector | `Local-Reference` | Export to external OTLP / Prometheus / Billing DB via extension hooks. |
-| External OTLP Exporter / Distributed Redis Rate Limiter / KMS | `Extension-Hook` | Activate on demand when deploying multi-replica production clusters. |
+| OTLP/HTTP JSON Exporter (`OtlpHttpSpanExporter`), Persistent SQLite WAL FinOps Store (`SqliteTeamFinOpsStore`), Golden Eval Runner (`GoldenEvalRunner`) | `Production-Ready` | Zero extra deps for OTLP/HTTP JSON (`OTEL_EXPORTER_OTLP_ENDPOINT`); native OTel SDK via `uv sync --extra otel`. |
+| External KMS/HSM & Distributed Redis Rate Limiter | `Extension-Hook` | Activate on demand when deploying multi-replica production clusters. |
 
 ## Module Map
 

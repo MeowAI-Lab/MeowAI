@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from meowcore.crypto import b64url_decode, b64url_encode, canonicalize_jcs, utc_now_iso
 from meowcore.governance import StandardKillSwitchController
+from meowcore.http_ops import MeowMetricsRegistry, mount_metrics_route
 
 
 class BearerAuthError(PermissionError):
@@ -199,14 +200,17 @@ def mount_standard_ops_routes(
     kill_switch: StandardKillSwitchController | None = None,
     mount_healthz: bool = True,
     mount_readyz: bool = True,
+    mount_metrics: bool = True,
     mount_kill_switch: bool = True,
+    metrics_registry: MeowMetricsRegistry | None = None,
+    metrics_bearer_token: str | None = None,
     admin_dependency: Callable[..., Any] | None = None,
     admin_bearer_token: str | None = None,
     admin_hmac_secret: str | None = None,
     extra_health_provider: Callable[[], dict[str, Any]] | None = None,
     readiness_probe: Callable[[], bool] | None = None,
 ) -> StandardKillSwitchController:
-    """Mount standardized `GET /healthz`, `GET /readyz`, and admin-authenticated `POST /v1/admin/kill-switch`.
+    """Mount standardized `GET /healthz`, `GET /readyz`, `GET /metrics`, and admin-authenticated `POST /v1/admin/kill-switch`.
 
     Fail-closed: `POST /v1/admin/kill-switch` ALWAYS requires admin authentication via
     `admin_dependency`, `admin_bearer_token`, or `admin_hmac_secret`. If none are supplied,
@@ -281,6 +285,15 @@ def mount_standard_ops_routes(
             _meowcore_set_kill_switch,
             methods=["POST"],
             dependencies=[Depends(resolved_admin_dep)],
+        )
+
+    if mount_metrics:
+        mount_metrics_route(
+            app,
+            service_name=service_name,
+            metrics_registry=metrics_registry,
+            kill_switch_provider=lambda: controller.state.level.value,
+            metrics_bearer_token=metrics_bearer_token,
         )
 
     return controller

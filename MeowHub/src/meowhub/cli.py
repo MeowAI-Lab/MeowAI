@@ -61,9 +61,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         import uvicorn
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowhub.api import create_control_app
 
+        configure_runtime_logging("MeowHub", stream=sys.stderr)
         uvicorn.run(
             create_control_app(),
             host=args.host or settings.control_host,
@@ -73,9 +75,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve-proxy":
         import uvicorn
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowhub.proxy import create_egress_proxy_app
 
+        configure_runtime_logging("MeowHubProxy", stream=sys.stderr)
         uvicorn.run(
             create_egress_proxy_app(),
             host=args.host or settings.egress_proxy_host,
@@ -84,8 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "mcp":
+        from meowcore.http_ops import configure_runtime_logging
+
         from meowhub.api import build_mcp_server
 
+        configure_runtime_logging("MeowHub", stream=sys.stderr, force=True)
         build_mcp_server().run()
         return 0
 

@@ -9,7 +9,7 @@ Prevents:
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -137,6 +137,7 @@ class IngestionWorker:
         embedding: EmbeddingProvider,
         doc_store: DocumentStore,
         vector_index: VectorIndex,
+        max_cached_chunk_embeddings: int = 50_000,
     ) -> None:
         self._queue = queue
         self._parser = parser
@@ -145,6 +146,22 @@ class IngestionWorker:
         self._vector_index = vector_index
         # Track highest applied fencing token per (tenant_id, doc_id) to block stale split-brain writes
         self._applied_fencing: dict[tuple[str, str], int] = {}
+        # B-03: Bounded LRU chunk-level embedding cache keyed by (tenant_id, model_id, sha256(index_text))
+        self._max_cached_chunk_embeddings = max(128, int(max_cached_chunk_embeddings))
+        self._chunk_embedding_cache: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+
+    def _cache_get_vector(self, cache_key: tuple[str, str, str]) -> list[float] | None:
+        vec = self._chunk_embedding_cache.get(cache_key)
+        if vec is None or len(vec) != self._embedding.dimension:
+            return None
+        self._chunk_embedding_cache.move_to_end(cache_key)
+        return list(vec)
+
+    def _cache_put_vector(self, cache_key: tuple[str, str, str], vec: list[float]) -> None:
+        self._chunk_embedding_cache[cache_key] = list(vec)
+        self._chunk_embedding_cache.move_to_end(cache_key)
+        while len(self._chunk_embedding_cache) > self._max_cached_chunk_embeddings:
+            self._chunk_embedding_cache.popitem(last=False)
 
     async def process_one(self) -> dict[str, Any] | None:
         job = self._queue.lease_next()
@@ -221,15 +238,43 @@ class IngestionWorker:
             )
             chunks = chunk_markdown_document(doc)
 
-            # embed_before_replace: embed contextual index_text while preserving pure verbatim content!
-            vectors = await self._embedding.embed(
-                [c.index_text or c.content for c in chunks],
-                role="document",
-            )
-            await validate_finite_vectors(vectors, expected_dim=self._embedding.dimension)
+            # B-03 embed_before_replace + chunk-level incremental embedding reuse by sha256(index_text)
+            vectors_by_idx: list[list[float] | None] = [None] * len(chunks)
+            missing_indices: list[int] = []
+            missing_texts: list[str] = []
+            missing_keys: list[tuple[str, str, str]] = []
+            pending_key_to_pos: dict[tuple[str, str, str], int] = {}
+            reused_count = 0
+
+            for idx, chunk in enumerate(chunks):
+                embed_text = chunk.index_text or chunk.content
+                c_key = (job.tenant_id, self._embedding.model_id, compute_sha256(embed_text))
+                cached = self._cache_get_vector(c_key)
+                if cached is not None:
+                    vectors_by_idx[idx] = cached
+                    reused_count += 1
+                    continue
+                if c_key not in pending_key_to_pos:
+                    pending_key_to_pos[c_key] = len(missing_texts)
+                    missing_texts.append(embed_text)
+                    missing_keys.append(c_key)
+                missing_indices.append(idx)
+
+            newly_embedded_count = len(missing_texts)
+            if missing_texts:
+                fresh_vectors = await self._embedding.embed(missing_texts, role="document")
+                await validate_finite_vectors(fresh_vectors, expected_dim=self._embedding.dimension)
+                for c_key, vec in zip(missing_keys, fresh_vectors, strict=True):
+                    self._cache_put_vector(c_key, vec)
+                for idx in missing_indices:
+                    embed_text = chunks[idx].index_text or chunks[idx].content
+                    c_key = (job.tenant_id, self._embedding.model_id, compute_sha256(embed_text))
+                    pos = pending_key_to_pos[c_key]
+                    vectors_by_idx[idx] = list(fresh_vectors[pos])
+
             embedded_chunks = [
                 c.model_copy(update={"embedding": vec})
-                for c, vec in zip(chunks, vectors, strict=True)
+                for c, vec in zip(chunks, vectors_by_idx, strict=True)
             ]
 
             await self._doc_store.upsert_document(doc, embedded_chunks)
@@ -243,6 +288,8 @@ class IngestionWorker:
                 "version": next_version,
                 "status": status.value,
                 "chunks": len(embedded_chunks),
+                "reused_chunk_embeddings": reused_count,
+                "embedded_chunks": newly_embedded_count,
             }
         except Exception as exc:
             outcome = self._queue.nack(job.job_id, f"{type(exc).__name__}: {exc}")

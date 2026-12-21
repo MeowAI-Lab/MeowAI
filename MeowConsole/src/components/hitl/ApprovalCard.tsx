@@ -21,6 +21,7 @@ import {
   Edit3,
   KeyRound,
   Lock,
+  MessageSquareReply,
   RotateCcw,
   ShieldAlert,
   XCircle,
@@ -52,6 +53,8 @@ export function ApprovalCard({
     return init;
   });
   const [rejectReason, setRejectReason] = useState("");
+  const [respondMode, setRespondMode] = useState(false);
+  const [humanResponseText, setHumanResponseText] = useState("");
   const [feedback, setFeedback] = useState<{
     readonly ok: boolean;
     readonly code?: string;
@@ -85,7 +88,7 @@ export function ApprovalCard({
   const isSelfRequester = currentUserId !== undefined && currentUserId === ticket.requesterId;
 
   async function submitDecision(params: {
-    readonly decision: "approve" | "edit_and_approve" | "reject";
+    readonly decision: "approve" | "edit_and_approve" | "reject" | "respond";
     readonly tamperChallengeForTest?: boolean;
     readonly reconcileAction?: "verify_remote_status" | "compensate_rollback";
   }) {
@@ -115,6 +118,8 @@ export function ApprovalCard({
           decision: params.decision,
           hmacChallenge: challenge,
           editedArgs: params.decision === "edit_and_approve" ? parsedEdited : undefined,
+          responseText:
+            params.decision === "respond" ? (humanResponseText.trim() || rejectReason.trim()) : undefined,
           reason: rejectReason,
           expectedPlanHash: ticket.planHash,
           reconcileAction: params.reconcileAction,
@@ -179,11 +184,13 @@ export function ApprovalCard({
             className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
               ticket.status === "EXECUTED"
                 ? "bg-emerald-900/80 text-emerald-200"
-                : ticket.status === "INDETERMINATE_RECONCILE_REQUIRED"
-                  ? "bg-rose-900 text-rose-100"
-                  : ticket.status === "PENDING"
-                    ? "bg-amber-500/20 text-amber-200"
-                    : "bg-slate-800 text-slate-300"
+                : ticket.status === "RESPONDED_BY_HUMAN"
+                  ? "bg-sky-900/80 text-sky-200"
+                  : ticket.status === "INDETERMINATE_RECONCILE_REQUIRED"
+                    ? "bg-rose-900 text-rose-100"
+                    : ticket.status === "PENDING"
+                      ? "bg-amber-500/20 text-amber-200"
+                      : "bg-slate-800 text-slate-300"
             }`}
           >
             {ticket.status}
@@ -222,16 +229,39 @@ export function ApprovalCard({
             <code className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-emerald-300">
               {ticket.hmacChallenge.slice(-16)}
             </code>
-            <span className="text-slate-400">Action Digest：</span>
-            <code className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300">
-              {ticket.actionDigest.slice(0, 14)}…
+            <span className="text-slate-400">参数指纹 (args_digest)：</span>
+            <code
+              data-testid={`approval-args-digest-${ticket.ticketId}`}
+              title={ticket.actionDigest}
+              className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-sky-300"
+            >
+              {ticket.actionDigest.slice(0, 16)}…
             </code>
+            {ticket.planHash && (
+              <>
+                <span className="text-slate-400">Plan Hash：</span>
+                <code className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-violet-300">
+                  {ticket.planHash.slice(0, 12)}…
+                </code>
+              </>
+            )}
             {ticket.piiFieldsRedacted.length > 0 && (
               <span className="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
                 PII 已脱敏 ({ticket.piiFieldsRedacted.join(", ")})
               </span>
             )}
           </div>
+          {Object.keys(ticket.proposedArgsRedacted).length > 0 && (
+            <div className="sm:col-span-2">
+              <div className="mb-1 text-[10px] text-slate-400">已脱敏待执行参数快照（绑定 args_digest 防篡改）：</div>
+              <pre
+                data-testid={`approval-redacted-args-${ticket.ticketId}`}
+                className="overflow-x-auto rounded border border-slate-800 bg-slate-900/80 p-2 font-mono text-[10px] text-slate-200"
+              >
+                {JSON.stringify(ticket.proposedArgsRedacted, null, 2)}
+              </pre>
+            </div>
+          )}
         </div>
 
         {/* Irreversible vs Rollback Banner */}
@@ -356,6 +386,35 @@ export function ApprovalCard({
           </div>
         )}
 
+        {/* Direct Human Respond Box (Wave C-06: 4th HITL Decision skipping risky tool execution) */}
+        {respondMode && ticket.status === "PENDING" && (
+          <div className="rounded-lg border border-cyan-500/40 bg-slate-950 p-3">
+            <div className="mb-1.5 text-[11px] font-semibold text-cyan-300">
+              人工直接代答（Respond · 跳过高危工具执行，零副作用）
+            </div>
+            <textarea
+              rows={3}
+              data-testid={`approval-respond-input-${ticket.ticketId}`}
+              placeholder="输入直接回复给用户/工作流的最终答复（提交后跳过待执行工具并关闭工单）…"
+              value={humanResponseText}
+              onChange={(e) => setHumanResponseText(e.target.value)}
+              className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+            />
+            <div className="mt-2 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={submitting || !humanResponseText.trim()}
+                data-testid={`approval-respond-submit-${ticket.ticketId}`}
+                onClick={() => submitDecision({ decision: "respond" })}
+                className="inline-flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+              >
+                <MessageSquareReply className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>确认代答并跳过工具</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Pending Action Buttons */}
         {ticket.status === "PENDING" && (
           <div className="space-y-2 pt-1">
@@ -387,6 +446,16 @@ export function ApprovalCard({
                   <span>{editMode ? "取消修改" : "编辑参数后批准"}</span>
                 </button>
               )}
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid={`approval-respond-toggle-${ticket.ticketId}`}
+                onClick={() => setRespondMode((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/50 bg-cyan-950/40 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-900/50 disabled:opacity-50"
+              >
+                <MessageSquareReply className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{respondMode ? "收起人工代答" : "人工代答并跳过工具"}</span>
+              </button>
               <button
                 type="button"
                 disabled={submitting}

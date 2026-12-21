@@ -59,6 +59,13 @@ from meowrag.harness.processors import (
 from meowrag.plugins import OptionalPluginRegistry
 from meowrag.retrieval.citation_gate import VerbatimCitationGate
 from meowrag.retrieval.explorer import SafeDocumentExplorer
+from meowrag.retrieval.query_intelligence import (
+    ChunkHandleRegistry,
+    FilterGroup,
+    QueryPlanner,
+    RetrievalLedger,
+    evaluate_filter_ast,
+)
 from meowrag.retrieval.rerank import SixStepRerankPipeline
 from meowrag.security.kill_switch import RuntimeControlPlane
 
@@ -163,6 +170,7 @@ class AgenticRAGHarness:
         context_limit_tokens: int = 16000,
         score_floor: float = 0.12,
         spill_threshold_bytes: int = 30720,
+        chunk_preview_chars: int = 800,
     ) -> None:
         self._llm = llm
         self._embedding = embedding
@@ -183,12 +191,14 @@ class AgenticRAGHarness:
         self._control_plane = control_plane or RuntimeControlPlane()
         self._rerank_pipeline = SixStepRerankPipeline(reranker, score_floor=score_floor)
         self._explorer = SafeDocumentExplorer(doc_store, default_max_section_bytes=spill_threshold_bytes)
+        self._query_planner = QueryPlanner()
         self._system_prompt = system_prompt
         self._max_turns = max_turns
         self._tool_strike_limit = tool_strike_limit
         self._context_limit_tokens = context_limit_tokens
         self._score_floor = score_floor
         self._spill_threshold_bytes = spill_threshold_bytes
+        self._chunk_preview_chars = max(128, int(chunk_preview_chars))
 
     @property
     def kill_switch_active(self) -> bool:
@@ -224,6 +234,20 @@ class AgenticRAGHarness:
         last_observed_ctx_tokens = 0
         citation_retry_used = False
         processor_state: dict[str, Any] = {}
+        chunk_handles = ChunkHandleRegistry(preview_chars=self._chunk_preview_chars)
+        filter_ast: FilterGroup | None = (
+            FilterGroup.model_validate(request.metadata_filter)
+            if request.metadata_filter is not None
+            else None
+        )
+        initial_plan = await self._query_planner.plan(request.question, mode=request.mode)
+        ledger = RetrievalLedger(
+            plan={
+                **initial_plan.model_dump(mode="json"),
+                "category_filter": request.category_filter,
+                "metadata_filter_applied": filter_ast is not None,
+            }
+        )
 
         await self._event_store.append(
             ctx.run_id,
@@ -300,7 +324,11 @@ class AgenticRAGHarness:
                     seen_calls=seen_calls,
                     tool_strikes=tool_strikes,
                     enforced_category=request.category_filter,
+                    metadata_filter=filter_ast,
+                    query_mode=request.mode,
                     default_top_k=request.top_k,
+                    chunk_handles=chunk_handles,
+                    ledger=ledger,
                 )
                 for res in results:
                     for ev in res.evidence_items:
@@ -332,6 +360,7 @@ class AgenticRAGHarness:
                 )
                 final_answer = response.content
                 final_citations = verified
+                ledger.record_cited([c.chunk_id for c in verified])
                 await self._event_store.append(
                     ctx.run_id,
                     "citation_verified",
@@ -385,6 +414,7 @@ class AgenticRAGHarness:
             cost_usd_exact=str(run_budget.spent),
             evidence_count=len(evidence_pool),
             events=events,
+            retrieval_ledger=ledger.model_dump(mode="json"),
         )
 
     async def _execute_tools_parallel(
@@ -394,16 +424,25 @@ class AgenticRAGHarness:
         seen_calls: set[str],
         tool_strikes: dict[str, int],
         enforced_category: str | None = None,
+        metadata_filter: FilterGroup | None = None,
+        query_mode: str = "auto",
         default_top_k: int = 6,
+        chunk_handles: ChunkHandleRegistry | None = None,
+        ledger: RetrievalLedger | None = None,
     ) -> list[ToolResult]:
         """Run read-only tool calls concurrently with loop/strike/shedding guards."""
+        handles = chunk_handles or ChunkHandleRegistry(preview_chars=self._chunk_preview_chars)
         tasks = [
             self._execute_single_tool(
                 call=c,
                 seen_calls=seen_calls,
                 tool_strikes=tool_strikes,
                 enforced_category=enforced_category,
+                metadata_filter=metadata_filter,
+                query_mode=query_mode,
                 default_top_k=default_top_k,
+                chunk_handles=handles,
+                ledger=ledger,
             )
             for c in calls
         ]
@@ -416,7 +455,11 @@ class AgenticRAGHarness:
         seen_calls: set[str],
         tool_strikes: dict[str, int],
         enforced_category: str | None = None,
+        metadata_filter: FilterGroup | None = None,
+        query_mode: str = "auto",
         default_top_k: int = 6,
+        chunk_handles: ChunkHandleRegistry | None = None,
+        ledger: RetrievalLedger | None = None,
     ) -> ToolResult:
         ctx = require_request_context()
         await self._event_store.append(
@@ -436,8 +479,8 @@ class AgenticRAGHarness:
             )
 
         # 3-strike circuit breaker guard
-        if tool_strikes[call.name] >= self._tool_strike_limit:
-            circuit_err = ToolCircuitOpenError(call.name, tool_strikes[call.name])
+        if tool_strikes.get(call.name, 0) >= self._tool_strike_limit:
+            circuit_err = ToolCircuitOpenError(call.name, tool_strikes.get(call.name, 0))
             return ToolResult(
                 call_id=call.call_id,
                 name=call.name,
@@ -462,40 +505,47 @@ class AgenticRAGHarness:
             next_cursor: str | None = None
 
             if call.name == "kb_search":
+                handles = chunk_handles or ChunkHandleRegistry(preview_chars=self._chunk_preview_chars)
                 query = str(call.arguments.get("query", "")).strip()
                 raw_top_k = int(call.arguments.get("top_k", default_top_k))
                 top_k = max(1, min(raw_top_k, default_top_k))
                 # A-06: Caller-supplied category_filter is authoritative and CANNOT be bypassed by LLM tool args!
                 category = enforced_category if enforced_category is not None else call.arguments.get("category")
-                q_vecs = await self._embedding.embed([query], role="query")
-                candidates = await self._vector_index.search_hybrid(
-                    ctx,
-                    query,
-                    q_vecs[0],
-                    top_k=max(top_k * 3, 15),
-                    category=category,
-                )
-                channels: list[tuple[float, list[RetrievedEvidence]]] = [(1.0, candidates)]
+                plan = self._query_planner.plan_zero_llm(query)
+                sub_queries = plan.sub_queries or [query]
+                q_vecs = await self._embedding.embed(sub_queries, role="query")
+                channels: list[tuple[float, list[RetrievedEvidence]]] = []
+                for idx, (sq, q_vec) in enumerate(zip(sub_queries, q_vecs, strict=True)):
+                    candidates = await self._vector_index.search_hybrid(
+                        ctx,
+                        sq,
+                        q_vec,
+                        top_k=max(top_k * 3, 15),
+                        category=category,
+                    )
+                    if metadata_filter is not None:
+                        candidates = [e for e in candidates if evaluate_filter_ast(e, metadata_filter)]
+                    if ledger is not None:
+                        ledger.record_candidates(candidates, channel=f"hybrid_sq{idx}")
+                    if candidates:
+                        weight = 1.0 if idx == 0 else 0.8
+                        channels.append((weight, candidates))
                 if self._plugins.graph_or_tree_retriever is not None:
                     aux = await self._plugins.graph_or_tree_retriever.retrieve(ctx, query, top_k=top_k)
+                    if metadata_filter is not None:
+                        aux = [e for e in aux if evaluate_filter_ast(e, metadata_filter)]
                     if aux:
+                        if ledger is not None:
+                            ledger.record_candidates(aux, channel="aux_graph_or_tree")
                         channels.append((0.7, aux))
                 evidence_items = await self._rerank_pipeline.execute(query, channels, top_k=top_k)
+                if ledger is not None:
+                    ledger.record_reranked(evidence_items, registry=handles)
                 raw_payload = json.dumps(
                     {
-                        "items": [
-                            {
-                                "doc_id": e.chunk.doc_id,
-                                "chunk_id": e.chunk.chunk_id,
-                                "title": e.chunk.title,
-                                "section_path": e.chunk.section_path,
-                                "score": e.score,
-                                "artifact_hash": e.artifact_hash,
-                                "line_range": f"{e.chunk.start_line}-{e.chunk.end_line}",
-                                "content": e.chunk.content,
-                            }
-                            for e in evidence_items
-                        ]
+                        "query_intent": plan.intent,
+                        "sub_queries": sub_queries,
+                        "items": [handles.format_search_item(e) for e in evidence_items],
                     },
                     ensure_ascii=False,
                 )
@@ -509,42 +559,60 @@ class AgenticRAGHarness:
                 )
 
             elif call.name == "kb_fetch":
+                handles = chunk_handles or ChunkHandleRegistry(preview_chars=self._chunk_preview_chars)
                 doc_id = str(call.arguments.get("doc_id", ""))
-                start_line = int(call.arguments.get("start_line", 1))
-                end_line = call.arguments.get("end_line")
-                text, next_cursor = await self._explorer.read_section(
-                    ctx,
-                    doc_id,
-                    start_line=start_line,
-                    end_line=int(end_line) if end_line is not None else None,
-                    max_bytes=self._spill_threshold_bytes,
-                )
-                doc = await self._doc_store.get_document(ctx, doc_id)
-                if doc is not None and text:
-                    from meowrag.domain.models import Chunk
-
-                    synthetic = Chunk(
-                        chunk_id=f"{doc_id}::lines_{start_line}_{end_line or 'eof'}",
-                        doc_id=doc_id,
-                        tenant_id=doc.tenant_id,
-                        title=doc.title,
-                        content=text,
-                        start_line=start_line,
-                        end_line=end_line or start_line,
-                        acl_roles=doc.acl_roles,
+                if doc_id.startswith("chunk://"):
+                    resolved_ev = handles.resolve(doc_id)
+                    if resolved_ev is None:
+                        raise KeyError(f"Unknown chunk handle: {doc_id}")
+                    evidence_items = [resolved_ev]
+                    raw_payload = json.dumps(
+                        {
+                            "handle": doc_id,
+                            "doc_id": resolved_ev.chunk.doc_id,
+                            "chunk_id": resolved_ev.chunk.chunk_id,
+                            "line_range": f"{resolved_ev.chunk.start_line}-{resolved_ev.chunk.end_line}",
+                            "content": resolved_ev.chunk.content,
+                            "next_cursor": None,
+                        },
+                        ensure_ascii=False,
                     )
-                    evidence_items = [
-                        RetrievedEvidence(chunk=synthetic, score=1.0, source_engine="explorer_fetch")
-                    ]
-                raw_payload = json.dumps(
-                    {
-                        "doc_id": doc_id,
-                        "chunk_id": evidence_items[0].chunk.chunk_id if evidence_items else None,
-                        "content": text,
-                        "next_cursor": next_cursor,
-                    },
-                    ensure_ascii=False,
-                )
+                else:
+                    start_line = int(call.arguments.get("start_line", 1))
+                    end_line = call.arguments.get("end_line")
+                    text, next_cursor = await self._explorer.read_section(
+                        ctx,
+                        doc_id,
+                        start_line=start_line,
+                        end_line=int(end_line) if end_line is not None else None,
+                        max_bytes=self._spill_threshold_bytes,
+                    )
+                    doc = await self._doc_store.get_document(ctx, doc_id)
+                    if doc is not None and text:
+                        from meowrag.domain.models import Chunk
+
+                        synthetic = Chunk(
+                            chunk_id=f"{doc_id}::lines_{start_line}_{end_line or 'eof'}",
+                            doc_id=doc_id,
+                            tenant_id=doc.tenant_id,
+                            title=doc.title,
+                            content=text,
+                            start_line=start_line,
+                            end_line=end_line or start_line,
+                            acl_roles=doc.acl_roles,
+                        )
+                        evidence_items = [
+                            RetrievedEvidence(chunk=synthetic, score=1.0, source_engine="explorer_fetch")
+                        ]
+                    raw_payload = json.dumps(
+                        {
+                            "doc_id": doc_id,
+                            "chunk_id": evidence_items[0].chunk.chunk_id if evidence_items else None,
+                            "content": text,
+                            "next_cursor": next_cursor,
+                        },
+                        ensure_ascii=False,
+                    )
 
             elif call.name == "kb_grep":
                 pattern = str(call.arguments.get("pattern", ""))
@@ -620,7 +688,7 @@ class AgenticRAGHarness:
             )
 
         except Exception as exc:
-            tool_strikes[call.name] += 1
+            tool_strikes[call.name] = tool_strikes.get(call.name, 0) + 1
             return ToolResult(
                 call_id=call.call_id,
                 name=call.name,

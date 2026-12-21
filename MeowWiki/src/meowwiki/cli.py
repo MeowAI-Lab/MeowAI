@@ -46,17 +46,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "serve":
+        import os
+
         import uvicorn
+        from meowcore.config_base import assert_single_worker_for_sqlite
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowwiki.transports.app import create_wiki_only_app
 
+        configure_runtime_logging("MeowWiki", level=logging.INFO, stream=sys.stderr)
+        assert_single_worker_for_sqlite(
+            database_url=os.environ.get("DATABASE_URL"),
+            sqlite_path=os.environ.get("MEOWWIKI_SQLITE_PATH") or ".meowwiki_state.db",
+        )
         wiki_svc = asyncio.run(WikiService.create_standalone())
         app = create_wiki_only_app(wiki_svc, allow_wiki_write=args.allow_wiki_write)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return 0
 
     if args.cmd == "mcp-stdio":
-        logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+        from meowcore.http_ops import configure_runtime_logging
+
+        configure_runtime_logging("MeowWiki", level=logging.INFO, stream=sys.stderr, force=True)
         from meowwiki.transports.mcp.wiki_server import build_standalone_wiki_mcp_server
 
         wiki_svc = asyncio.run(WikiService.create_standalone())

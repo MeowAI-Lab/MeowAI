@@ -69,8 +69,12 @@ export async function POST(
     : "meowflow";
   const activeRun = runtimeSvc.getActiveRun(result.ticket.runId, principal.tenantId);
   const remoteRunId = activeRun?.remoteRunId ?? result.ticket.runId;
-  const normalizedDecision: "approved" | "rejected" =
-    parsed.data.decision === "reject" ? "rejected" : "approved";
+  const normalizedDecision: "approved" | "rejected" | "respond" =
+    parsed.data.decision === "reject"
+      ? "rejected"
+      : parsed.data.decision === "respond"
+        ? "respond"
+        : "approved";
 
   const dispatchReq = buildNormalizedApprovalResumeRequest({
     backend: result.ticket.backend,
@@ -79,6 +83,7 @@ export async function POST(
     decision: normalizedDecision,
     hmacChallenge: parsed.data.hmacChallenge,
     reason: parsed.data.reason,
+    responseText: parsed.data.responseText,
     expectedPlanHash: parsed.data.expectedPlanHash,
   });
 
@@ -175,6 +180,7 @@ export async function POST(
       approverId: principal.userId,
       decision: parsed.data.decision,
       backend: ticketBackend,
+      responseText: parsed.data.decision === "respond" ? parsed.data.responseText ?? parsed.data.reason : undefined,
       humanReceiptId: result.humanReceipt?.receiptId,
       agentReceiptId: result.agentReceipt?.receiptId,
     },

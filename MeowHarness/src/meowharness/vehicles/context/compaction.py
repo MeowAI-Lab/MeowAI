@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
+from meowcore.compaction import (
+    build_structured_compaction_summary,
+    estimate_messages_tokens_cjk,
+)
+
 from meowharness.domain.errors import ToolResultEnvelope
 from meowharness.domain.models import Message, ToolResult, UsageMetrics
 from meowharness.domain.ports import sha256_hex
@@ -244,8 +249,7 @@ class ContextCompactionEngine:
         self._stale_bytes: int = 0
 
     def estimate_tokens(self, messages: Sequence[Message]) -> int:
-        raw = max(1, sum(len(m.content) for m in messages) // 4)
-        return int(raw * self.underestimate_factor)
+        return estimate_messages_tokens_cjk(messages, underestimate_factor=self.underestimate_factor)
 
     def calibrate_after_response(self, estimated: int, usage: UsageMetrics) -> dict[str, Any] | None:
         actual = usage.full_context_tokens
@@ -289,21 +293,13 @@ class ContextCompactionEngine:
     def compact_history_sidecar(self, messages: Sequence[Message], *, summary_id: str) -> list[Message]:
         fp = sha256_hex([(m.role, m.content) for m in messages])
         if fp not in self.sidecars:
-            orig_q = next((m.content for m in messages if m.role == "user"), "")
-            pinned_rules = [m.content for m in messages if m.pinned and m.role != "system"]
-            lines = [f"<original_question>{orig_q}</original_question>", "<compaction_summary read_only=\"true\">"]
-            for rule in pinned_rules:
-                lines.append(f"- PINNED_SAFETY: {rule}")
-            for m in messages[-4:]:
-                if m.content and m.role in ("assistant", "user"):
-                    lines.append(f"- {slice_unicode_safe(m.content, 200)}")
-            lines.append("</compaction_summary>")
+            structured = build_structured_compaction_summary(messages)
             self.sidecars[fp] = CompactionSidecar(
                 prefix_fingerprint=fp,
                 summary_message=Message(
                     message_id=f"compact_summary_{summary_id}",
                     role="developer",
-                    content="\n".join(lines),
+                    content=structured.render_xml(),
                 ),
                 original_count=len(messages),
             )

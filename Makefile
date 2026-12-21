@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help bootstrap bootstrap-clean verify verify-all verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
+.PHONY: help bootstrap bootstrap-clean verify verify-all verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e eval-gate up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
 
 help:
 	@echo "MeowAI Enterprise AI Template Suite — Root Commands"
@@ -14,6 +14,7 @@ help:
 	@echo "  make verify-voice     Verify Realtime Voice Kit only (Core + Voice + RAG + Wiki + Flow + Console)"
 	@echo "  make verify-hub       Verify Platform Hub Kit only (Core + Hub + Harness + Console)"
 	@echo "  make verify-e2e       Run full 9-repo CI + live Playwright E2E in MeowConsole"
+	@echo "  make eval-gate        Run domain-agnostic GoldenEvalRunner + Four Verifier Probes CI gate"
 	@echo "  make up-kb            Start Knowledge Kit (MeowRAG :8000 + MeowWiki :8020 + MeowConsole :3000)"
 	@echo "  make up-sop           Start SOP Kit (Gate :8095 + Flow :8010 + RAG :8000 + Wiki :8020 + Console :3000)"
 	@echo "  make up-gate          Start System-1 Kit (MeowGate :8095 + MeowConsole :3000)"
@@ -57,6 +58,9 @@ verify-hub:
 
 verify-e2e:
 	@RUN_E2E=1 ./scripts/verify_all.sh all
+
+eval-gate:
+	@uv run --project MeowCore python scripts/run_eval_gate.py
 
 up-kb:
 	@./scripts/dev_up.sh kb

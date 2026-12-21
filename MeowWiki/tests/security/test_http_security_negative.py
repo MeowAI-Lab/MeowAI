@@ -66,3 +66,47 @@ async def test_http_security_negative_auth_kill_switch_and_vault_traversal(tmp_p
             assert bad_ks.status_code in (400, 422)
     finally:
         await svc.shutdown()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_wave_b_metrics_and_tenant_rate_limit_429() -> None:
+    svc = await WikiService.create_standalone()
+    app = create_wiki_only_app(svc, rate_limit_rpm=2)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            for _ in range(2):
+                await client.post("/v1/wiki/sources", json={"source_id": "s", "title": "t", "content": "c"}, headers={"X-Tenant-Id": "rl-w1"})
+            throttled = await client.post("/v1/wiki/sources", json={"source_id": "s", "title": "t", "content": "c"}, headers={"X-Tenant-Id": "rl-w1"})
+            assert throttled.status_code == 429
+            assert int(throttled.headers["retry-after"]) >= 1
+            metrics = await client.get("/metrics")
+            assert metrics.status_code == 200
+            assert "meow_kill_switch_active" in metrics.text
+            assert "meow_rate_limit_rejected_total" in metrics.text
+    finally:
+        await svc.shutdown()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_wave_c_mcp_unauthenticated_401() -> None:
+    svc = await WikiService.create_standalone()
+    app = create_wiki_only_app(svc)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            anon = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            assert anon.status_code == 401
+            assert "www-authenticate" in anon.headers
+            forged = await client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={"Authorization": "Bearer forged.invalid.jwt"},
+            )
+            assert forged.status_code == 401
+    finally:
+        await svc.shutdown()

@@ -34,6 +34,7 @@ import {
   ToolCallCard,
 } from "@/components/stream/ThinkingAndToolCards";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
+import { useTheme } from "@/components/ThemeProvider";
 
 const BACKEND_OPTIONS: Array<{ kind: BackendKind; label: string; portHint: string }> = [
   { kind: "meowrag", label: "MeowRAG", portHint: ":8000" },
@@ -48,7 +49,7 @@ const BACKEND_OPTIONS: Array<{ kind: BackendKind; label: string; portHint: strin
 export default function WorkspacePage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const { theme, toggleTheme } = useTheme();
   const [backend, setBackend] = useState<BackendKind>("meowrag");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
@@ -313,7 +314,7 @@ export default function WorkspacePage() {
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         totalCostMicroUsd={totalCostMicroUsd}
         cacheHitRatio={lastCacheRatio}
         pendingApprovalCount={pendingApprovals}

@@ -52,8 +52,9 @@ _FLOW_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
 class ResumeRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ticket_id: str
-    decision: Literal["approve", "approved", "reject", "rejected"]
+    decision: Literal["approve", "approved", "reject", "rejected", "respond"]
     reason: str = ""
+    response_text: str | None = None
 
 
 class A2ATaskBody(BaseModel):
@@ -127,6 +128,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
                 ticket_id=body.ticket_id,
                 decision=body.decision,
                 reason=body.reason,
+                response_text=body.response_text,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

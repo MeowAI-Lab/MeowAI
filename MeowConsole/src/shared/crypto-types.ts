@@ -20,6 +20,7 @@ export const ApprovalDecisionSchema = z.enum([
   "approve",
   "edit_and_approve",
   "reject",
+  "respond",
   "clarify",
 ]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
@@ -28,6 +29,7 @@ export const ApprovalStatusSchema = z.enum([
   "PENDING",
   "EXECUTED",
   "REJECTED",
+  "RESPONDED_BY_HUMAN",
   "EXPIRED_CANCELLED",
   "INDETERMINATE_RECONCILE_REQUIRED",
 ]);
@@ -83,6 +85,7 @@ export const ApprovalSubmitRequestSchema = z.object({
   decision: ApprovalDecisionSchema,
   hmacChallenge: z.string().min(16),
   editedArgs: z.record(z.unknown()).optional(),
+  responseText: z.string().max(4000).optional(),
   reason: z.string().max(1000).default(""),
   expectedPlanHash: z.string().optional(),
   /** Optional explicit reconciliation confirmation for EMILIA indeterminate states */
@@ -125,6 +128,7 @@ export const ApprovalRejectionCodeSchema = z.enum([
   "IDEMPOTENCY_ALREADY_CONSUMED",
   "PLAN_HASH_DRIFT",
   "EDITED_ARGS_VALIDATION_FAILED",
+  "HUMAN_RESPONSE_REQUIRED",
   "INDETERMINATE_RECONCILE_REQUIRED",
 ]);
 export type ApprovalRejectionCode = z.infer<typeof ApprovalRejectionCodeSchema>;

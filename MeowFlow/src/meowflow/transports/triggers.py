@@ -6,7 +6,10 @@ import hashlib
 import hmac
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from meowcore.tombstone_store import SqliteTombstoneRecordStore
 
 from meowflow.domain.errors import PolicyDeniedError
 from meowflow.domain.models import PermissionTier
@@ -14,14 +17,55 @@ from meowflow.domain.ports import ClockPort, SystemClock
 
 
 class WebhookHmacVerifier:
-    """Constant-time HMAC-SHA256 webhook verifier with persistent (turn_id, call_id) dedup."""
+    """Constant-time HMAC-SHA256 webhook verifier with ±max_age replay window & SQLite/Redis dedup."""
 
-    def __init__(self, *, secret: str) -> None:
+    def __init__(
+        self,
+        *,
+        secret: str,
+        max_age_seconds: int = 300,
+        clock: ClockPort | None = None,
+        require_timestamp: bool = False,
+        sqlite_path: str | Path | None = None,
+        redis_client: Any | None = None,
+        dedup_ttl_seconds: int = 86_400,
+    ) -> None:
         self._secret = secret.encode("utf-8")
+        self._max_age_seconds = max(1, int(max_age_seconds))
+        self._clock: ClockPort = clock or SystemClock()
+        self._require_timestamp = require_timestamp
+        self._dedup_ttl_seconds = max(60, int(dedup_ttl_seconds))
         self._seen_keys: set[tuple[str, str]] = set()
+        self._sqlite_store: SqliteTombstoneRecordStore | None = (
+            SqliteTombstoneRecordStore(sqlite_path=sqlite_path) if sqlite_path is not None else None
+        )
+        self._redis_client: Any | None = redis_client
 
-    def sign(self, raw_body: bytes) -> str:
-        return hmac.new(self._secret, raw_body, hashlib.sha256).hexdigest()
+    def close(self) -> None:
+        if self._sqlite_store is not None:
+            self._sqlite_store.close()
+
+    def sign(self, raw_body: bytes, *, timestamp: int | None = None) -> str:
+        payload = raw_body if timestamp is None else f"{int(timestamp)}.".encode("ascii") + raw_body
+        return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
+
+    def _claim_dedup_key(self, turn_id: str, call_id: str) -> bool:
+        """Atomically record `(turn_id, call_id)`; returns True if fresh, False if duplicate."""
+        composite = f"{turn_id}:{call_id}"
+        if self._redis_client is not None:
+            redis_key = f"meowflow:webhook:dedup:{composite}"
+            acquired = self._redis_client.set(redis_key, "1", nx=True, ex=self._dedup_ttl_seconds)
+            return bool(acquired)
+        if self._sqlite_store is not None:
+            return self._sqlite_store.mark_dedup_once(
+                namespace="webhook_dedup",
+                marker_id=composite,
+            )
+        dedup_key = (turn_id, call_id)
+        if dedup_key in self._seen_keys:
+            return False
+        self._seen_keys.add(dedup_key)
+        return True
 
     def verify_and_dedup(
         self,
@@ -30,18 +74,29 @@ class WebhookHmacVerifier:
         signature_hex: str,
         turn_id: str,
         call_id: str,
+        timestamp: int | None = None,
     ) -> bool:
-        expected = self.sign(raw_body)
+        if timestamp is None:
+            if self._require_timestamp:
+                raise PolicyDeniedError(
+                    "Webhook request missing required anti-replay timestamp.",
+                    rule_id="WEBHOOK_TIMESTAMP_MISSING",
+                )
+        else:
+            now_unix = int(self._clock.now_utc().timestamp())
+            if abs(now_unix - int(timestamp)) > self._max_age_seconds:
+                raise PolicyDeniedError(
+                    f"Webhook timestamp outside ±{self._max_age_seconds}s anti-replay window.",
+                    rule_id="WEBHOOK_TIMESTAMP_EXPIRED",
+                )
+
+        expected = self.sign(raw_body, timestamp=timestamp)
         if not hmac.compare_digest(expected, signature_hex.strip().lower()):
             raise PolicyDeniedError(
                 "Webhook HMAC-SHA256 signature verification failed.",
                 rule_id="WEBHOOK_HMAC_INVALID",
             )
-        dedup_key = (turn_id, call_id)
-        if dedup_key in self._seen_keys:
-            return False  # duplicate delivery safely ignored
-        self._seen_keys.add(dedup_key)
-        return True
+        return self._claim_dedup_key(turn_id, call_id)
 
 
 @dataclass(slots=True)

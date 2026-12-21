@@ -17,6 +17,33 @@ class RedisEventStore:
         self._prefix = key_prefix
         self._ttl = ttl_seconds
 
+    @classmethod
+    def from_url(
+        cls,
+        redis_url: str,
+        *,
+        key_prefix: str = "meowrag:events:",
+        ttl_seconds: int = 86400,
+    ) -> RedisEventStore:
+        """Create a RedisEventStore connected to a Redis 8 server via `redis.asyncio`."""
+        try:
+            import redis.asyncio as aioredis  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "redis>=5.2.0 is required for RedisEventStore.from_url(). "
+                "Install via `uv sync --extra storage`."
+            ) from exc
+        client = aioredis.from_url(redis_url, decode_responses=False)
+        return cls(client, key_prefix=key_prefix, ttl_seconds=ttl_seconds)
+
+    async def close(self) -> None:
+        if hasattr(self._redis, "aclose"):
+            await self._redis.aclose()
+        elif hasattr(self._redis, "close"):
+            res = self._redis.close()
+            if hasattr(res, "__await__"):
+                await res
+
     def _stream_key(self, run_id: str) -> str:
         return f"{self._prefix}{run_id}"
 

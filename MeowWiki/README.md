@@ -9,9 +9,8 @@
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
 | 租户/ACL SQL 预过滤、Vault 路径穿越隔离、YAML Alias Bomb 防护、Kill Switch 鉴权 | `Production-Ready` | 已通过安全与 HTTP 负向门禁。 |
-| 非 ASCII/中文防碰撞 Slug、`retract` 实体页确定性重建、防缩水/表格行守卫、Ed25519 回执 | `Production-Ready` | 零向量库即可稳定编译与撤回溯源。 |
+| 非 ASCII/中文防碰撞 Slug、`retract` 实体页确定性重建、防缩水/表格行守卫、Ed25519 回执、`PostgresWikiStore` (PG16 FTS+RLS) | `Production-Ready` | 零向量库即可稳定编译与撤回溯源；配置 `DATABASE_URL` + `uv sync --extra storage` 可直连 PG16。 |
 | SQLite WAL + FTS5 权威存储、Obsidian 双向 Vault、五视图编译、`SKILL.md` 导出 | `Local-Reference` | 单机零 Docker 开箱持久化。 |
-| PG16 + Redis 8 多副本分布式存储与协作 | `Extension-Hook` | 预留生产存储接口，按需接入集群。 |
 
 ## 核心能力与 8 项生产级强化
 

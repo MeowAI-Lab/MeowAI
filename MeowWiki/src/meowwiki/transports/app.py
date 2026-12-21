@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.http_ops import install_standard_http_governance
 from meowcore.protocol import KillSwitchPayload
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -114,6 +115,7 @@ def create_wiki_only_app(
     stateless_mcp_http: bool = True,
     max_body_bytes: int = 2_000_000,
     vault_export_root: Path | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> FastAPI:
     """Create 100% standalone Enterprise LLM Wiki ASGI app (REST + Stateless MCP + A2A + OAuth 9728)."""
     verifier = auth_verifier or BearerAuthVerifier(expected_audience=resource_url)
@@ -234,4 +236,10 @@ def create_wiki_only_app(
         )
     )
     app.mount("/mcp", mcp_http_app)
+    install_standard_http_governance(
+        app,
+        service_name="MeowWiki",
+        max_requests_per_minute=rate_limit_rpm,
+        kill_switch_provider=lambda: wiki_service.control_plane.kill_switch_level,
+    )
     return app

@@ -9,11 +9,12 @@ import { Inbox, KeyRound } from "lucide-react";
 import type { ApprovalTicketView, DualAuthorityReceipt } from "@/shared/crypto-types";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
+import { useTheme } from "@/components/ThemeProvider";
 
 export default function ApprovalInboxPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const { theme, toggleTheme } = useTheme();
   const [tickets, setTickets] = useState<ApprovalTicketView[]>([]);
   const [receipts, setReceipts] = useState<DualAuthorityReceipt[]>([]);
   const [killSwitchLevel, setKillSwitchLevel] = useState("normal");
@@ -63,7 +64,7 @@ export default function ApprovalInboxPage() {
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         pendingApprovalCount={
           tickets.filter(
             (t) => t.status === "PENDING" || t.status === "INDETERMINATE_RECONCILE_REQUIRED",

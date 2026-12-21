@@ -670,6 +670,38 @@ export class ApprovalControlPlane {
       };
     }
 
+    // Wave C-06: 4th HITL Decision `respond` — human directly answers and SKIPS risky tool execution!
+    if (request.decision === "respond") {
+      const humanReply = (request.responseText ?? request.reason ?? "").trim();
+      if (!humanReply) {
+        return {
+          ok: false,
+          status: 400,
+          code: "HUMAN_RESPONSE_REQUIRED",
+          message: "respond decision requires non-empty responseText so human answer can bypass tool execution.",
+          ticket: this.toPublicView(ticket),
+        };
+      }
+      const responded: InternalApprovalTicket = {
+        ...ticket,
+        status: "RESPONDED_BY_HUMAN",
+        assignmentVersion: ticket.assignmentVersion + 1,
+      };
+      this.tickets.set(ticket.ticketId, responded);
+      this.consumedIdempotencyKeys.add(ticket.idempotencyKey);
+      return {
+        ok: true,
+        status: 200,
+        message: `Operator ${approver.userId} answered directly; high-risk tool '${ticket.toolName}' skipped.`,
+        ticket: this.toPublicView(responded),
+        executionOutcome: {
+          responded: true,
+          toolExecuted: false,
+          responseText: humanReply,
+        },
+      };
+    }
+
     // Plan Hash TOCTOU Guard
     if (ticket.planHash && request.expectedPlanHash && request.expectedPlanHash !== ticket.planHash) {
       return {

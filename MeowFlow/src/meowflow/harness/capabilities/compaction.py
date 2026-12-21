@@ -7,6 +7,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from meowcore.compaction import (
+    build_structured_compaction_summary,
+    estimate_messages_tokens_cjk,
+)
+
 from meowflow.domain.errors import ToolResultEnvelope
 from meowflow.domain.models import Message, ModelResponse, ToolResult, UsageMetrics
 from meowflow.domain.ports import sha256_hex
@@ -270,8 +275,7 @@ class ContextCompactionCapability(BaseCapability):
         return self._underestimate_factor
 
     def estimate_tokens(self, messages: Sequence[Message]) -> int:
-        raw_est = max(1, sum(len(m.content) for m in messages) // 4)
-        return int(raw_est * self._underestimate_factor)
+        return estimate_messages_tokens_cjk(messages, underestimate_factor=self._underestimate_factor)
 
     def calibrate_estimator(self, estimated_tokens: int, actual_full_tokens: int) -> None:
         if estimated_tokens > 0 and actual_full_tokens > 0:
@@ -318,27 +322,11 @@ class ContextCompactionCapability(BaseCapability):
         if prefix_fp in self.sidecars:
             sidecar = self.sidecars[prefix_fp]
         else:
-            original_q = next((m.content for m in messages if m.role == "user"), "")
-            pinned_rules = [m.content for m in messages if m.pinned and m.role != "system"]
-            recent_facts = [
-                slice_unicode_safe(m.content, 200)
-                for m in messages[-4:]
-                if m.content and m.role in ("assistant", "user")
-            ]
-            summary_lines = [
-                f"<original_question>{original_q}</original_question>",
-                "<compaction_summary read_only=\"true\">",
-            ]
-            if pinned_rules:
-                summary_lines.append("Pinned safety/policy constraints:")
-                summary_lines.extend(f"- {rule}" for rule in pinned_rules)
-            summary_lines.append("Recent verified state:")
-            summary_lines.extend(f"- {fact}" for fact in recent_facts)
-            summary_lines.append("</compaction_summary>")
+            structured = build_structured_compaction_summary(messages)
             summary_msg = Message(
                 message_id=f"compact_summary_{ctx.env.id_gen.next_id('cmp')}",
                 role="developer",
-                content="\n".join(summary_lines),
+                content=structured.render_xml(),
                 pinned=False,
             )
             sidecar = CompactionSidecar(

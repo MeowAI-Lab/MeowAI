@@ -1,4 +1,4 @@
-# MeowAI Unified Multi-Service Orchestration Compose
+# MeowAI Unified Multi-Service Orchestration Compose (Hardened · Wave B-08)
 #
 # Launch only the business kit you need via Docker Compose profiles:
 #   docker compose --profile infra --profile kb up --build       # Knowledge Kit (RAG + Wiki + Console + PG/Redis/MinIO)
@@ -8,11 +8,32 @@
 #   docker compose --profile hub up --build                      # Multi-Harness Platform Kit (Hub + Proxy + Harness + Console)
 #   docker compose --profile all up --build                      # Full Enterprise Suite
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-infra-hardening: &infra-hardening
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
+
+x-app-hardening: &app-hardening
+  restart: unless-stopped
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
+
 services:
   # ============================================================================
   # Shared Production Infrastructure (PostgreSQL 16 pgvector + Redis 8 + MinIO)
   # ============================================================================
   postgres:
+    <<: *infra-hardening
     image: pgvector/pgvector:pg16
     profiles: ["infra", "all"]
     environment:
@@ -30,6 +51,7 @@ services:
       retries: 5
 
   redis:
+    <<: *infra-hardening
     image: redis:8-alpine
     profiles: ["infra", "all"]
     ports:
@@ -41,6 +63,7 @@ services:
       retries: 5
 
   minio:
+    <<: *infra-hardening
     image: minio/minio:latest
     profiles: ["infra", "all"]
     command: server /data --console-address ":9001"
@@ -52,15 +75,30 @@ services:
       - "9001:9001"
     volumes:
       - meowai_minio:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   # ============================================================================
   # Layer 4 · Knowledge Plane (MeowRAG :8000 + MeowWiki :8020)
   # ============================================================================
   meowrag:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowRAG/Dockerfile
     profiles: ["kb", "sop", "voice", "all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      redis:
+        condition: service_healthy
+        required: false
+      meowwiki:
+        condition: service_healthy
     ports:
       - "8000:8000"
     environment:
@@ -71,12 +109,26 @@ services:
       MEOWRAG_SQLITE_PATH: /data/meowrag.db
     volumes:
       - meowai_state:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   meowwiki:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowWiki/Dockerfile
     profiles: ["kb", "sop", "harness", "voice", "all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      redis:
+        condition: service_healthy
+        required: false
     ports:
       - "8020:8020"
     environment:
@@ -86,15 +138,26 @@ services:
       MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
     volumes:
       - meowai_state:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # ============================================================================
   # Layer 3 · Routing & Execution (MeowGate :8095 + MeowFlow :8010 + MeowHarness :8090)
   # ============================================================================
   meowgate:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowGate/Dockerfile
     profiles: ["gate", "sop", "harness", "all"]
+    depends_on:
+      redis:
+        condition: service_healthy
+        required: false
     ports:
       - "8095:8095"
     environment:
@@ -102,12 +165,26 @@ services:
       MEOWGATE_SQLITE_PATH: /data/meowgate.db
     volumes:
       - meowai_state:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   meowflow:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowFlow/Dockerfile
     profiles: ["sop", "voice", "all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: false
+      redis:
+        condition: service_healthy
+        required: false
     ports:
       - "8010:8010"
     environment:
@@ -115,12 +192,23 @@ services:
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
     volumes:
       - meowai_state:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   meowharness:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowHarness/Dockerfile
     profiles: ["harness", "hub", "all"]
+    depends_on:
+      redis:
+        condition: service_healthy
+        required: false
     ports:
       - "8090:8090"
     environment:
@@ -128,15 +216,32 @@ services:
       MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
     volumes:
       - meowai_state:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   # ============================================================================
   # Layer 1-2 · Realtime Voice (:8030) & Multi-Harness Hosting Gateway (:8040/:8041)
   # ============================================================================
   meowvoice:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowVoice/Dockerfile
     profiles: ["voice", "all"]
+    depends_on:
+      meowrag:
+        condition: service_healthy
+      meowwiki:
+        condition: service_healthy
+      meowflow:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+        required: false
     ports:
       - "8030:8030"
     environment:
@@ -144,12 +249,24 @@ services:
       MEOWVOICE_MEOWWIKI_URL: http://meowwiki:8020
       MEOWVOICE_MEOWFLOW_URL: http://meowflow:8010
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowvoice
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8030/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   meowhub:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowHub/Dockerfile
     profiles: ["hub", "all"]
+    depends_on:
+      meowharness:
+        condition: service_healthy
+      meowhub-proxy:
+        condition: service_healthy
     ports:
       - "8040:8040"
     environment:
@@ -160,8 +277,15 @@ services:
       MEOWHUB_MEOWGATE_URL: http://meowgate:8095
       MEOWHUB_MEOWVOICE_URL: http://meowvoice:8030
       MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8040/healthz')"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
   meowhub-proxy:
+    <<: *app-hardening
     build:
       context: .
       dockerfile: MeowHub/Dockerfile
@@ -173,16 +297,40 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8041/healthz')"]
       interval: 15s
       timeout: 3s
-      retries: 3
+      retries: 5
+      start_period: 10s
 
   # ============================================================================
   # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000 / :3001)
   # ============================================================================
   meowconsole:
+    <<: *app-hardening
     build:
       context: ./MeowConsole
       dockerfile: Dockerfile
     profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
+    depends_on:
+      meowrag:
+        condition: service_healthy
+        required: false
+      meowwiki:
+        condition: service_healthy
+        required: false
+      meowflow:
+        condition: service_healthy
+        required: false
+      meowharness:
+        condition: service_healthy
+        required: false
+      meowgate:
+        condition: service_healthy
+        required: false
+      meowvoice:
+        condition: service_healthy
+        required: false
+      meowhub:
+        condition: service_healthy
+        required: false
     ports:
       - "3000:3000"
       - "3001:3001"
@@ -194,6 +342,12 @@ services:
       MEOWGATE_URL: http://meowgate:8095
       MEOWVOICE_URL: http://meowvoice:8030
       MEOWHUB_URL: http://meowhub:8040
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/ops/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
 volumes:
   meowai_pgdata:

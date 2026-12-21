@@ -1,6 +1,15 @@
 """Transport layer: WebRTC Sideband, SIP/PSTN Telephony, Hardened WS, Cross-Replica Registry, AG-UI Bus."""
 
 from meowvoice.transport.agui_bridge import AudioStrippedControlBus, strip_audio_fields
+from meowvoice.transport.realtime_bridges import (
+    AiortcWebRtcPeerBridge,
+    GeminiLiveWebSocketBridge,
+    OpenAIRealtimeWebSocketBridge,
+    ParsedRealtimeEvent,
+    RedisVoiceSessionStore,
+    TwilioMediaStreamBridge,
+    TwilioMediaStreamEvent,
+)
 from meowvoice.transport.session_registry import CrossReplicaSessionRegistry, SessionLease
 from meowvoice.transport.telephony import (
     DtmfBuffer,
@@ -29,14 +38,21 @@ from meowvoice.transport.ws_gateway import (
 )
 
 __all__ = [
+    "AiortcWebRtcPeerBridge",
     "AudioStrippedControlBus",
     "CallProtocolAllowlist",
     "CrossReplicaSessionRegistry",
     "DtmfBuffer",
     "DtmfFlushEvent",
+    "GeminiLiveWebSocketBridge",
+    "OpenAIRealtimeWebSocketBridge",
+    "ParsedRealtimeEvent",
+    "RedisVoiceSessionStore",
     "ReplayProtectedTelnyxVerifier",
     "SessionLease",
     "TelephonySecurityError",
+    "TwilioMediaStreamBridge",
+    "TwilioMediaStreamEvent",
     "WebRtcOfferResult",
     "WebRtcSidebandGateway",
     "WebRtcSignalingError",

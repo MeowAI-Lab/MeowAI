@@ -10,9 +10,8 @@
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
 | 租户/ACL 预过滤、JWT/RBAC、SQL 隔离、Kill Switch、SSRF 防护 | `Production-Ready` | 通过 HTTP 负向安全门禁与零域泄漏校验。 |
-| OpenAI-Compatible Chat / Embedding / Rerank HTTP 适配与 `Chunk.index_text` 分离 | `Production-Ready` | 配置 `MEOW_LLM_PROVIDER=openai_compat` 即切换真实模型，逐字引用不被上下文路径污染。 |
-| 磁盘 SQLite WAL 持久化（文档/分块/事件/会话）与 Hybrid RRF | `Local-Reference` | 通过 `MEOWRAG_SQLITE_PATH` / `--sqlite-path` 零 Docker 重启不丢数据。 |
-| PG16 `pgvector`+RLS、`Docling`/`MinerU`/`PyMuPDF` 解析、GraphRAG/PageIndex 集群 | `Extension-Hook` | 标准 `Protocol` 与可选依赖槽位已预留，按投产需求启用（缺 PDF 解析器时默认 Fail-Closed）。 |
+| OpenAI-Compat Chat / Embedding / Rerank HTTP 适配、真实 PDF/DOCX/Docling/远端 MinerU 解析插件 (`MEOWRAG_PARSER_MODE`)、`MeowRAG ↔ MeowWiki` 独立受众 JWT 桥、GraphRAG 社区摘要与 PageIndex 嵌套树束搜索 | `Production-Ready` | 按需安装可选 extras：`--extra pdf`、`--extra docling`、`--extra graph`；缺解析库时严格 Fail-Closed。 |
+| PG16 (`pgvector`+FTS+RLS) + Redis 8 Streams 生产装配 (`ServiceContainer.create_from_settings`) & SQLite WAL 本地持久化 | `Production-Ready` / `Local-Reference` | 配置 `DATABASE_URL`/`REDIS_URL` + `uv sync --extra storage` 自动切 PG16+Redis8；零配置默认本地 SQLite/Memory。 |
 
 ## 核心特性
 

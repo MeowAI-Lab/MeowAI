@@ -1,7 +1,7 @@
 """FastAPI REST + SSE/AG-UI + ACP + OAuth RFC 9728 router (omits future annotations for Depends)."""
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
@@ -25,6 +25,14 @@ class StartBody(BaseModel):
 class SteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     instruction: str
+
+
+class ResumeRunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticket_id: str
+    decision: Literal["approve", "approved", "reject", "rejected", "respond"]
+    reason: str = ""
+    response_text: str | None = None
 
 
 _HARNESS_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
@@ -119,6 +127,22 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
             return service.abort(principal=principal, run_id=run_id).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/v1/runs/{run_id}/resume")
+    async def resume_run(run_id: str, body: ResumeRunBody, principal: AuthPrincipal) -> dict[str, Any]:
+        try:
+            return service.resume_run(
+                principal=principal,
+                run_id=run_id,
+                ticket_id=body.ticket_id,
+                decision=body.decision,
+                reason=body.reason,
+                response_text=body.response_text,
+            ).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/v1/sessions")
     async def list_sessions(principal: AuthPrincipal) -> list[dict[str, Any]]:

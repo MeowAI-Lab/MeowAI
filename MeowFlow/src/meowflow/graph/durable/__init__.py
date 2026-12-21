@@ -11,6 +11,7 @@ from meowflow.graph.durable.base import (
 from meowflow.graph.durable.dbos_pg import (
     DBOS_PG16_SCHEMA_SQL,
     DBOSPostgresRuntime,
+    PsycopgDbosStore,
     pg_advisory_lock_key,
 )
 from meowflow.graph.durable.sqlite_journal import (
@@ -23,6 +24,8 @@ from meowflow.graph.durable.temporal_adapter import (
     HeartbeatEntry,
     TemporalActivityPolicy,
     TemporalDurableRuntime,
+    TemporalLiveRuntimeBridge,
+    TemporalWorkerConfig,
 )
 
 __all__ = [
@@ -34,9 +37,12 @@ __all__ = [
     "DurableExecutionBackend",
     "HeartbeatEntry",
     "PendingWriteRecord",
+    "PsycopgDbosStore",
     "SQLiteCheckpointer",
     "TemporalActivityPolicy",
     "TemporalDurableRuntime",
+    "TemporalLiveRuntimeBridge",
+    "TemporalWorkerConfig",
     "WorkflowJournal",
     "journal_entry_key",
     "pg_advisory_lock_key",

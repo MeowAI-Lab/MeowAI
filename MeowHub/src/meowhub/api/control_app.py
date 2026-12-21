@@ -19,12 +19,21 @@ Exposes:
 
 from __future__ import annotations
 
+import hmac as _hmac
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
-from meowcore.protocol import KillSwitchPayload, make_bearer_admin_dependency
+from meowcore.http_ops import MCPBearerAuthMiddleware, install_standard_http_governance
+from meowcore.protocol import (
+    BearerAuthError,
+    KillSwitchPayload,
+    make_bearer_admin_dependency,
+    verify_signed_bearer_token,
+)
 from pydantic import BaseModel, Field
 
 from meowhub import __version__
@@ -72,11 +81,45 @@ class BenchmarkRequest(BaseModel):
     trials: int = Field(default=3, ge=1, le=10)
 
 
-def create_control_app(runtime: MeowHubRuntime | None = None) -> FastAPI:
+def create_control_app(
+    runtime: MeowHubRuntime | None = None,
+    *,
+    rate_limit_rpm: int | None = None,
+) -> FastAPI:
+    from meowhub.api.mcp_server import build_mcp_server
+
     rt = runtime or MeowHubRuntime(HubSettings())
-    app = FastAPI(title="MeowHub Multi-Harness Unified Hosting Gateway", version=__version__)
+    mcp_server = build_mcp_server(rt)
+    mcp_http_app = mcp_server.http_app(path="/", stateless_http=True, transport="streamable-http")
+
+    @asynccontextmanager
+    async def _hub_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            if hasattr(mcp_http_app, "lifespan") and mcp_http_app.lifespan is not None:
+                await stack.enter_async_context(mcp_http_app.lifespan(mcp_http_app))
+            yield
+
+    app = FastAPI(
+        title="MeowHub Multi-Harness Unified Hosting Gateway",
+        version=__version__,
+        lifespan=_hub_lifespan,
+    )
     app.state.runtime = rt
+    app.state.mcp_server = mcp_server
     require_admin = make_bearer_admin_dependency(admin_token=rt.settings.admin_bearer_token)
+
+    def _verify_mcp_bearer(auth: str | None) -> dict[str, Any]:
+        if not auth or not auth.startswith("Bearer "):
+            raise BearerAuthError("AUTH_CONTEXT_MISSING", "Missing Bearer token", status_code=401)
+        raw = auth.removeprefix("Bearer ").strip()
+        if _hmac.compare_digest(raw, rt.settings.admin_bearer_token):
+            return {"principal": "meowhub_admin_bearer"}
+        verify_signed_bearer_token(
+            auth, secret=rt.settings.hmac_signing_secret, expected_audience="meowhub"
+        )
+        return {"principal": "meowhub_signed_bearer"}
+
+    app.add_middleware(MCPBearerAuthMiddleware, verifier=_verify_mcp_bearer, require_auth=True)
 
     # Explicit non-wildcard CORS allowlist (never `*` with credentials!)
     app.add_middleware(
@@ -259,4 +302,11 @@ def create_control_app(runtime: MeowHubRuntime | None = None) -> FastAPI:
     async def run_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
         return await CrossHarnessBenchmarkRunner(rt.settings).run_matrix(trials=req.trials)
 
+    app.mount("/mcp", mcp_http_app)
+    install_standard_http_governance(
+        app,
+        service_name=rt.settings.service_name,
+        max_requests_per_minute=rate_limit_rpm,
+        kill_switch_provider=lambda: rt.kill_switch.state.level.value,
+    )
     return app

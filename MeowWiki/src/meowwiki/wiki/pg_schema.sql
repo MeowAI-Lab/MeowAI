@@ -3,6 +3,14 @@
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
+-- 0. Lightweight Schema Version Ledger (Wave C-05)
+CREATE TABLE IF NOT EXISTS meow_schema_versions (
+    component   TEXT        PRIMARY KEY,
+    version     INTEGER     NOT NULL,
+    description TEXT        NOT NULL DEFAULT '',
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 1. Immutable Primary Sources (`raw/sources/`)
 CREATE TABLE IF NOT EXISTS wiki_raw_sources (
     tenant_id    TEXT        NOT NULL,

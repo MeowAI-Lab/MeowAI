@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from meowcore.config_base import resolve_allowed_hosts
+from meowcore.http_ops import MCPBearerAuthMiddleware, install_standard_http_governance
+from meowcore.protocol import verify_signed_bearer_token
 
 from meowgate.surfaces.mcp_server import create_stateless_mcp_server
-from meowgate.surfaces.rest_and_a2a import build_rest_router
+from meowgate.surfaces.rest_and_a2a import DEFAULT_DEV_GATE_HMAC_SECRET, build_rest_router
 from meowgate.surfaces.sidecar_sdk import MeowGateSidecar, build_default_sidecar
 
 
@@ -20,6 +24,7 @@ def create_app(
     auth_hmac_secret: str | None = None,
     admin_bearer_token: str | None = None,
     environment: str | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> FastAPI:
     sc = sidecar or build_default_sidecar()
     effective_hosts = (
@@ -28,11 +33,17 @@ def create_app(
     mcp_server = create_stateless_mcp_server(sc)
     mcp_asgi = mcp_server.http_app(path="/", stateless_http=True)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        async with mcp_asgi.lifespan(mcp_asgi):
+            yield
+        await sc.aclose()
+
     app = FastAPI(
         title="MeowGate",
         version="0.1.0",
         description="Lightweight Loop-Free System-1 Decision, Extraction, Batch & Sidecar Service",
-        lifespan=mcp_asgi.lifespan,
+        lifespan=_lifespan,
     )
 
     @app.middleware("http")
@@ -60,7 +71,27 @@ def create_app(
             environment=environment,
         )
     )
+    resolved_mcp_secret = auth_hmac_secret or os.environ.get(
+        "MEOWGATE_HMAC_SECRET", DEFAULT_DEV_GATE_HMAC_SECRET
+    )
+    app.add_middleware(
+        MCPBearerAuthMiddleware,
+        verifier=lambda auth: verify_signed_bearer_token(
+            auth, secret=resolved_mcp_secret, expected_audience="meowgate"
+        ),
+        require_auth=True,
+    )
     app.mount("/mcp", mcp_asgi)
+    install_standard_http_governance(
+        app,
+        service_name="MeowGate",
+        max_requests_per_minute=rate_limit_rpm,
+        kill_switch_provider=lambda: (
+            "global_kill"
+            if sc.kill_switch.global_kill
+            else ("tool_shedding" if sc.kill_switch.shed_lanes else "normal")
+        ),
+    )
     app.state.sidecar = sc
     app.state.mcp_server = mcp_server
     return app

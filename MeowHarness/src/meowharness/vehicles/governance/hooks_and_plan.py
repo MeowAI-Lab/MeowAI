@@ -6,8 +6,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal
 
+from meowcore.tombstone_store import SqliteTombstoneRecordStore
 from pydantic import BaseModel, ConfigDict
 
 from meowharness.domain.errors import HookBlockedError, PolicyDeniedError
@@ -67,13 +69,29 @@ class RegisteredHook:
 
 
 class HookEngine:
-    """Deterministic 10-event Hook runtime with exit-2 hard block, fail-closed timeout & once tombstones."""
+    """Deterministic 10-event Hook runtime with exit-2 hard block, fail-closed timeout & durable tombstones."""
 
-    def __init__(self, *, stop_hook_block_cap: int = 3) -> None:
+    def __init__(
+        self,
+        *,
+        stop_hook_block_cap: int = 3,
+        sqlite_path: str | Path | None = None,
+        backing_store: SqliteTombstoneRecordStore | None = None,
+    ) -> None:
         self._hooks: list[RegisteredHook] = []
         self.stop_hook_block_cap = stop_hook_block_cap
         self._post_tool_tombstones: set[str] = set()
+        self._owns_store = backing_store is None and sqlite_path is not None
+        self._store: SqliteTombstoneRecordStore | None = (
+            backing_store
+            if backing_store is not None
+            else (SqliteTombstoneRecordStore(sqlite_path) if sqlite_path is not None else None)
+        )
         self.stop_blocks_count: int = 0
+
+    def close(self) -> None:
+        if self._owns_store and self._store is not None:
+            self._store.close()
 
     def register(
         self,
@@ -106,6 +124,15 @@ class HookEngine:
         if event == HookEvent.POST_TOOL_USE and dedup_call_id:
             if dedup_call_id in self._post_tool_tombstones:
                 return []
+            if self._store is not None:
+                newly_marked = await asyncio.to_thread(
+                    self._store.mark_dedup_once,
+                    namespace="post_tool_use",
+                    marker_id=dedup_call_id,
+                )
+                if not newly_marked:
+                    self._post_tool_tombstones.add(dedup_call_id)
+                    return []
             self._post_tool_tombstones.add(dedup_call_id)
 
         outcomes: list[HookOutcome] = []

@@ -54,14 +54,23 @@ DEV_ENVIRONMENTS: frozenset[str] = frozenset(
 )
 
 _WEAK_SECRET_TOKEN_RE = re.compile(
-    r"(?:^|[-_.:/\s])(dev|placeholder|changeme|change[-_]in[-_]prod|dummy|insecure)(?:$|[-_.:/\s])",
+    r"(?:^|[-_.:/\s])("
+    r"dev|placeholder|changeme|change[-_]in[-_]prod|replace[-_]?with|"
+    r"example|your[-_](?:secret|key|token|password)|dummy|insecure"
+    r")(?:$|[-_.:/\s])",
     re.IGNORECASE,
 )
+
+_ANGLE_PLACEHOLDER_RE = re.compile(r"<[^>\s]{2,}>")
 
 _KNOWN_WEAK_DEFAULTS: frozenset[str] = frozenset(
     {
         "meowcore-dev-hmac-secret-must-be-32bytes-minimum!",
         "meowconsole-dev-hmac-secret-change-in-prod",
+        "replace-with-32-byte-random-hmac-secret-in-prod!!",
+        "replace-with-32-byte-random-session-secret-in-prod!!",
+        "meowai-dev-password",
+        "meowai-minio-secret",
         "meowvoice-dev-token",
         "meowhub-dev-admin-token",
         "meowhub-dev-scim-token",
@@ -70,6 +79,48 @@ _KNOWN_WEAK_DEFAULTS: frozenset[str] = frozenset(
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     }
 )
+
+
+def _is_low_entropy_secret(cleaned: str) -> bool:
+    """Reject trivially low-entropy secrets (e.g. 'a'*40, 'ab'*20, short repeating patterns)."""
+    if len(set(cleaned)) < 8:
+        return True
+    n = len(cleaned)
+    for period in range(1, min(9, (n // 3) + 1)):
+        repeated = (cleaned[:period] * ((n // period) + 1))[:n]
+        if cleaned == repeated:
+            return True
+    return False
+
+
+def assert_single_worker_for_sqlite(
+    *,
+    database_url: str | None = None,
+    sqlite_path: str | None = None,
+    workers: int | None = None,
+) -> None:
+    """Fail-Closed startup guard preventing multi-worker SQLite lock/write corruption (Wave A-04)."""
+    if database_url and database_url.strip():
+        return
+    if sqlite_path is not None and str(sqlite_path).strip() == ":memory:":
+        return
+    detected = workers
+    if detected is None:
+        raw = (
+            os.environ.get("WEB_CONCURRENCY")
+            or os.environ.get("UVICORN_WORKERS")
+            or os.environ.get("GUNICORN_WORKERS")
+            or "1"
+        ).strip()
+        try:
+            detected = int(raw)
+        except ValueError:
+            detected = 1
+    if detected > 1:
+        raise ValueError(
+            f"FAIL_CLOSED_SQLITE_MULTI_WORKER: detected {detected} workers without DATABASE_URL. "
+            "SQLite WAL is single-process only; configure PostgreSQL DATABASE_URL or set workers=1."
+        )
 
 
 def is_dev_environment(environment: str) -> bool:
@@ -93,9 +144,17 @@ def validate_production_secret(
             f"FAIL_CLOSED_SECRET_VIOLATION: {field_name} must be >= {min_length} chars in '{environment}'"
         )
     lowered = cleaned.lower()
-    if lowered in _KNOWN_WEAK_DEFAULTS or _WEAK_SECRET_TOKEN_RE.search(cleaned):
+    if (
+        lowered in _KNOWN_WEAK_DEFAULTS
+        or _WEAK_SECRET_TOKEN_RE.search(cleaned)
+        or _ANGLE_PLACEHOLDER_RE.search(cleaned)
+    ):
         raise ValueError(
             f"FAIL_CLOSED_SECRET_VIOLATION: dev/placeholder {field_name} forbidden in '{environment}'"
+        )
+    if _is_low_entropy_secret(cleaned):
+        raise ValueError(
+            f"FAIL_CLOSED_SECRET_VIOLATION: low-entropy {field_name} forbidden in '{environment}'"
         )
 
 

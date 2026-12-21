@@ -66,9 +66,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         import uvicorn
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowvoice.api.app import create_app
 
+        configure_runtime_logging("MeowVoice", stream=sys.stderr)
         app = create_app()
         uvicorn.run(
             app,
@@ -78,8 +80,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "mcp":
+        from meowcore.http_ops import configure_runtime_logging
+
         from meowvoice.api.mcp_server import build_mcp_server
 
+        configure_runtime_logging("MeowVoice", stream=sys.stderr, force=True)
         server = build_mcp_server()
         server.run()
         return 0

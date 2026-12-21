@@ -1,19 +1,23 @@
-"""Runnable Optional Module #2B: Vectorless Hierarchical PageIndex Tree Retriever.
+"""Runnable Optional Module #2B (Wave 4 P7): Vectorless Hierarchical PageIndex Tree Retriever.
 
 Inspired by VectifyAI/PageIndex:
-- Builds a hierarchical ATX heading tree per document (`Root -> H1 -> H2 -> H3`)
+- Builds a true multi-level nested heading tree per document (`Root -> H1 -> H2 -> H3`)
   without requiring any vector embeddings.
-- Traverses the tree top-down using structural heading & leaf relevance scoring
-  under strict tenant & ACL Pre-Filtering, ideal for structured specs, SOPs, and policies.
+- Supports beam-width pruning (`beam_width`) AND an optional async `llm_branch_selector`
+  callback for reasoning-guided tree navigation under strict tenant & ACL Pre-Filtering.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from meowrag.domain.context import RequestContext
 from meowrag.domain.models import Chunk, Document, RetrievedEvidence
 from meowrag.gateway.mock_provider import _tokenize_cjk_and_words
+
+LLMBranchSelector = Callable[[str, list[dict[str, str]]], Awaitable[list[str]]]
 
 
 @dataclass
@@ -24,16 +28,24 @@ class TreeNode:
     tenant_id: str
     doc_id: str
     acl_roles: frozenset[str]
+    depth: int = 0
     chunk: Chunk | None = None
     children: list[TreeNode] = field(default_factory=list)
 
 
 class PageIndexTreeRetriever:
-    """Vectorless hierarchical document tree retriever (`GraphOrTreeRetrieverProtocol`)."""
+    """Vectorless multi-level hierarchical document tree retriever (`GraphOrTreeRetrieverProtocol`)."""
 
-    def __init__(self, *, engine_name: str = "page_index_tree") -> None:
+    def __init__(
+        self,
+        *,
+        engine_name: str = "page_index_tree",
+        beam_width: int = 4,
+        llm_branch_selector: LLMBranchSelector | None = None,
+    ) -> None:
         self.engine_name = engine_name
-        # Keyed by (tenant_id, doc_id) -> root TreeNode
+        self._beam_width = max(1, beam_width)
+        self._llm_branch_selector = llm_branch_selector
         self._roots: dict[tuple[str, str], TreeNode] = {}
 
     async def index_document(
@@ -52,22 +64,39 @@ class PageIndexTreeRetriever:
             tenant_id=doc.tenant_id,
             doc_id=doc.doc_id,
             acl_roles=doc.acl_roles,
+            depth=0,
         )
-        section_nodes: dict[str, TreeNode] = {}
+        # Build true multi-level nested tree along " › " heading path segments
+        node_index: dict[str, TreeNode] = {doc.title: root}
+        counter = 0
+
         for ch in chunks:
-            sec_key = ch.section_path or doc.title
-            branch = section_nodes.get(sec_key)
-            if branch is None:
-                branch = TreeNode(
-                    node_id=f"sec::{doc.doc_id}::{len(section_nodes) + 1}",
-                    title=sec_key.split(" › ")[-1],
-                    section_path=sec_key,
-                    tenant_id=doc.tenant_id,
-                    doc_id=doc.doc_id,
-                    acl_roles=ch.acl_roles,
-                )
-                section_nodes[sec_key] = branch
-                root.children.append(branch)
+            raw_path = ch.section_path or doc.title
+            segments = [s.strip() for s in raw_path.split(" › ") if s.strip()] or [doc.title]
+            parent = root
+            acc_parts: list[str] = []
+            for depth_idx, seg in enumerate(segments, start=1):
+                acc_parts.append(seg)
+                key = " › ".join(acc_parts)
+                if key == doc.title and depth_idx == 1:
+                    parent = root
+                    continue
+                existing = node_index.get(key)
+                if existing is None:
+                    counter += 1
+                    existing = TreeNode(
+                        node_id=f"sec::{doc.doc_id}::{counter}",
+                        title=seg,
+                        section_path=key,
+                        tenant_id=doc.tenant_id,
+                        doc_id=doc.doc_id,
+                        acl_roles=ch.acl_roles,
+                        depth=depth_idx,
+                    )
+                    node_index[key] = existing
+                    parent.children.append(existing)
+                parent = existing
+
             leaf = TreeNode(
                 node_id=ch.chunk_id,
                 title=ch.title,
@@ -75,11 +104,44 @@ class PageIndexTreeRetriever:
                 tenant_id=ch.tenant_id,
                 doc_id=ch.doc_id,
                 acl_roles=ch.acl_roles,
+                depth=parent.depth + 1,
                 chunk=ch,
             )
-            branch.children.append(leaf)
+            parent.children.append(leaf)
 
         self._roots[(doc.tenant_id, doc.doc_id)] = root
+
+    def dump_tree_outline(self, ctx: RequestContext, doc_id: str) -> dict[str, Any] | None:
+        """Return JSON-serializable outline tree for an authorized document."""
+        root = self._roots.get((ctx.tenant_id, doc_id))
+        if root is None or not ctx.can_access_roles(root.acl_roles):
+            return None
+
+        def _serialize(node: TreeNode) -> dict[str, Any]:
+            return {
+                "node_id": node.node_id,
+                "title": node.title,
+                "depth": node.depth,
+                "is_leaf": node.chunk is not None,
+                "children": [
+                    _serialize(child)
+                    for child in node.children
+                    if ctx.can_access_roles(child.acl_roles)
+                ],
+            }
+
+        return _serialize(root)
+
+    def _collect_leaves(self, node: TreeNode, ctx: RequestContext) -> list[TreeNode]:
+        out: list[TreeNode] = []
+        for child in node.children:
+            if not ctx.can_access_roles(child.acl_roles):
+                continue
+            if child.chunk is not None:
+                out.append(child)
+            else:
+                out.extend(self._collect_leaves(child, ctx))
+        return out
 
     async def retrieve(
         self,
@@ -88,40 +150,70 @@ class PageIndexTreeRetriever:
         *,
         top_k: int = 6,
     ) -> list[RetrievedEvidence]:
-        """Vectorless top-down tree navigation with strict tenant & ACL Pre-Filtering."""
+        """Vectorless beam-pruned top-down tree navigation with optional LLM branch selection."""
         q_tokens = set(_tokenize_cjk_and_words(query))
         if not q_tokens:
             return []
 
         scored_leaves: list[RetrievedEvidence] = []
         for (tenant_id, _), root in self._roots.items():
-            # Strict tenant & ACL Pre-Filtering at root level before descending
             if tenant_id != ctx.tenant_id or not ctx.can_access_roles(root.acl_roles):
                 continue
 
             root_tokens = set(_tokenize_cjk_and_words(root.title))
             root_bonus = 0.20 * (len(q_tokens & root_tokens) / len(q_tokens))
 
-            for branch in root.children:
-                if not ctx.can_access_roles(branch.acl_roles):
-                    continue
-                branch_tokens = set(_tokenize_cjk_and_words(branch.section_path))
-                branch_score = 0.35 * (len(q_tokens & branch_tokens) / len(q_tokens))
+            # Collect top-level branches + direct leaves
+            branches = [c for c in root.children if c.chunk is None and ctx.can_access_roles(c.acl_roles)]
+            direct_leaves = [c for c in root.children if c.chunk is not None and ctx.can_access_roles(c.acl_roles)]
 
-                for leaf in branch.children:
-                    if leaf.chunk is None or not ctx.can_access_roles(leaf.acl_roles):
-                        continue
-                    leaf_tokens = set(_tokenize_cjk_and_words(leaf.chunk.content))
-                    leaf_overlap = len(q_tokens & leaf_tokens) / len(q_tokens)
-                    total = root_bonus + branch_score + 0.65 * leaf_overlap
-                    if total > 0.05:
-                        scored_leaves.append(
-                            RetrievedEvidence(
-                                chunk=leaf.chunk,
-                                score=round(min(1.0, total), 6),
-                                source_engine=self.engine_name,
-                            )
+            selected_branches: list[TreeNode]
+            if self._llm_branch_selector is not None and branches:
+                candidates = [
+                    {"node_id": b.node_id, "title": b.title, "section_path": b.section_path}
+                    for b in branches
+                ]
+                chosen_ids = set(await self._llm_branch_selector(query, candidates))
+                selected_branches = [b for b in branches if b.node_id in chosen_ids] or branches[: self._beam_width]
+            else:
+                ranked_branches = sorted(
+                    branches,
+                    key=lambda b: len(q_tokens & set(_tokenize_cjk_and_words(b.section_path)))
+                    + 0.25
+                    * sum(
+                        len(q_tokens & set(_tokenize_cjk_and_words(lv.chunk.content)))
+                        for lv in self._collect_leaves(b, ctx)
+                        if lv.chunk is not None
+                    ),
+                    reverse=True,
+                )
+                selected_branches = ranked_branches[: self._beam_width]
+
+            candidate_leaves: list[tuple[float, TreeNode]] = []
+            for lv in direct_leaves:
+                candidate_leaves.append((0.0, lv))
+            for br in selected_branches:
+                br_tokens = set(_tokenize_cjk_and_words(br.section_path))
+                br_score = 0.35 * (len(q_tokens & br_tokens) / len(q_tokens))
+                for lv in self._collect_leaves(br, ctx):
+                    lv_sec_tokens = set(_tokenize_cjk_and_words(lv.section_path))
+                    sec_score = max(br_score, 0.35 * (len(q_tokens & lv_sec_tokens) / len(q_tokens)))
+                    candidate_leaves.append((sec_score, lv))
+
+            for branch_score, leaf in candidate_leaves:
+                if leaf.chunk is None:
+                    continue
+                leaf_tokens = set(_tokenize_cjk_and_words(leaf.chunk.content))
+                leaf_overlap = len(q_tokens & leaf_tokens) / len(q_tokens)
+                total = root_bonus + branch_score + 0.65 * leaf_overlap
+                if total > 0.05:
+                    scored_leaves.append(
+                        RetrievedEvidence(
+                            chunk=leaf.chunk,
+                            score=round(min(1.0, total), 6),
+                            source_engine=self.engine_name,
                         )
+                    )
 
         scored_leaves.sort(key=lambda e: e.score, reverse=True)
         return scored_leaves[:top_k]

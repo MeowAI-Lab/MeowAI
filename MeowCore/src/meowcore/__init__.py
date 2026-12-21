@@ -5,9 +5,13 @@ from meowcore.adapters import (
     ChatToolCall,
     HttpRerankAdapter,
     ModelAdapterError,
+    NormalizedStopReason,
     OpenAICompatibleChatAdapter,
     OpenAICompatibleConfig,
     OpenAICompatibleEmbeddingAdapter,
+    ReasoningBlock,
+    format_assistant_message_with_reasoning,
+    normalize_finish_reason,
     resolve_llm_provider_mode,
 )
 from meowcore.billing import (
@@ -28,10 +32,19 @@ from meowcore.billing import (
     TenantResourceUsage,
     UnpricedModelError,
 )
+from meowcore.billing_store import SqliteTeamFinOpsStore
+from meowcore.compaction import (
+    StructuredCompactionSummary,
+    build_structured_compaction_summary,
+    estimate_messages_tokens_cjk,
+    extract_artifact_paths,
+    extract_exact_identifiers,
+)
 from meowcore.config_base import (
     DEFAULT_LOCAL_HOSTS,
     DEV_ENVIRONMENTS,
     MeowBaseSettings,
+    assert_single_worker_for_sqlite,
     is_dev_environment,
     resolve_allowed_hosts,
     validate_production_secret,
@@ -53,6 +66,15 @@ from meowcore.crypto import (
     verify_approval_hmac_array,
     verify_dual_authority_receipt,
     verify_hmac_ui_challenge,
+)
+from meowcore.eval_runner import (
+    EvalTrialOutcome,
+    GoldenEvalCase,
+    GoldenEvalCaseSummary,
+    GoldenEvalReport,
+    GoldenEvalRunner,
+    grade_golden_output,
+    load_golden_cases_jsonl,
 )
 from meowcore.evaluation import (
     VerifierProbeSuiteResult,
@@ -77,6 +99,22 @@ from meowcore.governance import (
     more_restrictive,
     normalize_kill_switch_level,
 )
+from meowcore.http_ops import (
+    DEFAULT_EXEMPT_OPS_PATHS,
+    PROMETHEUS_CONTENT_TYPE,
+    MCPBearerAuthMiddleware,
+    MeowMetricsRegistry,
+    RedactingJsonLogFormatter,
+    TenantRateLimitAndMetricsMiddleware,
+    TenantRateLimiter,
+    configure_runtime_logging,
+    extract_rate_limit_tenant,
+    install_standard_http_governance,
+    make_tenant_rate_limit_dependency,
+    mount_metrics_route,
+    normalize_route_bucket,
+    redact_log_text,
+)
 from meowcore.llm_gateway import RoutedModelPlan, UnifiedModelRouter
 from meowcore.observability import (
     AuditRecord,
@@ -87,6 +125,11 @@ from meowcore.observability import (
     SpanStatus,
     TraceStateSnapshot,
     sanitize_audit_text,
+)
+from meowcore.otel_exporter import (
+    OtlpHttpSpanExporter,
+    build_native_otel_tracer_provider,
+    parse_otlp_headers,
 )
 from meowcore.protocol import (
     BearerAuthError,
@@ -99,6 +142,14 @@ from meowcore.protocol import (
     mount_standard_ops_routes,
     parse_org_and_trace_headers,
     verify_signed_bearer_token,
+)
+from meowcore.schema_version import (
+    POSTGRES_SCHEMA_VERSION_DDL,
+    SQLITE_SCHEMA_VERSION_DDL,
+    SchemaVersionInfo,
+    SchemaVersionMismatchError,
+    ensure_postgres_schema_version,
+    ensure_sqlite_schema_version,
 )
 from meowcore.security import (
     PII_PATTERNS,
@@ -123,6 +174,23 @@ from meowcore.security import (
     unwrap_embedded_ipv4s,
     validate_url_ssrf,
 )
+from meowcore.text_search import (
+    build_cjk_search_tokens,
+    build_fts5_match_expr,
+    estimate_cjk_aware_tokens,
+    extract_cjk_query_tokens,
+)
+from meowcore.tombstone_store import (
+    SqliteTombstoneRecordStore,
+    StoredRecordRow,
+    contains_plaintext_credential,
+)
+from meowcore.tool_validation import (
+    ToolArgumentValidator,
+    ToolArgValidationResult,
+    has_unterminated_json_string,
+    repair_tool_json_bounded,
+)
 
 __version__ = "0.1.0"
 
@@ -131,6 +199,7 @@ __all__ = [
     "DEFAULT_LOCAL_HOSTS",
     "DEV_ENVIRONMENTS",
     "MeowBaseSettings",
+    "assert_single_worker_for_sqlite",
     "is_dev_environment",
     "resolve_allowed_hosts",
     "validate_production_secret",
@@ -186,6 +255,7 @@ __all__ = [
     "QuotaReservation",
     "LedgerEntry",
     "TeamFinOpsLedger",
+    "SqliteTeamFinOpsStore",
     "RateLimitVerdict",
     "AtomicBoundedRateLimiter",
     "TenantResourceUsage",
@@ -199,6 +269,9 @@ __all__ = [
     "AuditRecord",
     "DualTrackAuditTrail",
     "sanitize_audit_text",
+    "OtlpHttpSpanExporter",
+    "parse_otlp_headers",
+    "build_native_otel_tracer_provider",
     # Governance
     "StandardKillSwitchLevel",
     "ApprovalStatus",
@@ -224,11 +297,30 @@ __all__ = [
     "format_agui_sse",
     "parse_org_and_trace_headers",
     "mount_standard_ops_routes",
+    # HTTP Ops, Rate Limiting, Structured Logging & Metrics
+    "PROMETHEUS_CONTENT_TYPE",
+    "DEFAULT_EXEMPT_OPS_PATHS",
+    "MCPBearerAuthMiddleware",
+    "MeowMetricsRegistry",
+    "RedactingJsonLogFormatter",
+    "configure_runtime_logging",
+    "redact_log_text",
+    "normalize_route_bucket",
+    "extract_rate_limit_tenant",
+    "TenantRateLimiter",
+    "make_tenant_rate_limit_dependency",
+    "TenantRateLimitAndMetricsMiddleware",
+    "mount_metrics_route",
+    "install_standard_http_governance",
     # LLM Gateway
     "RoutedModelPlan",
     "UnifiedModelRouter",
-    # OpenAI-Compatible HTTP Adapters
+    # OpenAI-Compatible HTTP Adapters & Tool Validation
     "ModelAdapterError",
+    "NormalizedStopReason",
+    "ReasoningBlock",
+    "normalize_finish_reason",
+    "format_assistant_message_with_reasoning",
     "OpenAICompatibleConfig",
     "resolve_llm_provider_mode",
     "ChatToolCall",
@@ -236,7 +328,37 @@ __all__ = [
     "OpenAICompatibleChatAdapter",
     "OpenAICompatibleEmbeddingAdapter",
     "HttpRerankAdapter",
+    "ToolArgValidationResult",
+    "ToolArgumentValidator",
+    "has_unterminated_json_string",
+    "repair_tool_json_bounded",
+    # Text Search & Persistence Primitives
+    "build_cjk_search_tokens",
+    "extract_cjk_query_tokens",
+    "build_fts5_match_expr",
+    "estimate_cjk_aware_tokens",
+    "StructuredCompactionSummary",
+    "build_structured_compaction_summary",
+    "estimate_messages_tokens_cjk",
+    "extract_exact_identifiers",
+    "extract_artifact_paths",
+    "SQLITE_SCHEMA_VERSION_DDL",
+    "POSTGRES_SCHEMA_VERSION_DDL",
+    "SchemaVersionInfo",
+    "SchemaVersionMismatchError",
+    "ensure_sqlite_schema_version",
+    "ensure_postgres_schema_version",
+    "StoredRecordRow",
+    "SqliteTombstoneRecordStore",
+    "contains_plaintext_credential",
     # Evaluation
+    "GoldenEvalCase",
+    "EvalTrialOutcome",
+    "GoldenEvalCaseSummary",
+    "GoldenEvalReport",
+    "GoldenEvalRunner",
+    "load_golden_cases_jsonl",
+    "grade_golden_output",
     "exact_pass_at_k",
     "exact_pass_hat_k",
     "bernoulli_pass_pow_k",

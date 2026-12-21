@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildNormalizedApprovalResumeRequest } from "@/server/adapters/backend-adapters";
 import {
   buildBackendAuthHeaders,
   createSignedSessionToken,
@@ -315,5 +316,101 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
     expect(ragHeaders.Authorization).not.toBe(wikiHeaders.Authorization); // Independent aud JWTs!
     expect(ragHeaders.traceparent).toContain("4bf92f3577b34da6a3ce929d0e0e4736");
     expect(gateHeaders["X-Audience"]).toBe("meowgate");
+  });
+
+  it("supports 4th HITL decision `respond` skipping tool execution without ever coercing to approved (C-06)", () => {
+    const reg = PinnedKeyRegistry.createDefaultDevRegistry();
+    const plane = new ApprovalControlPlane(reg, "test-hmac-secret-32-bytes-minimum");
+    const baseOps = {
+      killSwitchLevel: "normal" as const,
+      sheddedTools: new Set<string>(),
+      activePolicyVersion: "policy-v1",
+    };
+    const ticket = plane.createTicket({
+      runId: "run_resp_1",
+      sessionId: "sess_resp_1",
+      backend: "meowflow",
+      tenantId: "tenant_default",
+      requesterId: "eng_lin",
+      actionType: "write_config",
+      toolName: "apply_prod_config",
+      targetResourceId: "cfg:1",
+      riskTier: "L2_HIGH_RISK_WRITE",
+      rawSummary: "Update production threshold",
+      blastRadiusSummary: "1 config entry",
+      rawProposedArgs: { threshold: 90 },
+      editableFields: ["threshold"],
+      expectedVersion: 1,
+      policyVersion: "policy-v1",
+    });
+
+    // Empty responseText MUST fail closed with 400 HUMAN_RESPONSE_REQUIRED
+    const emptyRes = plane.resumeApproval({
+      request: {
+        ticketId: ticket.ticketId,
+        decision: "respond",
+        hmacChallenge: ticket.hmacChallenge,
+        responseText: "   ",
+        reason: "",
+      },
+      approver: { tenantId: "tenant_default", userId: "dir_chen", roles: ["approver"] },
+      ops: baseOps,
+    });
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.code).toBe("HUMAN_RESPONSE_REQUIRED");
+
+    // Non-empty responseText transitions ticket to RESPONDED_BY_HUMAN with toolExecuted=false
+    const okRes = plane.resumeApproval({
+      request: {
+        ticketId: ticket.ticketId,
+        decision: "respond",
+        hmacChallenge: ticket.hmacChallenge,
+        responseText: "Handled out-of-band; skip automated tool call.",
+        reason: "",
+      },
+      approver: { tenantId: "tenant_default", userId: "dir_chen", roles: ["approver"] },
+      ops: baseOps,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.ticket.status).toBe("RESPONDED_BY_HUMAN");
+    expect(okRes.executionOutcome).toMatchObject({
+      responded: true,
+      toolExecuted: false,
+      responseText: "Handled out-of-band; skip automated tool call.",
+    });
+
+    // Dispatch adapter maps `respond` faithfully to MeowFlow/MeowHarness & fails closed to `rejected` on binary backends!
+    const flowReq = buildNormalizedApprovalResumeRequest({
+      backend: "meowflow",
+      remoteRunId: "run_1",
+      ticketId: ticket.ticketId,
+      decision: "respond",
+      hmacChallenge: ticket.hmacChallenge,
+      reason: "",
+      responseText: "Human direct reply",
+    });
+    expect(flowReq?.body).toMatchObject({ decision: "respond", response_text: "Human direct reply" });
+
+    const harnessReq = buildNormalizedApprovalResumeRequest({
+      backend: "meowharness",
+      remoteRunId: "run_2",
+      ticketId: ticket.ticketId,
+      decision: "respond",
+      hmacChallenge: ticket.hmacChallenge,
+      reason: "",
+      responseText: "Human direct reply",
+    });
+    expect(harnessReq?.body).toMatchObject({ decision: "respond", response_text: "Human direct reply" });
+
+    const voiceReq = buildNormalizedApprovalResumeRequest({
+      backend: "meowvoice",
+      remoteRunId: "sess_1",
+      ticketId: ticket.ticketId,
+      decision: "respond",
+      hmacChallenge: ticket.hmacChallenge,
+      reason: "",
+      responseText: "Human direct reply",
+    });
+    expect(voiceReq?.body.decision).toBe("rejected");
   });
 });

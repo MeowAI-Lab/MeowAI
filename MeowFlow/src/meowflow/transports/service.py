@@ -157,9 +157,15 @@ class MeowFlowService:
         self._runs: dict[str, RunStateRecord] = {}
         self._run_events: dict[str, list[RunEvent]] = {}
         self._a2a_tasks: dict[str, A2ATaskRecord] = {}
+        self._chat_adapter: OpenAICompatibleChatAdapter | None = None
         if self._sqlite_path is not None:
             self._init_sqlite(self._sqlite_path)
         self._workflow_graph: CompiledGraph = workflow_graph or self._build_reference_workflow_graph()
+
+    async def aclose(self) -> None:
+        if self._chat_adapter is not None:
+            await self._chat_adapter.aclose()
+            self._chat_adapter = None
 
     def _init_sqlite(self, db_path: str) -> None:
         if db_path != ":memory:":
@@ -273,6 +279,7 @@ class MeowFlowService:
                 LastValue("tenant_id", "tenant_default"),
                 LastValue("requires_approval", False),
                 LastValue("approval_decision", "auto"),
+                LastValue("human_response", ""),
                 LastValue("answer", ""),
                 Topic("trace", accumulate=True),
             ]
@@ -305,8 +312,10 @@ class MeowFlowService:
                     payload=payload,
                 )
             decision = str(ctx.resume_command.decision.value)
+            human_resp = str(ctx.resume_command.response_text or ctx.resume_command.reason or "")
             return {
                 "approval_decision": decision,
+                "human_response": human_resp,
                 "trace": [f"approval_gate:{decision}"],
             }
 
@@ -319,9 +328,16 @@ class MeowFlowService:
                     "answer": f"Workflow execution halted: approval rejected for tenant '{tenant}'.",
                     "trace": ["execute:rejected"],
                 }
+            if decision == "respond":
+                human_reply = str(state.get("human_response", "")).strip()
+                return {
+                    "answer": human_reply,
+                    "trace": ["execute:human_responded_skipped_tool"],
+                }
             if resolve_llm_provider_mode() == "openai_compat":
-                adapter = OpenAICompatibleChatAdapter(OpenAICompatibleConfig.from_env())
-                res = await adapter.complete(
+                if self._chat_adapter is None:
+                    self._chat_adapter = OpenAICompatibleChatAdapter(OpenAICompatibleConfig.from_env())
+                res = await self._chat_adapter.complete(
                     messages=[
                         {"role": "system", "content": "You are a concise enterprise workflow assistant."},
                         {"role": "user", "content": query},
@@ -517,8 +533,9 @@ class MeowFlowService:
         principal: Principal,
         run_id: str,
         ticket_id: str,
-        decision: Literal["approve", "approved", "reject", "rejected"],
+        decision: Literal["approve", "approved", "reject", "rejected", "respond"],
         reason: str = "",
+        response_text: str | None = None,
     ) -> RunStateRecord:
         self.control_plane.assert_model_allowed()
         rec = self._runs.get(run_id)
@@ -526,16 +543,25 @@ class MeowFlowService:
             raise KeyError(f"Run '{run_id}' not found")
         if rec.status != "interrupted" or rec.pending_interrupt is None:
             raise PolicyDeniedError(f"Run '{run_id}' has no pending interrupt", rule_id="NO_PENDING_INTERRUPT")
-        norm_decision = (
-            ApprovalDecisionType.APPROVE
-            if decision in ("approve", "approved")
-            else ApprovalDecisionType.REJECT
-        )
+        effective_response: str | None = None
+        if decision == "respond":
+            effective_response = (response_text or reason or "").strip()
+            if not effective_response:
+                raise PolicyDeniedError(
+                    "Decision 'respond' requires non-empty response_text.",
+                    rule_id="HUMAN_RESPONSE_REQUIRED",
+                )
+            norm_decision = ApprovalDecisionType.RESPOND
+        elif decision in ("approve", "approved"):
+            norm_decision = ApprovalDecisionType.APPROVE
+        else:
+            norm_decision = ApprovalDecisionType.REJECT
         resumed = await self._workflow_graph.aresume(
             ResumeCommand(
                 ticket_id=ticket_id,
                 decision=norm_decision,
                 approver_id=principal.user_id,
+                response_text=effective_response,
                 reason=reason,
             ),
             thread_id=run_id,

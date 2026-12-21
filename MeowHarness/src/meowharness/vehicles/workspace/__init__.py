@@ -14,6 +14,7 @@ from meowharness.vehicles.workspace.fs_and_repomap import (
 from meowharness.vehicles.workspace.sandbox_and_proxy import (
     MANDATORY_DOCKER_HARDENING_FLAGS,
     DnsPinningSsrfGuard,
+    DockerCliSandboxRunner,
     HardenedDockerSandboxBackend,
     InProcessPTCSandbox,
     LocalOSSandboxBackend,
@@ -24,11 +25,13 @@ from meowharness.vehicles.workspace.sandbox_and_proxy import (
     StandbyPrewarmPool,
     ZeroCredentialEgressProxy,
     build_minimal_sandbox_env,
+    build_sandbox_from_env,
     is_ip_blocked,
 )
 
 __all__ = [
     "DnsPinningSsrfGuard",
+    "DockerCliSandboxRunner",
     "HardenedDockerSandboxBackend",
     "InProcessPTCSandbox",
     "LocalOSSandboxBackend",
@@ -46,6 +49,7 @@ __all__ = [
     "ZeroCredentialEgressProxy",
     "assert_path_contained",
     "build_minimal_sandbox_env",
+    "build_sandbox_from_env",
     "is_ip_blocked",
     "is_protected_path",
 ]

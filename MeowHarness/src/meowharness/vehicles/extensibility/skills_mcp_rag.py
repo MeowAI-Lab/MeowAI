@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from meowcore.tombstone_store import (
+    SqliteTombstoneRecordStore,
+    StoredRecordRow,
+    contains_plaintext_credential,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.domain.errors import PolicyDeniedError, TerminalBusinessError, ToolResultEnvelope
@@ -328,12 +333,40 @@ class MemoryRecord(BaseModel):
 
 
 class DualTimelineMemoryStore:
-    def __init__(self, *, clock: ClockPort | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        clock: ClockPort | None = None,
+        sqlite_path: str | Path = ":memory:",
+        backing_store: SqliteTombstoneRecordStore | None = None,
+    ) -> None:
         self._clock = clock or SystemClock()
-        self._records: dict[str, MemoryRecord] = {}
-        self._tombstones: dict[tuple[str, str], set[str]] = {}
+        self._owns_store = backing_store is None
+        self._store = backing_store or SqliteTombstoneRecordStore(sqlite_path)
         self.conflicts: list[str] = []
         self.active_epoch = 1
+
+    def close(self) -> None:
+        if self._owns_store:
+            self._store.close()
+
+    @staticmethod
+    def _from_row(row: StoredRecordRow) -> MemoryRecord:
+        k: Literal["semantic", "episodic", "procedural"] = (
+            row.kind if row.kind in ("semantic", "episodic", "procedural") else "semantic"  # type: ignore[assignment]
+        )
+        return MemoryRecord(
+            memory_id=row.record_id,
+            tenant_id=row.tenant_id,
+            user_id=row.owner_id,
+            kind=k,
+            content=row.content,
+            content_hash=row.content_hash,
+            valid_at_utc=datetime.fromisoformat(row.valid_at_iso),
+            invalid_at_utc=datetime.fromisoformat(row.invalid_at_iso) if row.invalid_at_iso else None,
+            human_locked=row.human_locked,
+            epoch_id=row.epoch_id,
+        )
 
     def upsert(
         self,
@@ -344,13 +377,21 @@ class DualTimelineMemoryStore:
         human_locked: bool = False,
         by_human: bool = False,
     ) -> MemoryRecord | None:
+        if contains_plaintext_credential(content):
+            raise TerminalBusinessError(
+                "Plaintext credentials/secrets are forbidden in persistent memory.",
+                error_code="MEMORY_SECRET_FORBIDDEN",
+            )
         if not by_human and any(p in content.lower() for p in _EPHEMERAL_PHRASES):
             return None
         c_hash = sha256_hex(content.strip().lower())
         scope = (principal.tenant_id, principal.user_id)
-        if c_hash in self._tombstones.get(scope, set()):
+        if self._store.is_tombstoned(
+            tenant_id=principal.tenant_id, owner_id=principal.user_id, content_hash=c_hash
+        ):
             raise ErrPreviouslyForgotten(c_hash)
-        old = self._records.get(memory_id)
+        old_row = self._store.get_record(memory_id)
+        old = self._from_row(old_row) if old_row is not None else None
         if old is not None:
             if (old.tenant_id, old.user_id) != scope:
                 raise TerminalBusinessError("Cross-tenant memory write denied.", error_code="MEMORY_IDOR")
@@ -360,35 +401,49 @@ class DualTimelineMemoryStore:
             if not by_human and len(old.content) > 20 and len(content) < int(len(old.content) * 0.70):
                 self.conflicts.append(f"shrink_guard:{memory_id}")
                 return old
+        now = self._clock.now_utc()
         rec = MemoryRecord(
             memory_id=memory_id,
             tenant_id=principal.tenant_id,
             user_id=principal.user_id,
             content=content,
             content_hash=c_hash,
-            valid_at_utc=self._clock.now_utc(),
+            valid_at_utc=now,
             human_locked=human_locked or (old.human_locked if old else False),
             epoch_id=self.active_epoch,
         )
-        self._records[memory_id] = rec
+        self._store.put_record(
+            StoredRecordRow(
+                record_id=rec.memory_id,
+                tenant_id=rec.tenant_id,
+                owner_id=rec.user_id,
+                kind=rec.kind,
+                content=rec.content,
+                content_hash=rec.content_hash,
+                valid_at_iso=rec.valid_at_utc.isoformat(),
+                invalid_at_iso=rec.invalid_at_utc.isoformat() if rec.invalid_at_utc else None,
+                observed_at_iso=now.isoformat(),
+                human_locked=rec.human_locked,
+                confidence=0.9,
+                epoch_id=rec.epoch_id,
+                metadata={},
+            )
+        )
         return rec
 
     def forget(self, *, principal: Principal, memory_id: str) -> bool:
-        rec = self._records.get(memory_id)
-        scope = (principal.tenant_id, principal.user_id)
-        if rec is None or (rec.tenant_id, rec.user_id) != scope:
-            return False
-        self._tombstones.setdefault(scope, set()).add(rec.content_hash)
-        del self._records[memory_id]
-        return True
+        return self._store.delete_and_tombstone(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.user_id,
+            record_id=memory_id,
+        )
 
     def recall(self, *, principal: Principal) -> list[MemoryRecord]:
         now = self._clock.now_utc()
-        scope = (principal.tenant_id, principal.user_id)
+        rows = self._store.list_records(tenant_id=principal.tenant_id, owner_id=principal.user_id)
+        recs = [self._from_row(r) for r in rows]
         return [
             r
-            for r in self._records.values()
-            if (r.tenant_id, r.user_id) == scope
-            and r.valid_at_utc <= now
-            and (r.invalid_at_utc is None or r.invalid_at_utc > now)
+            for r in recs
+            if r.valid_at_utc <= now and (r.invalid_at_utc is None or r.invalid_at_utc > now)
         ]

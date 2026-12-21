@@ -9,9 +9,8 @@
 | 能力模块 | 当前状态 | 说明 |
 | --- | --- | --- |
 | 签名 Bearer 鉴权（拒绝伪造头）、Kill Switch 鉴权与 Fail-Closed 枚举、出站文件元数据剥离 | `Production-Ready` | 全量覆盖 HTTP 安全负向测试。 |
-| OpenAI-Compatible 路由/裁判传输层 + 永不耗尽的确定性本地路由器 | `Production-Ready` | 默认 `create_app()` 连续请求零 500，填 Key 秒切真实模型。 |
+| OpenAI-Compatible 路由/裁判传输层 + OpenAI / Anthropic / Gemini 真实 50% 折扣异步 Batch HTTP 适配器 | `Production-Ready` | 默认确定性零 500 本地模式；配置 `MEOWGATE_BATCH_PROVIDER_MODE=http` 与厂商 Key 秒切云端 50% Batch。 |
 | 磁盘 SQLite WAL 离线批处理持久化、WorkflowJournal/DLQ 与 0-LLM 合规引擎 | `Local-Reference` | 通过 `MEOWGATE_SQLITE_PATH` / `--sqlite-path` 支持重启后读取批处理状态与结果。 |
-| 云端 OpenAI / Anthropic / Gemini 50% 异步 Batch API 提交适配器 | `Extension-Hook` | 预留 `ProviderBatchProtocol`，按实际云厂商凭据启用。 |
 
 ## 六大无循环核心引擎（`src/meowgate/engines/`）
 

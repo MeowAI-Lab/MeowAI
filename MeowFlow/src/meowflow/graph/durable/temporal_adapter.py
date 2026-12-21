@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import importlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -270,3 +272,102 @@ class TemporalDurableRuntime:
 
     async def has_patch(self, *, thread_id: str, change_id: str) -> bool:
         return change_id in self._patches.get(thread_id, set())
+
+
+@dataclass(frozen=True, slots=True)
+class TemporalWorkerConfig:
+    """Production Temporal cluster connection & worker configuration."""
+
+    target_host: str = "127.0.0.1:7233"
+    namespace: str = "meowflow"
+    task_queue: str = "meowflow-workflows"
+    activity_policy: TemporalActivityPolicy = field(default_factory=TemporalActivityPolicy)
+
+
+class TemporalLiveRuntimeBridge:
+    """Wave 4 P11: Lazy-imported `temporalio` Client/Worker bridge (activate via `uv sync --extra temporal`)."""
+
+    def __init__(self, config: TemporalWorkerConfig | None = None) -> None:
+        self.config = config or TemporalWorkerConfig()
+        self._client: Any = None
+
+    @staticmethod
+    def _import_temporalio() -> tuple[Any, Any, Any]:
+        try:
+            client_mod = importlib.import_module("temporalio.client")
+            worker_mod = importlib.import_module("temporalio.worker")
+            common_mod = importlib.import_module("temporalio.common")
+        except ImportError as exc:
+            raise RuntimeError(
+                "temporalio is required for TemporalLiveRuntimeBridge. "
+                "Install via `uv sync --extra temporal` in MeowFlow."
+            ) from exc
+        return client_mod, worker_mod, common_mod
+
+    def build_activity_timeout_kwargs(self) -> dict[str, Any]:
+        """Return standard Temporal 3-level timeout kwargs for `workflow.execute_activity(...)`."""
+        p = self.config.activity_policy
+        return {
+            "start_to_close_timeout": timedelta(seconds=p.start_to_close_seconds),
+            "schedule_to_close_timeout": timedelta(seconds=p.schedule_to_close_seconds),
+            "heartbeat_timeout": timedelta(seconds=p.heartbeat_timeout_seconds),
+            "maximum_attempts": p.max_attempts,
+        }
+
+    async def connect(self) -> Any:
+        client_mod, _, _ = self._import_temporalio()
+        self._client = await client_mod.Client.connect(
+            self.config.target_host,
+            namespace=self.config.namespace,
+        )
+        return self._client
+
+    def build_worker(
+        self,
+        *,
+        workflows: Sequence[type[Any]],
+        activities: Sequence[Any],
+        client: Any | None = None,
+    ) -> Any:
+        _, worker_mod, _ = self._import_temporalio()
+        active_client = client if client is not None else self._client
+        if active_client is None:
+            raise RuntimeError("Temporal client is not connected. Call `await bridge.connect()` first.")
+        return worker_mod.Worker(
+            active_client,
+            task_queue=self.config.task_queue,
+            workflows=list(workflows),
+            activities=list(activities),
+        )
+
+    async def start_workflow(
+        self,
+        workflow: Any,
+        arg: Any,
+        *,
+        workflow_id: str,
+        client: Any | None = None,
+    ) -> Any:
+        active_client = client if client is not None else self._client
+        if active_client is None:
+            active_client = await self.connect()
+        return await active_client.start_workflow(
+            workflow,
+            arg,
+            id=workflow_id,
+            task_queue=self.config.task_queue,
+        )
+
+    async def signal_workflow(
+        self,
+        *,
+        workflow_id: str,
+        signal_name: str,
+        payload: dict[str, Any],
+        client: Any | None = None,
+    ) -> None:
+        active_client = client if client is not None else self._client
+        if active_client is None:
+            active_client = await self.connect()
+        handle = active_client.get_workflow_handle(workflow_id)
+        await handle.signal(signal_name, payload)

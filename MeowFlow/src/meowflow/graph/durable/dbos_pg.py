@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
+import json
 import struct
+from datetime import UTC, datetime
 from typing import Any
 
 from meowflow.domain.errors import WorkflowBlockedError
@@ -279,3 +282,163 @@ class DBOSPostgresRuntime:
 
     async def has_patch(self, *, thread_id: str, change_id: str) -> bool:
         return change_id in self._patches.get(thread_id, set())
+
+
+class PsycopgDbosStore:
+    """Wave 4 P11: Real PostgreSQL 16 DBOS durable store backed by `psycopg_pool.AsyncConnectionPool`.
+
+    Enforces transaction-scoped RLS (`app.current_tenant_id`), `pg_advisory_xact_lock`,
+    checkpoint persistence, and transactional outbox exact-once idempotency.
+    Activate with `uv sync --extra durable` and `DATABASE_URL=postgresql://...`.
+    """
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        tenant_id: str = "tenant_default",
+        pool_min_size: int = 2,
+        pool_max_size: int = 10,
+        pool: Any | None = None,
+    ) -> None:
+        self._dsn = dsn
+        self._tenant_id = tenant_id
+        self._pool_min_size = pool_min_size
+        self._pool_max_size = pool_max_size
+        self._pool: Any = pool
+
+    async def open(self) -> None:
+        if self._pool is not None:
+            return
+        try:
+            pool_mod: Any = importlib.import_module("psycopg_pool")
+        except ImportError as exc:
+            raise RuntimeError(
+                "psycopg[binary,pool] is required for PsycopgDbosStore. "
+                "Install via `uv sync --extra durable` in MeowFlow."
+            ) from exc
+        self._pool = pool_mod.AsyncConnectionPool(
+            conninfo=self._dsn,
+            min_size=self._pool_min_size,
+            max_size=self._pool_max_size,
+            open=False,
+        )
+        await self._pool.open()
+
+    async def close(self) -> None:
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+
+    def _require_pool(self) -> Any:
+        if self._pool is None:
+            raise RuntimeError("PsycopgDbosStore is not opened. Call `await store.open()` first.")
+        return self._pool
+
+    async def ensure_schema(self) -> None:
+        pool = self._require_pool()
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(DBOS_PG16_SCHEMA_SQL)
+
+    async def save_checkpoint_record(self, record: CheckpointRecord, *, tenant_id: str | None = None) -> None:
+        pool = self._require_pool()
+        tid = tenant_id or self._tenant_id
+        lock_key = pg_advisory_lock_key(record.thread_id)
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tid,))
+            await cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            await cur.execute(
+                """
+                INSERT INTO meowflow_checkpoints (
+                    tenant_id, thread_id, checkpoint_id, parent_checkpoint_id,
+                    step, state_json, next_nodes_json, topology_hash,
+                    pending_interrupt_json, generation, created_at_utc
+                ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s::jsonb, %s, %s)
+                ON CONFLICT (thread_id, checkpoint_id) DO UPDATE SET
+                    state_json = EXCLUDED.state_json,
+                    next_nodes_json = EXCLUDED.next_nodes_json,
+                    pending_interrupt_json = EXCLUDED.pending_interrupt_json,
+                    generation = EXCLUDED.generation
+                """,
+                (
+                    tid,
+                    record.thread_id,
+                    record.checkpoint_id,
+                    record.parent_checkpoint_id,
+                    record.step,
+                    json.dumps(record.state, ensure_ascii=False),
+                    json.dumps(list(record.next_nodes), ensure_ascii=False),
+                    record.topology_hash,
+                    json.dumps(record.pending_interrupt, ensure_ascii=False)
+                    if record.pending_interrupt is not None
+                    else None,
+                    record.generation,
+                    record.created_at_utc,
+                ),
+            )
+
+    async def load_latest_record(
+        self,
+        *,
+        thread_id: str,
+        tenant_id: str | None = None,
+    ) -> CheckpointRecord | None:
+        pool = self._require_pool()
+        tid = tenant_id or self._tenant_id
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tid,))
+            await cur.execute(
+                """
+                SELECT thread_id, checkpoint_id, parent_checkpoint_id, step,
+                       state_json, next_nodes_json, topology_hash,
+                       pending_interrupt_json, generation, created_at_utc
+                FROM meowflow_checkpoints
+                WHERE tenant_id = %s AND thread_id = %s
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (tid, thread_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            state_val = json.loads(row[4]) if isinstance(row[4], str) else row[4]
+            next_val = json.loads(row[5]) if isinstance(row[5], str) else row[5]
+            int_val = json.loads(row[7]) if isinstance(row[7], str) else row[7]
+            created = row[9] if isinstance(row[9], datetime) else datetime.now(UTC)
+            return CheckpointRecord(
+                thread_id=str(row[0]),
+                checkpoint_id=str(row[1]),
+                parent_checkpoint_id=str(row[2]) if row[2] is not None else None,
+                step=int(row[3]),
+                state=dict(state_val or {}),
+                next_nodes=tuple(next_val or ()),
+                topology_hash=str(row[6]),
+                pending_interrupt=dict(int_val) if int_val is not None else None,
+                generation=int(row[8]),
+                created_at_utc=created,
+            )
+
+    async def record_outbox_once(
+        self,
+        *,
+        idempotency_key: str,
+        action_digest: str,
+        result: dict[str, Any],
+        tenant_id: str | None = None,
+    ) -> bool:
+        """Transactional outbox exact-once commit (`ON CONFLICT DO NOTHING` returns False on replay)."""
+        pool = self._require_pool()
+        tid = tenant_id or self._tenant_id
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute("SELECT set_config('app.current_tenant_id', %s, true)", (tid,))
+            await cur.execute(
+                """
+                INSERT INTO meowflow_outbox_idempotency (
+                    tenant_id, idempotency_key, action_digest, result_json
+                ) VALUES (%s, %s, %s, %s::jsonb)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (tid, idempotency_key, action_digest, json.dumps(result, ensure_ascii=False)),
+            )
+            return bool(cur.rowcount)

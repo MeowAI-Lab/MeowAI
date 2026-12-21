@@ -12,8 +12,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
+
 from meowrag.domain.context import RequestContext
 from meowrag.domain.models import Chunk, Document, RetrievedEvidence
+from meowrag.transports.auth import issue_dev_jwt
 
 RemoteWikiSearchFn = Callable[[RequestContext, str, int], Awaitable[list[dict[str, Any]]]]
 RemoteWikiProposeFn = Callable[[RequestContext, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -27,20 +30,42 @@ class RemoteWikiHotBrainClient:
         *,
         wiki_base_url: str | None = None,
         service_token: str | None = None,  # Independent aud=meowwiki token (NEVER caller token!)
+        wiki_jwt_secret: str | None = None,
+        wiki_audience: str = "https://meowwiki.local/api",
         search_fn: RemoteWikiSearchFn | None = None,
         propose_fn: RemoteWikiProposeFn | None = None,
         engine_name: str = "remote_meowwiki_hot_brain",
         boost_multiplier: float = 1.15,
         timeout_seconds: float = 5.0,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = wiki_base_url.rstrip("/") if wiki_base_url else None
         self._service_token = service_token
+        self._wiki_jwt_secret = wiki_jwt_secret
+        self._wiki_audience = wiki_audience
         self._search_fn = search_fn
         self._propose_fn = propose_fn
         self.engine_name = engine_name
         self._boost = boost_multiplier
         self._timeout = timeout_seconds
+        self._transport = transport
         self.degraded_calls = 0
+
+    def _build_auth_headers(self, ctx: RequestContext) -> dict[str, str]:
+        """Mint an independent audience-bound JWT (`aud=meowwiki`) or use static service token (zero passthrough)."""
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if self._service_token:
+            headers["Authorization"] = f"Bearer {self._service_token}"
+        elif self._wiki_jwt_secret:
+            tok = issue_dev_jwt(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                acl_roles=sorted(ctx.acl_roles),
+                audience=self._wiki_audience,
+                secret=self._wiki_jwt_secret,
+            )
+            headers["Authorization"] = f"Bearer {tok}"
+        return headers
 
     async def index_document(
         self,
@@ -126,14 +151,14 @@ class RemoteWikiHotBrainClient:
         if self._propose_fn is not None:
             return await self._propose_fn(ctx, payload)
         if self._base_url is not None:
-            import httpx
-
-            headers: dict[str, str] = {"Accept": "application/json"}
-            if self._service_token:
-                headers["Authorization"] = f"Bearer {self._service_token}"
+            headers = self._build_auth_headers(ctx)
             if idempotency_key:
                 headers["X-Idempotency-Key"] = idempotency_key
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                transport=self._transport,
+                follow_redirects=False,
+            ) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/wiki/raw/sessions",
                     json={
@@ -155,12 +180,13 @@ class RemoteWikiHotBrainClient:
             return await self._search_fn(ctx, query, top_k)
         if self._base_url is None:
             return []
-        import httpx
 
-        headers: dict[str, str] = {"Accept": "application/json"}
-        if self._service_token:
-            headers["Authorization"] = f"Bearer {self._service_token}"
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        headers = self._build_auth_headers(ctx)
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            transport=self._transport,
+            follow_redirects=False,
+        ) as client:
             resp = await client.post(
                 f"{self._base_url}/v1/wiki/search",
                 json={"query": query, "top_k": top_k},
@@ -168,5 +194,7 @@ class RemoteWikiHotBrainClient:
             )
             resp.raise_for_status()
             data = resp.json()
-            hits = data.get("hits", [])
-            return [dict(h) for h in hits if isinstance(h, dict)]
+            hits = data.get("hits") if isinstance(data, dict) else None
+            if hits is None and isinstance(data, dict):
+                hits = data.get("results", [])
+            return [dict(h) for h in (hits or []) if isinstance(h, dict)]

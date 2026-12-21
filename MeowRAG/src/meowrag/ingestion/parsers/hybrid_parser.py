@@ -93,11 +93,55 @@ class HybridDocumentParser:
         if lower.endswith(".csv"):
             return _csv_to_markdown_table(payload.decode("utf-8", errors="replace")), meta
 
+        if lower.endswith(".docx"):
+            return self._parse_docx_bytes(payload, meta)
+
         if lower.endswith(".pdf"):
             return await self._parse_pdf_pages(payload, meta)
 
         # Fallback UTF-8 text decode
         return payload.decode("utf-8", errors="replace").strip(), meta
+
+    def _parse_docx_bytes(self, docx_bytes: bytes, meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        try:
+            import docx  # type: ignore[import-not-found]
+        except ImportError as exc:
+            if docx_bytes.startswith(b"PK\x03\x04"):
+                raise ValueError(
+                    "DOCX_PARSER_UNAVAILABLE: python-docx is required to parse binary .docx files. "
+                    "Install via `uv sync --extra pdf`."
+                ) from exc
+            meta["route"] = "docx_fallback_utf8_text"
+            return docx_bytes.decode("utf-8").strip(), meta
+
+        document = docx.Document(io.BytesIO(docx_bytes))
+        blocks: list[str] = []
+        for para in document.paragraphs:
+            txt = para.text.strip()
+            if not txt:
+                continue
+            style_name = str(getattr(para.style, "name", "") or "").lower()
+            if style_name.startswith("heading"):
+                digits = "".join(ch for ch in style_name if ch.isdigit())
+                level = max(1, min(6, int(digits))) if digits else 1
+                blocks.append(f"{'#' * level} {txt}")
+            else:
+                blocks.append(txt)
+        for tbl in document.tables:
+            rows = [[cell.text.strip().replace("\n", " ") for cell in row.cells] for row in tbl.rows]
+            if rows:
+                hdr = rows[0]
+                md_lines = [
+                    "| " + " | ".join(hdr) + " |",
+                    "| " + " | ".join("---" for _ in hdr) + " |",
+                ]
+                for r in rows[1:]:
+                    padded = r + [""] * max(0, len(hdr) - len(r))
+                    md_lines.append("| " + " | ".join(padded[: len(hdr)]) + " |")
+                blocks.append("\n".join(md_lines))
+        meta["route"] = "docx_python_docx"
+        meta["table_count"] = len(document.tables)
+        return "\n\n".join(blocks).strip(), meta
 
     async def _parse_pdf_pages(self, pdf_bytes: bytes, meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         try:
@@ -128,6 +172,31 @@ class HybridDocumentParser:
                 try:
                     page = doc[idx]
                     extracted = str(page.get_text("text")).strip()
+                    table_blocks: list[str] = []
+                    if hasattr(page, "find_tables"):
+                        try:
+                            finder = page.find_tables()
+                            for tbl in getattr(finder, "tables", []):
+                                raw_rows = tbl.extract() or []
+                                clean_rows = [
+                                    [str(cell or "").strip().replace("\n", " ") for cell in r]
+                                    for r in raw_rows
+                                    if any(str(cell or "").strip() for cell in r)
+                                ]
+                                if clean_rows:
+                                    hdr = clean_rows[0]
+                                    tlines = [
+                                        "| " + " | ".join(hdr) + " |",
+                                        "| " + " | ".join("---" for _ in hdr) + " |",
+                                    ]
+                                    for r in clean_rows[1:]:
+                                        padded = r + [""] * max(0, len(hdr) - len(r))
+                                        tlines.append("| " + " | ".join(padded[: len(hdr)]) + " |")
+                                    table_blocks.append("\n".join(tlines))
+                        except Exception:
+                            table_blocks = []
+                    if table_blocks:
+                        extracted = f"{extracted}\n\n" + "\n\n".join(table_blocks) if extracted else "\n\n".join(table_blocks)
                     if len(extracted) >= self._min_digital_chars:
                         digital_pages += 1
                         page_outputs.append(f"<!-- page:{page_no} -->\n{extracted}")

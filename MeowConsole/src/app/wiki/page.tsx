@@ -21,13 +21,14 @@ import {
 import type { WikiWorkbenchSnapshot } from "@/shared/protocol";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
+import { useTheme } from "@/components/ThemeProvider";
 
 type ViewTab = "page" | "graph" | "mindmap" | "timeline" | "cards" | "claims" | "tree";
 
 export default function WikiWorkbenchPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const { theme, toggleTheme } = useTheme();
   const [data, setData] = useState<WikiWorkbenchSnapshot | null>(null);
   const [activeSlug, setActiveSlug] = useState("");
   const [viewTab, setViewTab] = useState<ViewTab>("page");
@@ -85,7 +86,7 @@ export default function WikiWorkbenchPage() {
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
       />
 
       <main className="mx-auto max-w-6xl space-y-4 px-4 py-6">

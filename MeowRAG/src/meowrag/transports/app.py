@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from meowcore.http_ops import install_standard_http_governance
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -106,6 +107,7 @@ def create_app(
     allowed_origins: set[str] | None = None,
     require_mcp_auth: bool = True,
     stateless_mcp_http: bool = True,
+    rate_limit_rpm: int | None = None,
 ) -> FastAPI:
     """Create unified FastAPI + FastMCP ASGI app for pure Enterprise Agentic RAG.
 
@@ -165,4 +167,10 @@ def create_app(
     )
     app.include_router(rest_router)
     app.mount("/mcp", mcp_http_app)
+    install_standard_http_governance(
+        app,
+        service_name="MeowRAG",
+        max_requests_per_minute=rate_limit_rpm,
+        kill_switch_provider=lambda: "global_kill" if container.control_plane.kill_switch_active else "normal",
+    )
     return app

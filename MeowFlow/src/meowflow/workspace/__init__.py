@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from meowflow.workspace.backends import (
     MANDATORY_DOCKER_HARDENING_FLAGS,
+    DockerCliSandboxRunner,
     HardenedDockerSandboxBackend,
     InProcessPTCSandbox,
     LocalOSSandboxBackend,
@@ -12,6 +13,7 @@ from meowflow.workspace.backends import (
     PendingStartJournal,
     StandbyPrewarmPool,
     build_minimal_sandbox_env,
+    build_sandbox_from_env,
 )
 from meowflow.workspace.fs_local import (
     LocalWorkspaceFilesystem,
@@ -32,6 +34,7 @@ from meowflow.workspace.proxy import (
 
 __all__ = [
     "DnsPinningSsrfGuard",
+    "DockerCliSandboxRunner",
     "HardenedDockerSandboxBackend",
     "InProcessPTCSandbox",
     "LocalOSSandboxBackend",
@@ -50,6 +53,7 @@ __all__ = [
     "WorkspaceCheckpointer",
     "ZeroCredentialEgressProxy",
     "build_minimal_sandbox_env",
+    "build_sandbox_from_env",
     "is_ip_blocked",
     "scrub_cross_origin_redirect_headers",
 ]

@@ -66,17 +66,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         import uvicorn
+        from meowcore.config_base import assert_single_worker_for_sqlite
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowharness.surfaces import create_app
 
+        configure_runtime_logging("MeowHarness", level=logging.INFO, stream=sys.stderr)
         host = str(args.opt_host or args.pos_host or "127.0.0.1")
         port = int(args.opt_port if args.opt_port is not None else (args.pos_port if args.pos_port is not None else 8090))
         db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
+        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
         uvicorn.run(create_app(MeowHarnessService(sqlite_path=db_path)), host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
-        logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+        from meowcore.http_ops import configure_runtime_logging
+
+        configure_runtime_logging("MeowHarness", level=logging.INFO, stream=sys.stderr, force=True)
         from meowharness.surfaces import build_mcp_server
 
         db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"

@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from meowcore.config_base import resolve_allowed_hosts
+from meowcore.http_ops import MCPBearerAuthMiddleware, install_standard_http_governance
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from meowflow.transports.mcp_server import build_mcp_server
@@ -37,6 +38,7 @@ def create_app(
     service: MeowFlowService | None = None,
     *,
     allowed_hosts: frozenset[str] | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> FastAPI:
     svc = service or MeowFlowService()
     effective_hosts = (
@@ -50,6 +52,7 @@ def create_app(
         del app
         async with mcp_http_app.lifespan(mcp_http_app):
             yield
+        await svc.aclose()
 
     app = FastAPI(
         title="MeowFlow Orchestration + Harness Service",
@@ -57,6 +60,17 @@ def create_app(
         lifespan=_shared_lifespan,
     )
     app.add_middleware(DnsRebindingGuardMiddleware, allowed_hosts=effective_hosts)
+    app.add_middleware(
+        MCPBearerAuthMiddleware,
+        verifier=svc.oauth_config.verify_bearer,
+        require_auth=True,
+    )
     app.include_router(build_rest_router(svc))
     app.mount("/mcp", mcp_http_app)
+    install_standard_http_governance(
+        app,
+        service_name="MeowFlow",
+        max_requests_per_minute=rate_limit_rpm,
+        kill_switch_provider=lambda: svc.control_plane.level.value,
+    )
     return app

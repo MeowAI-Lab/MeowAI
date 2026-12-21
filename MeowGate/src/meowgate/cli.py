@@ -60,15 +60,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         import os
 
         import uvicorn
+        from meowcore.config_base import assert_single_worker_for_sqlite
+        from meowcore.http_ops import configure_runtime_logging
 
+        configure_runtime_logging("MeowGate", stream=sys.stderr)
         db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
+        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
         uvicorn.run(create_app(build_default_sidecar(sqlite_path=db_path)), host=args.host, port=args.port)
         return 0
 
     if args.cmd == "mcp-stdio":
         import os
 
+        from meowcore.http_ops import configure_runtime_logging
+
         # CRITICAL INVARIANT: zero stdout pollution in stdio mode!
+        configure_runtime_logging("MeowGate", stream=sys.stderr, force=True)
         print("Starting MeowGate Stateless MCP stdio server...", file=sys.stderr)
         db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
         mcp = create_stateless_mcp_server(build_default_sidecar(sqlite_path=db_path))

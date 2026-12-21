@@ -189,9 +189,10 @@ export function buildNormalizedApprovalResumeRequest(params: {
   readonly backend: string;
   readonly remoteRunId: string;
   readonly ticketId: string;
-  readonly decision: "approved" | "rejected";
+  readonly decision: "approved" | "rejected" | "respond";
   readonly hmacChallenge: string;
   readonly reason: string;
+  readonly responseText?: string;
   readonly expectedPlanHash?: string;
 }): { readonly backend: RealBackendKind; readonly url: string; readonly body: Record<string, unknown> } | null {
   const reg = getBackendRegistry();
@@ -203,16 +204,36 @@ export function buildNormalizedApprovalResumeRequest(params: {
         ticket_id: params.ticketId,
         decision: params.decision,
         reason: params.reason,
+        ...(params.decision === "respond"
+          ? { response_text: (params.responseText ?? params.reason).trim() }
+          : {}),
       },
     };
   }
+  if (params.backend === "meowharness") {
+    return {
+      backend: "meowharness",
+      url: `${reg.meowharness.baseUrl}/v1/runs/${params.remoteRunId}/resume`,
+      body: {
+        ticket_id: params.ticketId,
+        decision: params.decision,
+        reason: params.reason,
+        ...(params.decision === "respond"
+          ? { response_text: (params.responseText ?? params.reason).trim() }
+          : {}),
+      },
+    };
+  }
+  // Fail-closed for backends without native `respond`: NEVER coerce `respond` into `approved`!
+  const safeBinaryDecision: "approved" | "rejected" =
+    params.decision === "approved" ? "approved" : "rejected";
   if (params.backend === "meowvoice") {
     return {
       backend: "meowvoice",
       url: `${reg.meowvoice.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
-        decision: params.decision,
+        decision: safeBinaryDecision,
         hmac_challenge: params.hmacChallenge,
         expected_plan_hash: params.expectedPlanHash,
       },
@@ -224,7 +245,7 @@ export function buildNormalizedApprovalResumeRequest(params: {
       url: `${reg.meowhub.baseUrl}/v1/sessions/${params.remoteRunId}/approve`,
       body: {
         ticket_id: params.ticketId,
-        decision: params.decision,
+        decision: safeBinaryDecision,
         hmac_signature: params.hmacChallenge,
       },
     };

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any, Literal
+
+from meowcore.tool_validation import ToolArgumentValidator
 
 from meowflow.domain.errors import ErrorClass, MeowFlowError, ToolResultEnvelope
 from meowflow.domain.models import Message, ModelResponse, ToolResult
@@ -304,7 +307,25 @@ class CapabilityBus:
         terminal_exec: ToolCallNext,
     ) -> ToolResult:
         """Single mandatory spine: EVERY tool / PTC / subagent / skill / GUI call MUST pass here."""
-        req = tool_req
+        # Wave A-05: Strict server-side argument validation BEFORE permission/HITL or execution
+        schema = tool_req.spec.input_schema
+        enforce_schema = schema if (schema.get("properties") or schema.get("required")) else None
+        val = ToolArgumentValidator.validate(enforce_schema, tool_req.call.arguments)
+        if not val.ok:
+            return ToolResult(
+                call_id=tool_req.call.call_id,
+                tool_name=tool_req.call.name,
+                envelope=ToolResultEnvelope.failure(
+                    error_code=val.error_code or "INVALID_ARGUMENTS",
+                    hint=val.hint or "Fix tool arguments to match the declared JSON Schema.",
+                ),
+                is_error=True,
+            )
+        req = (
+            replace(tool_req, call=tool_req.call.model_copy(update={"arguments": val.arguments}))
+            if val.arguments != tool_req.call.arguments
+            else tool_req
+        )
         for cap in self._capabilities:
             req = await self._run_with_timeout(
                 cap=cap,

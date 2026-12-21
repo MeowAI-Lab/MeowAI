@@ -251,6 +251,7 @@ class QueryRequest(BaseModel):
     mode: Literal["auto", "fast", "deep"] = Field(default="auto")
     top_k: int = Field(default=6, ge=1, le=20)
     category_filter: str | None = Field(default=None)
+    metadata_filter: dict[str, Any] | None = Field(default=None)
 
 
 class QueryResponse(BaseModel):
@@ -266,3 +267,4 @@ class QueryResponse(BaseModel):
     cost_usd_exact: str = Field(default="0")
     evidence_count: int = Field(default=0, ge=0)
     events: list[RunEvent] = Field(default_factory=list)
+    retrieval_ledger: dict[str, Any] = Field(default_factory=dict)

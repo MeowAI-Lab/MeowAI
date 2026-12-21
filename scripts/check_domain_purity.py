@@ -34,7 +34,6 @@ FORBIDDEN_TERMS = (
     # Vertical lighting domain
     "meowlux",
     "\u5149\u55b5",
-    "dali",
     "\u706f\u5177",
     "\u7167\u660e",
     "\u9762\u677f\u706f",
@@ -95,7 +94,10 @@ FORBIDDEN_TERMS = (
     "16V\u00b12V",
 )
 
-PATTERN = re.compile("|".join(re.escape(t) for t in FORBIDDEN_TERMS), re.IGNORECASE)
+PATTERN = re.compile(
+    "|".join([*(re.escape(t) for t in FORBIDDEN_TERMS), r"(?<![a-zA-Z])dali(?![a-zA-Z])"]),
+    re.IGNORECASE,
+)
 SKIP_DIRS = {
     ".venv",
     "node_modules",

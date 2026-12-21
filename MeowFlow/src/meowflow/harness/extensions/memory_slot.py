@@ -4,8 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
+from meowcore.tombstone_store import (
+    SqliteTombstoneRecordStore,
+    StoredRecordRow,
+    contains_plaintext_credential,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowflow.domain.errors import TerminalBusinessError
@@ -60,17 +66,47 @@ class ConsolidationConflict:
 
 
 class DualTimelineMemoryStore:
-    """Tenant/user-scoped memory store with tombstones, human-locked & 70% anti-shrinkage guards."""
+    """Tenant/user-scoped persistent SQLite WAL memory store with tombstones, human-locked & 70% guards."""
 
-    def __init__(self, *, clock: ClockPort | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        clock: ClockPort | None = None,
+        sqlite_path: str | Path = ":memory:",
+        backing_store: SqliteTombstoneRecordStore | None = None,
+    ) -> None:
         self._clock = clock or SystemClock()
-        self._records: dict[str, MemoryRecord] = {}
-        self._tombstones: dict[tuple[str, str], set[str]] = {}
+        self._owns_store = backing_store is None
+        self._store = backing_store or SqliteTombstoneRecordStore(sqlite_path)
         self.conflicts: list[ConsolidationConflict] = []
         self.active_epoch: int = 1
 
+    def close(self) -> None:
+        if self._owns_store:
+            self._store.close()
+
     def _scope(self, principal: Principal) -> tuple[str, str]:
         return (principal.tenant_id, principal.user_id)
+
+    @staticmethod
+    def _from_row(row: StoredRecordRow) -> MemoryRecord:
+        k: Literal["semantic", "episodic", "procedural"] = (
+            row.kind if row.kind in ("semantic", "episodic", "procedural") else "semantic"  # type: ignore[assignment]
+        )
+        return MemoryRecord(
+            memory_id=row.record_id,
+            tenant_id=row.tenant_id,
+            user_id=row.owner_id,
+            kind=k,
+            content=row.content,
+            content_hash=row.content_hash,
+            valid_at_utc=datetime.fromisoformat(row.valid_at_iso),
+            invalid_at_utc=datetime.fromisoformat(row.invalid_at_iso) if row.invalid_at_iso else None,
+            observed_at_utc=datetime.fromisoformat(row.observed_at_iso),
+            human_locked=row.human_locked,
+            confidence=row.confidence,
+            epoch_id=row.epoch_id,
+        )
 
     def upsert(
         self,
@@ -83,19 +119,26 @@ class DualTimelineMemoryStore:
         human_locked: bool = False,
         by_human: bool = False,
     ) -> MemoryRecord | None:
-        """Write memory respecting ephemeral gate, tombstones, human-locked, and 70% anti-shrinkage."""
+        """Write memory respecting credential guard, ephemeral gate, tombstones, human-locked & 70% guard."""
+        if contains_plaintext_credential(content):
+            raise TerminalBusinessError(
+                "Plaintext credentials/secrets are forbidden in persistent memory.",
+                error_code="MEMORY_SECRET_FORBIDDEN",
+            )
         lowered = content.lower()
         if not by_human and any(phrase in lowered for phrase in _EPHEMERAL_PHRASES):
             return None
 
         c_hash = sha256_hex(content.strip().lower())
         scope = self._scope(principal)
-        if c_hash in self._tombstones.get(scope, set()):
+        if self._store.is_tombstoned(
+            tenant_id=principal.tenant_id, owner_id=principal.user_id, content_hash=c_hash
+        ):
             raise ErrPreviouslyForgotten(c_hash)
 
-        existing = self._records.get(memory_id)
+        existing_row = self._store.get_record(memory_id)
+        existing = self._from_row(existing_row) if existing_row is not None else None
         if existing is not None:
-            # Strict tenant + user IDOR guard!
             if (existing.tenant_id, existing.user_id) != scope:
                 raise TerminalBusinessError(
                     "Cross-tenant/cross-user memory modification denied.",
@@ -110,7 +153,6 @@ class DualTimelineMemoryStore:
                     )
                 )
                 return existing
-            # 70% anti-shrinkage guard preventing destructive LLM summarization loss!
             if not by_human and len(existing.content) > 20 and len(content) < int(len(existing.content) * 0.70):
                 self.conflicts.append(
                     ConsolidationConflict(
@@ -134,17 +176,32 @@ class DualTimelineMemoryStore:
             human_locked=human_locked or (existing.human_locked if existing else False),
             epoch_id=self.active_epoch,
         )
-        self._records[memory_id] = rec
+        self._store.put_record(
+            StoredRecordRow(
+                record_id=rec.memory_id,
+                tenant_id=rec.tenant_id,
+                owner_id=rec.user_id,
+                kind=rec.kind,
+                content=rec.content,
+                content_hash=rec.content_hash,
+                valid_at_iso=rec.valid_at_utc.isoformat(),
+                invalid_at_iso=rec.invalid_at_utc.isoformat() if rec.invalid_at_utc else None,
+                observed_at_iso=rec.observed_at_utc.isoformat(),
+                human_locked=rec.human_locked,
+                confidence=rec.confidence,
+                epoch_id=rec.epoch_id,
+                metadata={},
+            )
+        )
         return rec
 
     def forget(self, *, principal: Principal, memory_id: str) -> bool:
-        """Physical GDPR delete + anti-resurrection tombstone scoped strictly to principal."""
-        rec = self._records.get(memory_id)
-        if rec is None or (rec.tenant_id, rec.user_id) != self._scope(principal):
-            return False
-        self._tombstones.setdefault(self._scope(principal), set()).add(rec.content_hash)
-        del self._records[memory_id]
-        return True
+        """Physical GDPR delete + persistent anti-resurrection tombstone scoped strictly to principal."""
+        return self._store.delete_and_tombstone(
+            tenant_id=principal.tenant_id,
+            owner_id=principal.user_id,
+            record_id=memory_id,
+        )
 
     def recall(
         self,
@@ -154,13 +211,12 @@ class DualTimelineMemoryStore:
     ) -> list[MemoryRecord]:
         """Pre-filtered recall scoped strictly to principal and active validity window."""
         now = as_of_utc or self._clock.now_utc()
-        scope = self._scope(principal)
+        rows = self._store.list_records(tenant_id=principal.tenant_id, owner_id=principal.user_id)
+        recs = [self._from_row(r) for r in rows]
         return [
             rec
-            for rec in self._records.values()
-            if (rec.tenant_id, rec.user_id) == scope
-            and rec.valid_at_utc <= now
-            and (rec.invalid_at_utc is None or rec.invalid_at_utc > now)
+            for rec in recs
+            if rec.valid_at_utc <= now and (rec.invalid_at_utc is None or rec.invalid_at_utc > now)
         ]
 
     def run_gated_dreaming_epoch(

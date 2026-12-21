@@ -11,6 +11,7 @@ import type { KillSwitchLevel } from "@/shared/protocol";
 import type { BackendHealthStatus } from "@/server/adapters/backend-adapters";
 import type { FeedbackScoreRecord, GenAiSpanRecord } from "@/server/telemetry/otel";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
+import { useTheme } from "@/components/ThemeProvider";
 
 interface OpsHealthPayload {
   readonly traceparent: string;
@@ -31,7 +32,7 @@ interface OpsHealthPayload {
 export default function OpsControlPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const { theme, toggleTheme } = useTheme();
   const [data, setData] = useState<OpsHealthPayload | null>(null);
   const [probing, setProbing] = useState(false);
   const [capInputUsd, setCapInputUsd] = useState("5.00");
@@ -94,7 +95,7 @@ export default function OpsControlPage() {
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         totalCostMicroUsd={data?.ops.totalServerCostMicroUsd ?? "0"}
         killSwitchLevel={data?.ops.killSwitchLevel ?? "normal"}
       />

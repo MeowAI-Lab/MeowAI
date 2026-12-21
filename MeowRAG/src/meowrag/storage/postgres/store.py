@@ -9,11 +9,16 @@ Enforces:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import re
+from pathlib import Path
 from typing import Any
+
+from meowcore.schema_version import ensure_postgres_schema_version
+from meowcore.text_search import build_cjk_search_tokens
 
 from meowrag.domain.context import RequestContext
 from meowrag.domain.models import (
@@ -26,6 +31,12 @@ from meowrag.domain.models import (
     TaintLevel,
 )
 from meowrag.storage.memory_store import utf8_truncate_lines
+
+_SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+
+def _read_schema_sql() -> str:
+    return _SCHEMA_PATH.read_text(encoding="utf-8")
 
 
 def _advisory_lock_key(tenant_id: str, doc_id: str) -> int:
@@ -58,6 +69,19 @@ class PostgresKnowledgeStore:
             open=False,
         )
         await self._pool.open()
+
+    async def ensure_schema(self) -> None:
+        """Apply idempotent PG16 pgvector + FTS + RLS DDL from schema.sql and verify schema_version."""
+        ddl = await asyncio.to_thread(_read_schema_sql)
+        pool = self._require_pool()
+        async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await cur.execute(ddl)
+            await ensure_postgres_schema_version(
+                cur,
+                component="meowrag_postgres",
+                expected_version=2,
+                description="PG16 pgvector + CJK search_tokens FTS + RLS schema",
+            )
 
     async def close(self) -> None:
         if self._pool is not None:
@@ -130,14 +154,17 @@ class PostgresKnowledgeStore:
                     if ch.embedding is not None
                     else None
                 )
+                search_toks = build_cjk_search_tokens(
+                    ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
+                )
                 await cur.execute(
                     """
                     INSERT INTO chunks (
-                        tenant_id, chunk_id, doc_id, title, section_path, content,
+                        tenant_id, chunk_id, doc_id, title, section_path, content, index_text, search_tokens,
                         start_line, end_line, page_no, acl_roles, updated_at,
                         content_hash, embedding, taint_level, metadata
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s::vector, %s, %s::jsonb
                     )
@@ -149,6 +176,8 @@ class PostgresKnowledgeStore:
                         ch.title,
                         ch.section_path,
                         ch.content,
+                        ch.index_text,
+                        search_toks,
                         ch.start_line,
                         ch.end_line,
                         ch.page_no,
@@ -174,19 +203,24 @@ class PostgresKnowledgeStore:
                     if ch.embedding is not None
                     else None
                 )
+                search_toks = build_cjk_search_tokens(
+                    ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
+                )
                 await cur.execute(
                     """
                     INSERT INTO chunks (
-                        tenant_id, chunk_id, doc_id, title, section_path, content,
+                        tenant_id, chunk_id, doc_id, title, section_path, content, index_text, search_tokens,
                         start_line, end_line, page_no, acl_roles, updated_at,
                         content_hash, embedding, taint_level, metadata
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s, %s,
                         %s, %s::vector, %s, %s::jsonb
                     )
                     ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
                         content = EXCLUDED.content,
+                        index_text = EXCLUDED.index_text,
+                        search_tokens = EXCLUDED.search_tokens,
                         content_hash = EXCLUDED.content_hash,
                         embedding = EXCLUDED.embedding,
                         updated_at = EXCLUDED.updated_at
@@ -198,6 +232,8 @@ class PostgresKnowledgeStore:
                         ch.title,
                         ch.section_path,
                         ch.content,
+                        ch.index_text,
+                        search_toks,
                         ch.start_line,
                         ch.end_line,
                         ch.page_no,
@@ -377,6 +413,7 @@ class PostgresKnowledgeStore:
             else None
         )
         roles = sorted(ctx.acl_roles)
+        pg_query = build_cjk_search_tokens(query, include_unigrams=False) or query
         async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await self._bind_rls(cur, ctx)
             await cur.execute(
@@ -424,8 +461,8 @@ class PostgresKnowledgeStore:
                     roles,
                     category,
                     category,
-                    query,
-                    query,
+                    pg_query,
+                    pg_query,
                     top_k * 3,
                     vec_lit,
                     vec_lit,

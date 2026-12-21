@@ -17,10 +17,14 @@ import asyncio
 import json
 import re
 import sqlite3
+import threading
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+from meowcore.schema_version import ensure_sqlite_schema_version
 
 from meowwiki.domain.context import RequestContext
 from meowwiki.domain.errors import OptimisticLockConflictError
@@ -225,20 +229,41 @@ CREATE TABLE IF NOT EXISTS wiki_log_entries (
 """
 
 
+_T = TypeVar("_T")
+
+
 class SQLiteWikiStore:
     """Zero-Vector persistent SQLite WAL + FTS5 store for Enterprise LLM Wiki."""
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._db_path = str(db_path)
+        self._db_lock = threading.Lock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SQLITE_WIKI_DDL)
-        self._conn.commit()
+        with self._db_lock:
+            self._conn.executescript(_SQLITE_WIKI_DDL)
+            self._conn.commit()
+            self.schema_info = ensure_sqlite_schema_version(
+                self._conn,
+                component="meowwiki_sqlite",
+                expected_version=2,
+                description="Zero-vector Wiki raw sources, pages, CJK FTS5, revisions, and audit ledger",
+            )
         self._global_lock = asyncio.Lock()
         self._tenant_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
+    async def _run_db(self, fn: Callable[[], _T]) -> _T:
+        """Run a synchronous SQLite block off the event loop under thread-safe serialization."""
+
+        def _locked() -> _T:
+            with self._db_lock:
+                return fn()
+
+        return await asyncio.to_thread(_locked)
+
     def close(self) -> None:
-        self._conn.close()
+        with self._db_lock:
+            self._conn.close()
 
     def _lock_for(self, tenant_id: str) -> asyncio.Lock:
         return self._tenant_locks[tenant_id]
@@ -304,7 +329,7 @@ class SQLiteWikiStore:
         if is_sensitive_or_excluded_path(source.rel_path):
             raise RawPathSecurityError(f"Sensitive/excluded raw path rejected: {source.rel_path!r}")
 
-        async with self._lock_for(source.tenant_id), self._global_lock:
+        def _put_sync() -> tuple[RawSource, bool]:
             existing = self._conn.execute(
                 "SELECT content_hash FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
                 (source.tenant_id, source.source_id),
@@ -345,12 +370,17 @@ class SQLiteWikiStore:
             self._conn.commit()
             return source, True
 
+        async with self._lock_for(source.tenant_id), self._global_lock:
+            return await self._run_db(_put_sync)
+
     async def get_raw_source(self, ctx: RequestContext, source_id: str) -> RawSource | None:
         async with self._global_lock:
-            row = self._conn.execute(
-                "SELECT * FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
-                (ctx.tenant_id, source_id),
-            ).fetchone()
+            row = await self._run_db(
+                lambda: self._conn.execute(
+                    "SELECT * FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
+                    (ctx.tenant_id, source_id),
+                ).fetchone()
+            )
         if row is None:
             return None
         src = self._row_to_raw(row)
@@ -364,7 +394,7 @@ class SQLiteWikiStore:
             params.append(category)
         sql += " ORDER BY source_id"
         async with self._global_lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            rows = await self._run_db(lambda: self._conn.execute(sql, tuple(params)).fetchall())
         sources = [self._row_to_raw(r) for r in rows]
         return [s for s in sources if ctx.can_access_roles(s.acl_roles)]
 
@@ -392,7 +422,8 @@ class SQLiteWikiStore:
 
     async def decide_page_fate(self, ctx: RequestContext, source_id: str) -> dict[str, list[str]]:
         """Determine which Wiki pages lose ALL sources vs partial sources if `source_id` is deleted."""
-        async with self._global_lock:
+
+        def _decide_sync() -> dict[str, list[str]]:
             affected_rows = self._conn.execute(
                 "SELECT page_slug FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?",
                 (ctx.tenant_id, source_id),
@@ -409,10 +440,13 @@ class SQLiteWikiStore:
                     delete_candidates.append(slug)
                 else:
                     recompile_candidates.append(slug)
-        return {
-            "delete_candidates": sorted(delete_candidates),
-            "recompile_candidates": sorted(recompile_candidates),
-        }
+            return {
+                "delete_candidates": sorted(delete_candidates),
+                "recompile_candidates": sorted(recompile_candidates),
+            }
+
+        async with self._global_lock:
+            return await self._run_db(_decide_sync)
 
     async def delete_raw_source(self, ctx: RequestContext, source_id: str) -> dict[str, Any]:
         """Delete raw source and return cascade fate (`delete_candidates` / `recompile_candidates`)."""
@@ -420,7 +454,8 @@ class SQLiteWikiStore:
         if src is None:
             return {"deleted": False, "delete_candidates": [], "recompile_candidates": []}
         fate = await self.decide_page_fate(ctx, source_id)
-        async with self._lock_for(ctx.tenant_id), self._global_lock:
+
+        def _delete_raw_sync() -> None:
             self._conn.execute(
                 "DELETE FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?",
                 (ctx.tenant_id, source_id),
@@ -430,6 +465,9 @@ class SQLiteWikiStore:
                 (ctx.tenant_id, source_id),
             )
             self._conn.commit()
+
+        async with self._lock_for(ctx.tenant_id), self._global_lock:
+            await self._run_db(_delete_raw_sync)
         return {"deleted": True, **fate}
 
     # ------------------------------------------------------------------
@@ -447,7 +485,7 @@ class SQLiteWikiStore:
     ) -> WikiPageRecord:
         """Atomically save Wiki page, update FTS5 + links + contributions, and write immutable revision."""
         fm = page.frontmatter
-        async with self._lock_for(fm.tenant_id), self._global_lock:
+        def _save_sync() -> WikiPageRecord:
             existing_row = self._conn.execute(
                 "SELECT version, markdown, locked_by_human FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
                 (fm.tenant_id, fm.slug),
@@ -549,7 +587,6 @@ class SQLiteWikiStore:
                     ),
                 )
 
-                # Update FTS5 index atomically inside the same transaction
                 cur.execute(
                     "DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?",
                     (updated_fm.tenant_id, updated_fm.slug),
@@ -568,7 +605,6 @@ class SQLiteWikiStore:
                     ),
                 )
 
-                # Update explicit outgoing [[wikilinks]]
                 cur.execute(
                     "DELETE FROM wiki_page_links WHERE tenant_id = ? AND source_slug = ?",
                     (updated_fm.tenant_id, updated_fm.slug),
@@ -582,7 +618,6 @@ class SQLiteWikiStore:
                         (updated_fm.tenant_id, updated_fm.slug, target),
                     )
 
-                # Record source contributions if provided
                 if contributions:
                     for contrib in contributions:
                         cur.execute(
@@ -602,7 +637,6 @@ class SQLiteWikiStore:
                             ),
                         )
 
-                # Immutable revision snapshot
                 rev = WikiPageRevision(
                     tenant_id=updated_fm.tenant_id,
                     slug=updated_fm.slug,
@@ -636,8 +670,11 @@ class SQLiteWikiStore:
 
             return final_page
 
+        async with self._lock_for(fm.tenant_id), self._global_lock:
+            return await self._run_db(_save_sync)
+
     async def get_page(self, ctx: RequestContext, slug: str) -> WikiPageRecord | None:
-        async with self._global_lock:
+        def _get_sync() -> WikiPageRecord | None:
             row = self._conn.execute(
                 "SELECT * FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
                 (ctx.tenant_id, slug),
@@ -651,7 +688,10 @@ class SQLiteWikiStore:
                 "SELECT target_slug FROM wiki_page_links WHERE tenant_id = ? AND source_slug = ? ORDER BY target_slug",
                 (ctx.tenant_id, slug),
             ).fetchall()
-        return self._row_to_page(row, [str(r["target_slug"]) for r in link_rows])
+            return self._row_to_page(row, [str(r["target_slug"]) for r in link_rows])
+
+        async with self._global_lock:
+            return await self._run_db(_get_sync)
 
     async def list_pages(
         self,
@@ -676,7 +716,7 @@ class SQLiteWikiStore:
 
         sql = f"SELECT * FROM wiki_pages WHERE {' AND '.join(clauses)} ORDER BY slug"
         async with self._global_lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            rows = await self._run_db(lambda: self._conn.execute(sql, tuple(params)).fetchall())
 
         pages: list[WikiPageRecord] = []
         for r in rows:
@@ -693,7 +733,8 @@ class SQLiteWikiStore:
         page = await self.get_page(ctx, slug)
         if page is None:
             return False
-        async with self._lock_for(ctx.tenant_id), self._global_lock:
+
+        def _del_sync() -> bool:
             self._conn.execute(
                 "DELETE FROM wiki_pages_fts WHERE tenant_id = ? AND slug = ?",
                 (ctx.tenant_id, slug),
@@ -704,6 +745,9 @@ class SQLiteWikiStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+        async with self._lock_for(ctx.tenant_id), self._global_lock:
+            return await self._run_db(_del_sync)
 
     async def read_page_lines(
         self,
@@ -733,16 +777,18 @@ class SQLiteWikiStore:
         if target is None:
             return []
         async with self._global_lock:
-            rows = self._conn.execute(
-                """
-                SELECT p.slug, p.acl_roles
-                FROM wiki_page_links l
-                JOIN wiki_pages p ON p.tenant_id = l.tenant_id AND p.slug = l.source_slug
-                WHERE l.tenant_id = ? AND l.target_slug = ?
-                ORDER BY p.slug
-                """,
-                (ctx.tenant_id, target_slug),
-            ).fetchall()
+            rows = await self._run_db(
+                lambda: self._conn.execute(
+                    """
+                    SELECT p.slug, p.acl_roles
+                    FROM wiki_page_links l
+                    JOIN wiki_pages p ON p.tenant_id = l.tenant_id AND p.slug = l.source_slug
+                    WHERE l.tenant_id = ? AND l.target_slug = ?
+                    ORDER BY p.slug
+                    """,
+                    (ctx.tenant_id, target_slug),
+                ).fetchall()
+            )
         return [
             str(r["slug"])
             for r in rows
@@ -754,14 +800,16 @@ class SQLiteWikiStore:
         if page is None:
             return []
         async with self._global_lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM wiki_page_revisions
-                WHERE tenant_id = ? AND slug = ?
-                ORDER BY version DESC
-                """,
-                (ctx.tenant_id, slug),
-            ).fetchall()
+            rows = await self._run_db(
+                lambda: self._conn.execute(
+                    """
+                    SELECT * FROM wiki_page_revisions
+                    WHERE tenant_id = ? AND slug = ?
+                    ORDER BY version DESC
+                    """,
+                    (ctx.tenant_id, slug),
+                ).fetchall()
+            )
         return [
             WikiPageRevision(
                 revision_id=r["revision_id"],
@@ -835,17 +883,19 @@ class SQLiteWikiStore:
         sql_params.append(max(top_k * 4, 30))
 
         async with self._global_lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT p.*, bm25(wiki_pages_fts, 0.0, 0.0, 3.0, 2.5, 1.0) AS raw_bm25
-                FROM wiki_pages_fts f
-                JOIN wiki_pages p ON p.tenant_id = f.tenant_id AND p.slug = f.slug
-                WHERE {' AND '.join(sql_clauses)}
-                ORDER BY raw_bm25 ASC
-                LIMIT ?
-                """,
-                tuple(sql_params),
-            ).fetchall()
+            rows = await self._run_db(
+                lambda: self._conn.execute(
+                    f"""
+                    SELECT p.*, bm25(wiki_pages_fts, 0.0, 0.0, 3.0, 2.5, 1.0) AS raw_bm25
+                    FROM wiki_pages_fts f
+                    JOIN wiki_pages p ON p.tenant_id = f.tenant_id AND p.slug = f.slug
+                    WHERE {' AND '.join(sql_clauses)}
+                    ORDER BY raw_bm25 ASC
+                    LIMIT ?
+                    """,
+                    tuple(sql_params),
+                ).fetchall()
+            )
 
         scored: list[tuple[WikiPageRecord, float]] = []
         raw_vals: list[float] = []
@@ -930,7 +980,7 @@ class SQLiteWikiStore:
         return "\n".join(lines).strip() + "\n"
 
     async def append_log(self, entry: WikiLogEntry) -> WikiLogEntry:
-        async with self._lock_for(entry.tenant_id), self._global_lock:
+        def _log_sync() -> None:
             self._conn.execute(
                 """
                 INSERT INTO wiki_log_entries (
@@ -947,18 +997,23 @@ class SQLiteWikiStore:
                 ),
             )
             self._conn.commit()
+
+        async with self._lock_for(entry.tenant_id), self._global_lock:
+            await self._run_db(_log_sync)
         return entry
 
     async def list_logs(self, ctx: RequestContext, *, limit: int = 50) -> list[WikiLogEntry]:
         async with self._global_lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM wiki_log_entries
-                WHERE tenant_id = ?
-                ORDER BY created_at DESC LIMIT ?
-                """,
-                (ctx.tenant_id, limit),
-            ).fetchall()
+            rows = await self._run_db(
+                lambda: self._conn.execute(
+                    """
+                    SELECT * FROM wiki_log_entries
+                    WHERE tenant_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (ctx.tenant_id, limit),
+                ).fetchall()
+            )
         return [
             WikiLogEntry(
                 entry_id=r["entry_id"],
@@ -987,7 +1042,7 @@ class SQLiteWikiStore:
     # HITL Review Queue
     # ------------------------------------------------------------------
     async def create_review(self, item: WikiReviewItem) -> WikiReviewItem:
-        async with self._lock_for(item.tenant_id), self._global_lock:
+        def _create_rev_sync() -> None:
             self._conn.execute(
                 """
                 INSERT INTO wiki_review_queue (
@@ -1009,6 +1064,9 @@ class SQLiteWikiStore:
                 ),
             )
             self._conn.commit()
+
+        async with self._lock_for(item.tenant_id), self._global_lock:
+            await self._run_db(_create_rev_sync)
         return item
 
     async def list_reviews(
@@ -1024,7 +1082,7 @@ class SQLiteWikiStore:
             params.append(status)
         sql += " ORDER BY created_at DESC"
         async with self._global_lock:
-            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            rows = await self._run_db(lambda: self._conn.execute(sql, tuple(params)).fetchall())
         return [
             WikiReviewItem(
                 review_id=r["review_id"],
@@ -1043,7 +1101,8 @@ class SQLiteWikiStore:
 
     async def resolve_review(self, ctx: RequestContext, review_id: str, *, status: str = "resolved") -> bool:
         now = datetime.now(UTC).isoformat()
-        async with self._lock_for(ctx.tenant_id), self._global_lock:
+
+        def _resolve_sync() -> bool:
             cur = self._conn.execute(
                 """
                 UPDATE wiki_review_queue SET status = ?, resolved_at = ?
@@ -1053,3 +1112,6 @@ class SQLiteWikiStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+        async with self._lock_for(ctx.tenant_id), self._global_lock:
+            return await self._run_db(_resolve_sync)

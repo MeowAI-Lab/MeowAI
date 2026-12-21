@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -255,6 +256,7 @@ class DualTrackBatchEngine:
         self._offline = dict(offline_providers or {})
         self.max_concurrency = max(1, max_concurrency)
         self._db: sqlite3.Connection | None = None
+        self._db_lock = threading.Lock()
         if sqlite_path is not None:
             path_str = str(sqlite_path)
             if path_str != ":memory:":
@@ -278,9 +280,10 @@ class DualTrackBatchEngine:
             self._db = conn
 
     def close(self) -> None:
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        with self._db_lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     def _save_offline_batch(
         self,
@@ -288,24 +291,40 @@ class DualTrackBatchEngine:
         record: BatchJobRecord,
         results: list[BatchItemResult],
     ) -> None:
-        if self._db is None:
-            return
-        self._db.execute(
-            """
-            INSERT INTO offline_batch_jobs(provider, batch_id, record_json, results_json)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(provider, batch_id) DO UPDATE SET
-                record_json = excluded.record_json,
-                results_json = excluded.results_json
-            """,
-            (
-                provider.value,
-                record.batch_id,
-                record.model_dump_json(),
-                json.dumps([r.model_dump(mode="json") for r in results], ensure_ascii=False),
-            ),
-        )
-        self._db.commit()
+        with self._db_lock:
+            if self._db is None:
+                return
+            self._db.execute(
+                """
+                INSERT INTO offline_batch_jobs(provider, batch_id, record_json, results_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(provider, batch_id) DO UPDATE SET
+                    record_json = excluded.record_json,
+                    results_json = excluded.results_json
+                """,
+                (
+                    provider.value,
+                    record.batch_id,
+                    record.model_dump_json(),
+                    json.dumps([r.model_dump(mode="json") for r in results], ensure_ascii=False),
+                ),
+            )
+            self._db.commit()
+
+    def _load_offline_batch_row(
+        self,
+        column: str,
+        provider: ProviderName,
+        batch_id: str,
+    ) -> str | None:
+        with self._db_lock:
+            if self._db is None:
+                return None
+            row = self._db.execute(
+                f"SELECT {column} FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
+                (provider.value, batch_id),
+            ).fetchone()
+            return str(row[column]) if row is not None else None
 
     async def run_online_batch(
         self,
@@ -490,7 +509,7 @@ class DualTrackBatchEngine:
                 res_items = await adapter.get_batch_results(batch_id)
             except KeyError:
                 res_items = []
-            self._save_offline_batch(provider, rec, res_items)
+            await asyncio.to_thread(self._save_offline_batch, provider, rec, res_items)
         return rec
 
     async def get_offline_batch_status(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
@@ -498,12 +517,11 @@ class DualTrackBatchEngine:
             return await self._offline[provider].get_batch_status(batch_id)
         except KeyError:
             if self._db is not None:
-                row = self._db.execute(
-                    "SELECT record_json FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
-                    (provider.value, batch_id),
-                ).fetchone()
-                if row is not None:
-                    return BatchJobRecord.model_validate_json(str(row["record_json"]))
+                raw_rec = await asyncio.to_thread(
+                    self._load_offline_batch_row, "record_json", provider, batch_id
+                )
+                if raw_rec is not None:
+                    return BatchJobRecord.model_validate_json(raw_rec)
             raise
 
     async def get_offline_batch_results(self, *, provider: ProviderName, batch_id: str) -> list[BatchItemResult]:
@@ -511,17 +529,16 @@ class DualTrackBatchEngine:
             return await self._offline[provider].get_batch_results(batch_id)
         except KeyError:
             if self._db is not None:
-                row = self._db.execute(
-                    "SELECT results_json FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
-                    (provider.value, batch_id),
-                ).fetchone()
-                if row is not None:
-                    raw = json.loads(str(row["results_json"]))
+                raw_res = await asyncio.to_thread(
+                    self._load_offline_batch_row, "results_json", provider, batch_id
+                )
+                if raw_res is not None:
+                    raw = json.loads(raw_res)
                     return [BatchItemResult.model_validate(item) for item in raw]
             raise
 
     async def cancel_offline_batch(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
         rec = await self._offline[provider].cancel_batch(batch_id)
         if self._db is not None:
-            self._save_offline_batch(provider, rec, [])
+            await asyncio.to_thread(self._save_offline_batch, provider, rec, [])
         return rec

@@ -57,19 +57,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "serve":
         import uvicorn
+        from meowcore.config_base import assert_single_worker_for_sqlite
+        from meowcore.http_ops import configure_runtime_logging
 
         from meowflow.transports import MeowFlowService, create_app
 
+        configure_runtime_logging("MeowFlow", level=logging.INFO, stream=sys.stderr)
         host = str(args.host or args.pos_host or "127.0.0.1")
         port = int(args.port if args.port is not None else (args.pos_port if args.pos_port is not None else 8010))
         db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"
+        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
         app = create_app(MeowFlowService(sqlite_path=db_path))
         uvicorn.run(app, host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
+        from meowcore.http_ops import configure_runtime_logging
+
         # Stdio zero-stdout-pollution invariant: route all logging strictly to stderr!
-        logging.basicConfig(stream=sys.stderr, level=logging.INFO)
+        configure_runtime_logging("MeowFlow", level=logging.INFO, stream=sys.stderr, force=True)
         from meowflow.transports import MeowFlowService, build_mcp_server
 
         db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"

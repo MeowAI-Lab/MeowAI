@@ -101,6 +101,9 @@ class _OpenAICompatibleHarnessLLM:
         self._cfg = config or OpenAICompatibleConfig.from_env()
         self._adapter = OpenAICompatibleChatAdapter(self._cfg)
 
+    async def aclose(self) -> None:
+        await self._adapter.aclose()
+
     async def count_input_tokens(
         self,
         *,
@@ -124,14 +127,30 @@ class _OpenAICompatibleHarnessLLM:
         metadata: dict[str, Any] | None = None,
     ) -> ModelResponse:
         del allowed_tools, metadata
-        wire_msgs = [{"role": m.role, "content": m.content} for m in messages]
+        from meowharness.domain.models import ReasoningBlock as HarnessReasoningBlock
+
+        wire_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            wm: dict[str, Any] = {"role": m.role, "content": m.content}
+            same_blocks = [
+                b for b in m.reasoning_blocks if b.provider in ("openai", "openai_compat", "generic")
+            ]
+            if same_blocks:
+                texts = [b.text for b in same_blocks if b.text]
+                if texts:
+                    wm["reasoning_content"] = "\n".join(texts)
+                sig = next((b.signature for b in same_blocks if b.signature), None)
+                if sig:
+                    wm["thought_signature"] = sig
+            wire_msgs.append(wm)
+
         wire_tools = [
             {
                 "type": "function",
                 "function": {
                     "name": t.name,
                     "description": t.description,
-                    "parameters": {"type": "object", "properties": {}},
+                    "parameters": t.input_schema,
                 },
             }
             for t in tools
@@ -145,15 +164,41 @@ class _OpenAICompatibleHarnessLLM:
             max_tokens=max_tokens,
         )
         tcs = tuple(
-            ToolCall(call_id=tc.call_id, name=tc.name, arguments=tc.arguments)
+            ToolCall(
+                call_id=tc.call_id,
+                name=tc.name,
+                arguments={"_raw": tc.raw_arguments or ""} if tc.malformed_json else tc.arguments,
+            )
             for tc in res.tool_calls
         )
+        h_blocks = tuple(
+            HarnessReasoningBlock(
+                provider=b.provider,
+                text=b.text,
+                signature=b.signature,
+            )
+            for b in res.reasoning_blocks
+        )
+        if tcs:
+            mapped_stop = StopReason.TOOL_USE
+        elif res.stop_reason == "max_tokens":
+            mapped_stop = StopReason.MAX_TOKENS
+        elif res.stop_reason in ("refusal", "content_filter"):
+            mapped_stop = StopReason.REFUSAL
+        else:
+            mapped_stop = StopReason.COMPLETED
         return ModelResponse(
             response_id=f"resp_oai_{res.model}",
             provider="openai",
             model=res.model,
-            message=Message(message_id="msg_oai", role="assistant", content=res.content, tool_calls=tcs),
-            stop_reason=StopReason.TOOL_USE if tcs else StopReason.COMPLETED,
+            message=Message(
+                message_id="msg_oai",
+                role="assistant",
+                content=res.content,
+                reasoning_blocks=h_blocks,
+                tool_calls=tcs,
+            ),
+            stop_reason=mapped_stop,
             usage=UsageMetrics(
                 input_tokens=res.prompt_tokens,
                 output_tokens=res.completion_tokens,
@@ -318,6 +363,13 @@ class MeowHarnessService:
         self._db: sqlite3.Connection | None = None
         if resolved_db is not None:
             self._init_sqlite(str(resolved_db))
+
+    async def aclose(self) -> None:
+        aclose_fn = getattr(self._llm, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if asyncio.iscoroutine(res):
+                await res
 
     def _init_sqlite(self, db_path: str) -> None:
         if db_path != ":memory:":
@@ -539,6 +591,55 @@ class MeowHarnessService:
         rv.status = "aborted"
         self._save_run(rv)
         self._emit(run_id, "aborted", {"by": principal.user_id})
+        return rv.model_copy(deep=True)
+
+    def resume_run(
+        self,
+        *,
+        principal: Principal,
+        run_id: str,
+        ticket_id: str,
+        decision: Literal["approve", "approved", "reject", "rejected", "respond"],
+        reason: str = "",
+        response_text: str | None = None,
+    ) -> RunView:
+        """Wave C-06: Resume a harness run with Approve / Reject / Respond (direct human answer skipping tool)."""
+        rv = self._runs.get(run_id)
+        if rv is None or rv.tenant_id != principal.tenant_id:
+            raise KeyError(f"Run '{run_id}' not found")
+        if decision == "respond":
+            reply = (response_text or reason or "").strip()
+            if not reply:
+                raise PolicyDeniedError(
+                    "Decision 'respond' requires non-empty response_text.",
+                    rule_id="HUMAN_RESPONSE_REQUIRED",
+                )
+            rv.status = "completed"
+            rv.answer = reply
+            self._save_run(rv)
+            self._emit(
+                run_id,
+                "approval_resolved",
+                {"ticket_id": ticket_id, "decision": "respond", "tool_executed": False, "by": principal.user_id},
+            )
+            self._emit(run_id, "token_delta", {"delta": reply})
+            self._emit(run_id, "completed", {"answer": reply, "decision": "respond"})
+            return rv.model_copy(deep=True)
+        if decision in ("reject", "rejected"):
+            rv.status = "aborted"
+            rv.answer = f"Tool execution rejected by {principal.user_id}: {reason or 'operator rejected'}"
+            self._save_run(rv)
+            self._emit(
+                run_id,
+                "approval_resolved",
+                {"ticket_id": ticket_id, "decision": "rejected", "tool_executed": False, "by": principal.user_id},
+            )
+            return rv.model_copy(deep=True)
+        self._emit(
+            run_id,
+            "approval_resolved",
+            {"ticket_id": ticket_id, "decision": "approved", "by": principal.user_id},
+        )
         return rv.model_copy(deep=True)
 
     def set_kill_switch(self, *, principal: Principal, level: KillSwitchLevel, reason: str = "") -> dict[str, str]:
