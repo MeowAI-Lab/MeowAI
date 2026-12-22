@@ -10,7 +10,10 @@ from meowharness.surfaces.app import create_app
 def test_http_security_negative_host_auth_aud_and_kill_switch() -> None:
     app = create_app()
     with TestClient(app) as client:
-        assert client.get("/healthz", headers={"Host": "evil.attacker.example"}).status_code == 403
+        # /healthz & /readyz allow K8s Pod-IP probes; business routes block evil Host headers
+        assert client.get("/healthz", headers={"Host": "10.244.0.12:8090"}).status_code == 200
+        assert client.get("/v1/sessions", headers={"Host": "evil.attacker.example"}).status_code == 403
+        assert client.get("/v1/sessions", headers={"Host": "localhost:80@evil.com"}).status_code == 403
         assert client.post("/v1/runs", json={"prompt": "hi"}).status_code in (401, 403)
         assert (
             client.post(

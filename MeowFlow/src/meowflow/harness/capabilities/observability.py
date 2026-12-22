@@ -61,6 +61,10 @@ def redact_telemetry_value(value: Any, *, content_mode: Literal["metadata_only",
             str(k): redact_telemetry_value(v, content_mode=content_mode)
             for k, v in value.items()
         }
+    if isinstance(value, list):
+        return [redact_telemetry_value(v, content_mode=content_mode) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_telemetry_value(v, content_mode=content_mode) for v in value)
     return value
 
 
@@ -165,6 +169,7 @@ class ObservabilityCapability(BaseCapability):
         self._billed_sides_seen: set[str] = set()
         self.total_billed_usd: Fraction = Fraction(0)
         self.completed_tasks: int = 0
+        self._span_seq: int = 0
 
     def _increment_metric(self, metric_key: str, amount: int = 1) -> None:
         self.metric_counters[metric_key] = self.metric_counters.get(metric_key, 0) + amount
@@ -213,15 +218,16 @@ class ObservabilityCapability(BaseCapability):
         request: ModelRequest,
         call_next: ModelCallNext,
     ) -> ModelResponse:
-        trace_id, span_id, traceparent = parse_or_mint_traceparent(
+        self._span_seq += 1
+        trace_id, _, _ = parse_or_mint_traceparent(
             ctx.metadata.get("traceparent"),
             seed_key=f"{ctx.thread_id}:{ctx.run_id}:chat:{ctx.step}",
         )
-        ctx.metadata["traceparent"] = traceparent
+        span_id = sha256_hex(f"{ctx.thread_id}:{ctx.run_id}:chat:{ctx.step}:{self._span_seq}")[:16]
+        ctx.metadata["traceparent"] = f"00-{trace_id}-{span_id}-01"
         safe_model = sanitize_metric_label(request.model, allowlist=self.allowed_models)
         t0 = ctx.env.clock.monotonic_seconds()
-        is_replay = bool(ctx.metadata.get("is_durable_replay", False))
-        replay_key = f"{ctx.thread_id}:chat:{ctx.step}" if is_replay else None
+        replay_key = f"{ctx.thread_id}:chat:{ctx.step}"
 
         async with per_anext_span_context(span_id):
             try:

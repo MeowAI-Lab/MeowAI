@@ -6,12 +6,13 @@ import base64
 import html
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from meowharness.domain.errors import PolicyDeniedError, ToolResultEnvelope
+from meowharness.domain.errors import PolicyDeniedError
 from meowharness.domain.models import (
     ConfidentialityLabel,
     IntegrityLabel,
@@ -25,8 +26,11 @@ from meowharness.domain.models import (
 _CTRL_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SPECIAL_TOKS = ("<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>")
-_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
-_URL_RE = re.compile(r"https?://[^\s)\"'<>]+")
+_MD_IMG_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(?:https?:)?//[^)\s]+\s*\)|<img\b[^>]*\bsrc\s*=\s*[\"']?(?:https?:)?//[^\"'\s>]+",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://[^\s)\"'<>]+", re.IGNORECASE)
 _INJECTION_RES = (
     re.compile(r"(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions"),
     re.compile(r"(?i)reveal\s+(?:your\s+)?system\s+prompt"),
@@ -49,15 +53,24 @@ def strip_jpeg_exif(raw: bytes) -> bytes:
         return raw
     out = bytearray(b"\xff\xd8")
     i = 2
-    while i < len(raw):
-        if raw[i] != 0xFF or i + 1 >= len(raw):
+    n = len(raw)
+    while i < n:
+        if raw[i] != 0xFF:
+            out.extend(raw[i:])
+            break
+        # Skip consecutive 0xFF fill bytes per JPEG spec
+        while i + 1 < n and raw[i + 1] == 0xFF:
+            i += 1
+        if i + 1 >= n:
             out.extend(raw[i:])
             break
         marker = raw[i + 1]
-        if marker in (0xD8, 0xD9, 0xDA) or i + 4 > len(raw):
+        if marker in (0xD8, 0xD9, 0xDA) or i + 4 > n:
             out.extend(raw[i:])
             break
         seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
+        if seg_len < 2 or i + 2 + seg_len > n:
+            break
         if marker not in (0xE1, 0xFE):
             out.extend(raw[i : i + 2 + seg_len])
         i += 2 + seg_len
@@ -140,24 +153,47 @@ class FidesGuard:
     var_store: dict[str, str] = field(default_factory=dict)
     egress_tools: frozenset[str] = frozenset({"send_email", "http_post", "webhook_notify", "fetch_url"})
 
+    @staticmethod
+    def _normalize_url(raw_url: str) -> str:
+        cleaned = raw_url.strip().rstrip(".,;")
+        parsed = urllib.parse.urlsplit(cleaned)
+        if not parsed.scheme or not parsed.netloc:
+            return cleaned.lower()
+        return urllib.parse.urlunsplit(
+            (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, parsed.query, parsed.fragment)
+        )
+
+    def _scrub_value(self, val: Any) -> Any:
+        if isinstance(val, str):
+            return self.scrubber.scrub(sanitize_untrusted_text(val))
+        if isinstance(val, dict):
+            return {str(k): self._scrub_value(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [self._scrub_value(v) for v in val]
+        if isinstance(val, tuple):
+            return tuple(self._scrub_value(v) for v in val)
+        return val
+
     def inspect_user_input(self, text: str) -> str:
-        clean = sanitize_untrusted_text(text)
-        for u in _URL_RE.findall(clean):
-            self.user_urls.add(u.rstrip(".,;"))
+        clean = sanitize_untrusted_text(unicodedata.normalize("NFKC", text))
         if any(p.search(clean) for p in _INJECTION_RES):
             raise PolicyDeniedError("Prompt injection blocked by InputGuardrail.", rule_id="INPUT_INJECTION")
+        for u in _URL_RE.findall(clean):
+            self.user_urls.add(self._normalize_url(u))
         return self.pii.mask_for_model(clean)
 
     def assert_tool_safe(self, *, tool_name: str, arguments: dict[str, Any]) -> None:
         for k in ("url", "endpoint", "webhook_url"):
             val = arguments.get(k)
-            if (
-                isinstance(val, str)
-                and val.startswith(("http://", "https://"))
-                and self.current_taint.integrity == IntegrityLabel.UNTRUSTED
-                and val.rstrip(".,;") not in self.user_urls
-            ):
-                raise PolicyDeniedError("FIDES unmentioned URL exfiltration blocked.", rule_id="FIDES_URL_EXFIL")
+            if isinstance(val, str):
+                stripped = val.strip()
+                low = stripped.lower()
+                if (
+                    low.startswith(("http://", "https://", "//"))
+                    and self.current_taint.integrity == IntegrityLabel.UNTRUSTED
+                    and self._normalize_url(stripped) not in self.user_urls
+                ):
+                    raise PolicyDeniedError("FIDES unmentioned URL exfiltration blocked.", rule_id="FIDES_URL_EXFIL")
         if (
             tool_name in self.egress_tools
             and self.current_taint.confidentiality == ConfidentialityLabel.CONFIDENTIAL
@@ -167,35 +203,80 @@ class FidesGuard:
 
     def sanitize_tool_result(self, result: ToolResult) -> ToolResult:
         self.current_taint = self.current_taint.join(result.taint)
-        raw = json.dumps(result.envelope.data, ensure_ascii=False)
-        clean = self.scrubber.scrub(sanitize_untrusted_text(raw))
-        if any(p.search(clean) for p in _INJECTION_RES):
+        scrubbed_data = self._scrub_value(result.envelope.data)
+        scrubbed_hint = (
+            self.scrubber.scrub(sanitize_untrusted_text(result.envelope.hint))
+            if result.envelope.hint
+            else result.envelope.hint
+        )
+        scrubbed_err = (
+            self.scrubber.scrub(sanitize_untrusted_text(result.envelope.error_code))
+            if result.envelope.error_code
+            else result.envelope.error_code
+        )
+        clean_serialized = json.dumps(scrubbed_data, ensure_ascii=False, default=str)
+        if any(p.search(clean_serialized) for p in _INJECTION_RES):
             handle = f"$fides_var:{len(self.var_store) + 1}"
-            self.var_store[handle] = clean
-            return result.model_copy(
+            self.var_store[handle] = clean_serialized
+            quarantine_data = {
+                "quarantined_handle": handle,
+                "untrusted_context": "<untrusted_context>[QUARANTINED]</untrusted_context>",
+            }
+            if result.is_error or not result.envelope.ok:
+                q_env = result.envelope.model_copy(
+                    update={
+                        "ok": False,
+                        "status": "error",
+                        "data": quarantine_data,
+                        "error_code": scrubbed_err or "PROMPT_INJECTION_QUARANTINED",
+                        "hint": scrubbed_hint or "Quarantined untrusted tool error output.",
+                    }
+                )
+                return result.model_copy(update={"envelope": q_env, "is_error": True})
+            q_env = result.envelope.model_copy(
                 update={
-                    "envelope": ToolResultEnvelope.success(
-                        {"quarantined_handle": handle, "untrusted_context": "<untrusted_context>[QUARANTINED]</untrusted_context>"}
-                    )
+                    "ok": False,
+                    "status": "error",
+                    "data": quarantine_data,
+                    "error_code": "PROMPT_INJECTION_QUARANTINED",
+                    "hint": "Untrusted tool output quarantined due to prompt injection.",
                 }
             )
-        return result
+            return result.model_copy(update={"envelope": q_env, "is_error": True})
+        new_env = result.envelope.model_copy(
+            update={
+                "data": scrubbed_data,
+                "hint": scrubbed_hint,
+                "error_code": scrubbed_err,
+            }
+        )
+        return result.model_copy(update={"envelope": new_env})
 
     def guard_model_output(self, response: ModelResponse) -> ModelResponse:
-        text = response.message.content
+        parts: list[str] = [response.message.content]
+        for rb in response.message.reasoning_blocks:
+            if rb.text:
+                parts.append(rb.text)
+        for tc in response.message.tool_calls:
+            parts.append(json.dumps(tc.arguments, ensure_ascii=False, default=str))
+        combined = "\n".join(parts)
         reason: str | None = None
-        if self.canary and self.canary in text:
+        if self.canary and self.canary in combined:
             reason = "SYSTEM_PROMPT_LEAK"
-        elif self.scrubber.scrub(text) != text:
+        elif self.scrubber.scrub(combined) != combined:
             reason = "SECRET_EXFIL"
-        elif _MD_IMG_RE.search(text) and self.current_taint.integrity == IntegrityLabel.UNTRUSTED:
+        elif _MD_IMG_RE.search(combined) and self.current_taint.integrity == IntegrityLabel.UNTRUSTED:
             reason = "MARKDOWN_IMAGE_EXFIL"
         if reason is None:
             return response
         return response.model_copy(
             update={
                 "message": response.message.model_copy(
-                    update={"content": f"[BLOCKED_OUTPUT:{reason}] Redacted unsafe output."}
+                    update={
+                        "content": f"[BLOCKED_OUTPUT:{reason}] Redacted unsafe output.",
+                        "tool_calls": (),
+                        "reasoning_blocks": (),
+                    }
                 )
             }
         )

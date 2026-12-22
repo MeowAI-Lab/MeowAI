@@ -18,7 +18,8 @@ COPY MeowHarness/src ./src
 COPY MeowHarness/.agents ./.agents
 
 RUN uv sync --locked --no-dev --extra server --extra security --extra observability \
-    && chown -R 10001:10001 /workspace
+    && mkdir -p /data \
+    && chown -R 10001:10001 /workspace /data
 
 USER 10001:10001
 EXPOSE 8090

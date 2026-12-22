@@ -26,7 +26,7 @@ from meowwiki.domain.context import RequestContext
 from meowwiki.wiki.models import WikiFrontmatter, WikiLogEntry, WikiPageRecord
 from meowwiki.wiki.store import SQLiteWikiStore
 
-_WARRANTY_CLAIM_RE = re.compile(r"(ML-[A-Z0-9-]+)[^\n。]*?(\d+)\s*年[^\n。]*?质保")
+_WARRANTY_CLAIM_RE = re.compile(r"\b([A-Z]{2,8}-[A-Z0-9-]+)\b[^\n。]*?(\d+)\s*年[^\n。]*?质保")
 _IGNORED_INDEX_SLUGS: frozenset[str] = frozenset({"index", "overview", "log"})
 
 
@@ -143,10 +143,10 @@ class WikiLinter:
                         )
                     )
 
-            # 3. Raw source anchor existence
+            # 3. Raw source anchor existence (checked even when raw_rel_paths is empty!)
             for raw_ref in fm.sources:
                 base_path = raw_ref.split("#", 1)[0]
-                if raw_rel_paths and base_path not in raw_rel_paths:
+                if base_path not in raw_rel_paths:
                     issues.append(
                         WikiLintIssue(
                             code="MISSING_RAW_SOURCE",
@@ -224,7 +224,10 @@ class WikiLinter:
             for target, count in wanted_counter.most_common(20)
         ]
 
-        has_high_or_structural = bool(broken_count or oversized_count or contradiction_count)
+        missing_raw_count = sum(1 for iss in issues if iss.code == "MISSING_RAW_SOURCE")
+        has_high_or_structural = bool(
+            broken_count or oversized_count or contradiction_count or missing_raw_count
+        )
         return WikiLintReport(
             total_pages=len(content_pages),
             healthy=not has_high_or_structural,
@@ -248,6 +251,8 @@ class WikiLinter:
         created_stubs: list[str] = []
 
         if create_stubs_for_broken_links:
+            non_pub_caller = ctx.acl_roles - {"public"}
+            safe_stub_acl = sorted(non_pub_caller) if non_pub_caller else ["public"]
             for item in report.wanted_pages:
                 target_slug = str(item["target_slug"]).strip("/")
                 if not target_slug or await self._store.get_page(ctx, target_slug) is not None:
@@ -267,7 +272,7 @@ class WikiLinter:
                         status="draft",
                         confidence="low",
                         tenant_id=ctx.tenant_id,
-                        acl_roles=sorted(ctx.acl_roles),
+                        acl_roles=safe_stub_acl,
                     ),
                     body=(
                         f"# {leaf}（待补充 Stub）\n\n"
@@ -275,7 +280,12 @@ class WikiLinter:
                         f"- [open-question] 该页面由红链自动创建，请补充来自 `raw/` 的权威原文资料。\n"
                     ),
                 )
-                await self._store.save_page(stub, reason="linter_autofix_stub", author_id=ctx.user_id)
+                await self._store.save_page(
+                    stub,
+                    reason="linter_autofix_stub",
+                    author_id=ctx.user_id,
+                    caller_ctx=ctx,
+                )
                 created_stubs.append(target_slug)
 
         swept = await self.sweep_reviews(ctx)
@@ -310,8 +320,9 @@ class WikiLinter:
         open_reviews = await self._store.list_reviews(ctx, status="open")
         resolved_count = 0
         for item in open_reviews:
+            # Never auto-close HIGH contradictions or retraction-generated stale reviews without human sign-off!
             if (
-                item.kind in ("broken_link", "orphan", "contradiction", "stale")
+                item.kind in ("broken_link", "orphan")
                 and item.slug not in active_by_kind.get(item.kind, set())
                 and await self._store.resolve_review(ctx, item.review_id, status="resolved")
             ):

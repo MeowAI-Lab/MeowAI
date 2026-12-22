@@ -436,13 +436,18 @@ class ContextCompactionCapability(BaseCapability):
                 "tool_result_spilled",
                 {"tool_name": result.tool_name, "sha256": spilled["sha256"], "chars": len(serialized)},
             )
-            return result.model_copy(
-                update={
-                    "envelope": ToolResultEnvelope.success(
-                        spilled,
-                        truncated=True,
-                        idempotency_key=result.envelope.idempotency_key,
-                    )
-                }
-            )
+            if not result.envelope.ok:
+                spilled_env = ToolResultEnvelope.failure(
+                    error_code=result.envelope.error_code or "TOOL_ERROR_SPILLED",
+                    hint=result.envelope.hint or "Tool returned a large error payload; inspect spilled artifact.",
+                    data=spilled,
+                    idempotency_key=result.envelope.idempotency_key,
+                )
+            else:
+                spilled_env = ToolResultEnvelope.success(
+                    spilled,
+                    truncated=True,
+                    idempotency_key=result.envelope.idempotency_key,
+                )
+            return result.model_copy(update={"envelope": spilled_env})
         return result

@@ -13,11 +13,11 @@ Solves two classic realtime voice UX failures:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
-from meowvoice.codecs.audio import pcm16_rms_level
-from meowvoice.models import AudioFormat, VadProvisionalState
+from meowvoice.codecs.audio import convert_audio_bytes, pcm16_rms_level
+from meowvoice.models import AudioCodec, AudioFormat, VadProvisionalState
 
 VadActionType = Literal[
     "none",
@@ -68,8 +68,8 @@ class ProvisionalVadEngine:
         self._total_triggers: int = 0
         self._false_barge_ins: int = 0
         self._confirmed_barge_ins: int = 0
-        self._captured_speech_chunks: list[bytes] = field(default_factory=list)
-        self._captured_speech_chunks = []
+        self._max_captured_chunks: int = 500
+        self._captured_speech_chunks: deque[bytes] = deque(maxlen=self._max_captured_chunks)
 
     def push_audio_frame(
         self,
@@ -78,9 +78,17 @@ class ProvisionalVadEngine:
         provisional_item_id: str,
         assistant_is_playing: bool,
     ) -> VadDecision:
-        """Ingest PCM16 frame; maintain 0.25s pre-roll ring and provisionally pause on onset."""
+        """Ingest audio frame; maintain 0.25s pre-roll ring and provisionally pause on onset."""
         frame_ms = self.audio_format.ms_for_bytes(len(pcm16_frame))
-        rms = pcm16_rms_level(pcm16_frame)
+        if self.audio_format.codec == AudioCodec.PCM16:
+            rms_pcm = pcm16_frame
+        else:
+            rms_pcm = convert_audio_bytes(
+                pcm16_frame,
+                self.audio_format,
+                AudioFormat(codec=AudioCodec.PCM16, sample_rate_hz=self.audio_format.sample_rate_hz),
+            )
+        rms = pcm16_rms_level(rms_pcm)
 
         if self._state == VadProvisionalState.IDLE:
             self._append_ring(pcm16_frame, frame_ms)
@@ -88,7 +96,8 @@ class ProvisionalVadEngine:
                 self._total_triggers += 1
                 self._provisional_item_id = provisional_item_id
                 padded = b"".join(f.data for f in self._ring)
-                self._captured_speech_chunks = [padded]
+                self._captured_speech_chunks.clear()
+                self._captured_speech_chunks.append(padded)
                 if assistant_is_playing:
                     self._state = VadProvisionalState.PROVISIONAL_PAUSED
                     return VadDecision(

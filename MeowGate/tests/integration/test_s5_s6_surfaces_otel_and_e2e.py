@@ -116,8 +116,9 @@ def test_rest_ndjson_a2a_oauth_dns_guard_and_stateless_mcp(tmp_path: Path) -> No
         assert client.get("/.well-known/oauth-protected-resource").json()["token_passthrough_allowed"] is False
         assert client.get("/.well-known/agent-card.json").json()["protocol"] == "a2a/1.0"
 
-        # Negative security checks (W0-02, W0-03): reject unsigned/missing/forged Bearer & unauth kill-switch
-        assert client.get("/v1/health", headers={"Host": "evil.attacker.com"}).status_code == 403
+        # Negative security checks (W0-02, W0-03): reject untrusted Host on API endpoints, allow K8s probes
+        assert client.get("/.well-known/agent-card.json", headers={"Host": "evil.attacker.com"}).status_code == 403
+        assert client.get("/healthz", headers={"Host": "10.244.0.15:8095"}).status_code == 200
         assert client.post("/v1/route", json={"text": "hi"}).status_code == 401
         assert client.post("/v1/route", json={"text": "hi"}, headers={"Authorization": "Bearer tenant:t2:admin"}).status_code == 401
         assert client.post("/v1/route", json={"text": "hi"}, headers={**user_hdr, "X-Audience": "other_service"}).status_code == 403
@@ -163,7 +164,8 @@ def test_rest_ndjson_a2a_oauth_dns_guard_and_stateless_mcp(tmp_path: Path) -> No
         assert r_stream.status_code == 200 and r_stream.headers["x-accel-buffering"] == "no"
         nd_lines = [json.loads(ln) for ln in r_stream.text.strip().splitlines()]
         assert [ln["item_id"] for ln in nd_lines] == ["a1", "a2"]
-        assert client.get("/v1/metrics").status_code == 200
+        assert client.get("/v1/metrics").status_code == 401
+        assert client.get("/v1/metrics", headers=user_hdr).status_code == 200
 
         # Authorized admin kill switch works & restores
         ks_on = client.post("/v1/admin/kill-switch", json={"level": "global_kill"}, headers=admin_hdr)

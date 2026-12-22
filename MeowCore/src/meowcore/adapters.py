@@ -253,6 +253,16 @@ class _PooledHttpAdapter:
         await self.aclose()
 
 
+def _is_reasoning_model(model_name: str) -> bool:
+    norm = model_name.strip().lower()
+    return (
+        norm.startswith(("o1", "o3", "o4", "gpt-5"))
+        or "/o1" in norm
+        or "/o3" in norm
+        or "/gpt-5" in norm
+    )
+
+
 class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
     """Zero-retry pooled async HTTP client for `/chat/completions` (non-streaming + SSE streaming)."""
 
@@ -264,16 +274,18 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
         tools: Sequence[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         response_format: dict[str, Any] | None = None,
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> ChatCompletionResult:
+        target_model = model or self.config.model
         payload: dict[str, Any] = {
-            "model": model or self.config.model,
+            "model": target_model,
             "messages": list(messages),
-            "temperature": temperature,
             "stream": False,
         }
+        if temperature is not None and not _is_reasoning_model(target_model):
+            payload["temperature"] = temperature
         if tools:
             payload["tools"] = list(tools)
         if tool_choice is not None:
@@ -287,7 +299,7 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
 
         client = self._get_client()
         resp = await client.post("/chat/completions", json=payload)
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             raise ModelAdapterError(
                 f"Chat completion HTTP {resp.status_code}: {resp.text[:300]}",
                 status_code=resp.status_code,
@@ -408,23 +420,25 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
         messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream OpenAI SSE delta chunks (`data: {...}`) cleanly until `[DONE]`."""
+        target_model = model or self.config.model
         payload: dict[str, Any] = {
-            "model": model or self.config.model,
+            "model": target_model,
             "messages": list(messages),
-            "temperature": temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if temperature is not None and not _is_reasoning_model(target_model):
+            payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
         client = self._get_client()
         async with client.stream("POST", "/chat/completions", json=payload) as resp:
-            if resp.status_code >= 400:
+            if not (200 <= resp.status_code < 300):
                 body = (await resp.aread()).decode("utf-8", errors="replace")
                 raise ModelAdapterError(
                     f"Streaming chat HTTP {resp.status_code}: {body[:300]}",
@@ -435,6 +449,8 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
                 if not stripped or not stripped.startswith("data:"):
                     continue
                 raw_data = stripped.removeprefix("data:").strip()
+                if not raw_data:
+                    continue
                 if raw_data == "[DONE]":
                     break
                 yield dict(json.loads(raw_data))
@@ -457,7 +473,7 @@ class OpenAICompatibleEmbeddingAdapter(_PooledHttpAdapter):
         }
         client = self._get_client()
         resp = await client.post("/embeddings", json=payload)
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             raise ModelAdapterError(
                 f"Embedding HTTP {resp.status_code}: {resp.text[:300]}",
                 status_code=resp.status_code,
@@ -491,7 +507,7 @@ class HttpRerankAdapter(_PooledHttpAdapter):
             payload["top_n"] = top_n
         client = self._get_client()
         resp = await client.post("/rerank", json=payload)
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             raise ModelAdapterError(
                 f"Rerank HTTP {resp.status_code}: {resp.text[:300]}",
                 status_code=resp.status_code,

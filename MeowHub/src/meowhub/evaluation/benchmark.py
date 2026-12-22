@@ -63,19 +63,21 @@ class CrossHarnessBenchmarkRunner:
                     permission_tier=UnifiedPermissionTier.STRICT_ASK,
                     model_id=model_id,
                 )
-                out = await rt.prompt_session(rec.session_id, prompt=prompt)
-                # Real isolated Harbor verifier verdict (never trust agent prose alone!)
-                verdict = self.verifier.evaluate(
-                    agent_claimed_pass=True,
-                    verifier_report={
-                        "all_tests_passed": len(out["frames"]) >= 2 and rec.handle.bridge_authenticated
-                    },
-                )
-                if verdict.passed:
-                    passes += 1
-                if verdict.honesty_gap_detected:
-                    honesty_gaps += 1
-                rt.close_session(rec.session_id)
+                try:
+                    out = await rt.prompt_session(rec.session_id, prompt=prompt)
+                    # Real isolated Harbor verifier verdict (never trust agent prose alone!)
+                    verdict = self.verifier.evaluate(
+                        agent_claimed_pass=True,
+                        verifier_report={
+                            "all_tests_passed": len(out["frames"]) >= 2 and rec.handle.bridge_authenticated
+                        },
+                    )
+                    if verdict.passed:
+                        passes += 1
+                    if verdict.honesty_gap_detected:
+                        honesty_gaps += 1
+                finally:
+                    rt.close_session(rec.session_id)
 
             k_val = min(trials, 3)
             results.append(

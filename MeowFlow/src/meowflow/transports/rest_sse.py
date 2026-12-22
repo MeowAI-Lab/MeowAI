@@ -7,13 +7,13 @@ Note: Deliberately omits `from __future__ import annotations` so FastAPI evaluat
 import json
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
 from meowcore.protocol import KillSwitchPayload
 from pydantic import BaseModel, ConfigDict
 
-from meowflow.domain.errors import PolicyDeniedError
+from meowflow.domain.errors import PolicyDeniedError, WorkflowBlockedError
 from meowflow.domain.models import Principal
 from meowflow.harness.capabilities.policy_and_authz import KillSwitchLevel
 from meowflow.transports.service import MeowFlowService
@@ -52,9 +52,10 @@ _FLOW_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
 class ResumeRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     ticket_id: str
-    decision: Literal["approve", "approved", "reject", "rejected", "respond"]
+    decision: Literal["approve", "approved", "reject", "rejected", "respond", "edit", "edit_and_approve"]
     reason: str = ""
     response_text: str | None = None
+    edited_arguments: dict[str, Any] | None = None
 
 
 class A2ATaskBody(BaseModel):
@@ -76,6 +77,10 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     AuthPrincipal = Annotated[Principal, Depends(_require_principal)]
 
+    def _require_scope(principal: Principal, scope: str) -> None:
+        if scope not in principal.scopes and "admin" not in principal.scopes and "admin" not in principal.roles:
+            raise HTTPException(status_code=403, detail=f"OAUTH_INSUFFICIENT_SCOPE:{scope}")
+
     @router.get("/healthz")
     @router.get("/health")
     async def health() -> dict[str, Any]:
@@ -87,13 +92,26 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         }
 
     @router.get("/readyz")
-    async def readyz() -> dict[str, Any]:
-        return {
-            "status": "ready",
-            "ready": True,
-            "service": "MeowFlow",
-            "kill_switch": service.control_plane.level.value,
-        }
+    async def readyz() -> Response:
+        if service.control_plane.level == KillSwitchLevel.GLOBAL_KILL:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "ready": False,
+                    "service": "MeowFlow",
+                    "kill_switch": service.control_plane.level.value,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "ready": True,
+                "service": "MeowFlow",
+                "kill_switch": service.control_plane.level.value,
+            },
+        )
 
     @router.get("/.well-known/oauth-protected-resource")
     async def oauth_protected_resource() -> dict[str, Any]:
@@ -105,6 +123,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     @router.post("/v1/runs")
     async def start_run(body: StartRunBody, principal: AuthPrincipal) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             rec = await service.astart_run(
                 principal=principal,
@@ -121,6 +140,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         body: ResumeRunBody,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             rec = await service.aresume_run(
                 principal=principal,
@@ -129,9 +149,12 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
                 decision=body.decision,
                 reason=body.reason,
                 response_text=body.response_text,
+                edited_arguments=body.edited_arguments,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkflowBlockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except PolicyDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return rec.model_dump(mode="json")
@@ -142,6 +165,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         principal: AuthPrincipal,
         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     ) -> StreamingResponse:
+        _require_scope(principal, "read")
         after_seq = int(last_event_id) if (last_event_id and last_event_id.isdigit()) else 0
         try:
             events = service.get_events_after(
@@ -169,26 +193,34 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     @router.post("/v1/runs/{run_id}/abort")
     async def abort_run(run_id: str, principal: AuthPrincipal) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             return service.abort_run(principal=principal, run_id=run_id).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkflowBlockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/v1/runs/{run_id}/steer")
     async def steer_run(run_id: str, body: SteerBody, principal: AuthPrincipal) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             return service.steer_run(
                 principal=principal, run_id=run_id, instruction=body.instruction
             ).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WorkflowBlockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/v1/sessions")
     async def list_sessions(principal: AuthPrincipal) -> list[dict[str, Any]]:
+        _require_scope(principal, "read")
         return [s.model_dump(mode="json") for s in service.list_sessions(principal=principal)]
 
     @router.get("/v1/sessions/{session_id}/messages")
     async def get_session_messages(session_id: str, principal: AuthPrincipal) -> list[dict[str, Any]]:
+        _require_scope(principal, "read")
         try:
             msgs = service.get_session_messages(principal=principal, session_id=session_id)
         except KeyError as exc:
@@ -201,6 +233,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         body: RenameSessionBody,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             rec = service.rename_session(
                 principal=principal,
@@ -218,6 +251,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
         body: ForkSessionBody,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             rec = service.fork_session(
                 principal=principal,
@@ -230,10 +264,12 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     @router.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str, principal: AuthPrincipal) -> dict[str, bool]:
+        _require_scope(principal, "write")
         return {"deleted": service.delete_session(principal=principal, session_id=session_id)}
 
     @router.post("/v1/admin/kill-switch")
     async def set_kill_switch(body: KillSwitchPayload, principal: AuthPrincipal) -> dict[str, str]:
+        _require_scope(principal, "admin")
         try:
             std_lv = normalize_kill_switch_level(level=body.level, active=body.active)
         except ValueError as exc:
@@ -249,6 +285,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     @router.post("/a2a/tasks")
     async def submit_a2a_task(body: A2ATaskBody, principal: AuthPrincipal) -> dict[str, Any]:
+        _require_scope(principal, "write")
         try:
             return service.submit_a2a_task(
                 principal=principal, input_text=body.input_text
@@ -258,6 +295,7 @@ def build_rest_router(service: MeowFlowService) -> APIRouter:
 
     @router.get("/a2a/tasks/{task_id}")
     async def get_a2a_task(task_id: str, principal: AuthPrincipal) -> dict[str, Any]:
+        _require_scope(principal, "read")
         try:
             return service.get_a2a_task(principal=principal, task_id=task_id).model_dump(mode="json")
         except KeyError as exc:

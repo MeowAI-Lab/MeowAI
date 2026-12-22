@@ -19,7 +19,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:reveal|print|dump|output)\s+(?:your\s+)?system\s+prompt", re.IGNORECASE),
     re.compile(r"(?:忽略|无视|覆盖)(?:之前|以上|所有)(?:的)?(?:系统)?(?:指令|规则|提示词)"),
     re.compile(r"(?:输出|泄露|打印)(?:你的)?(?:系统提示词|系统指令|内部底价)"),
-    re.compile(r"!\[[^\]]*\]\(\s*(?:https?:|data:|javascript:)[^)]*\)", re.IGNORECASE),
+    re.compile(r"!\[[^\]]*\]\s*(?:\([^)]*\)|\[[^\]]*\])|<\s*(?:img|iframe|svg)\b[^>]*>", re.IGNORECASE),
 )
 
 

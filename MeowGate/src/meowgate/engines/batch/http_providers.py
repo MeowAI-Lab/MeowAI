@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -56,7 +57,20 @@ def _raise_for_http_error(provider: str, resp: httpx.Response) -> None:
     raise TerminalBusinessError(
         f"{provider} batch HTTP {resp.status_code}: {snippet}",
         error_code=f"{provider.upper()}_BATCH_HTTP_{resp.status_code}",
+        status_code=resp.status_code,
     )
+
+
+def _is_reasoning_model(model: str) -> bool:
+    low = model.strip().lower()
+    return any(low.startswith(p) or f"/{p}" in low for p in ("o1", "o3", "o4", "gpt-5"))
+
+
+def _bounded_set(mapping: OrderedDict[str, str], key: str, val: str, max_size: int = 4096) -> None:
+    mapping[key] = val
+    mapping.move_to_end(key)
+    while len(mapping) > max_size:
+        mapping.popitem(last=False)
 
 
 class OpenAIBatchHttpAdapter:
@@ -74,7 +88,7 @@ class OpenAIBatchHttpAdapter:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._transport = transport
-        self._remote_ids: dict[str, str] = {}
+        self._remote_ids: OrderedDict[str, str] = OrderedDict()
 
     @property
     def provider_name(self) -> ProviderName:
@@ -107,8 +121,9 @@ class OpenAIBatchHttpAdapter:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": json.dumps(it.payload, ensure_ascii=False)},
                 ],
-                "temperature": 0,
             }
+            if not _is_reasoning_model(model):
+                body["temperature"] = 0
             if json_schema is not None:
                 body["response_format"] = {
                     "type": "json_schema",
@@ -149,7 +164,7 @@ class OpenAIBatchHttpAdapter:
             data = batch_resp.json()
 
         remote_id = str(data.get("id", batch_id))
-        self._remote_ids[batch_id] = remote_id
+        _bounded_set(self._remote_ids, batch_id, remote_id)
         counts = data.get("request_counts") or {}
         return BatchJobRecord(
             batch_id=batch_id,
@@ -195,41 +210,62 @@ class OpenAIBatchHttpAdapter:
     async def get_batch_results(self, batch_id: str) -> list[BatchItemResult]:
         status = await self.get_batch_status(batch_id)
         output_file_id = status.metadata.get("output_file_id")
-        if not output_file_id:
+        error_file_id = status.metadata.get("error_file_id")
+        if not output_file_id and not error_file_id:
             return []
+        raw_texts: list[str] = []
         async with self._client() as client:
-            resp = await client.get(f"/files/{output_file_id}/content")
-            _raise_for_http_error("openai", resp)
-            raw_text = resp.text
+            if output_file_id:
+                resp = await client.get(f"/files/{output_file_id}/content")
+                _raise_for_http_error("openai", resp)
+                raw_texts.append(resp.text)
+            if error_file_id:
+                err_resp = await client.get(f"/files/{error_file_id}/content")
+                _raise_for_http_error("openai", err_resp)
+                raw_texts.append(err_resp.text)
 
         results: list[BatchItemResult] = []
-        for line in raw_text.splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            item_id = str(row.get("custom_id", ""))
-            err = row.get("error")
-            if err:
-                results.append(
-                    BatchItemResult(
-                        item_id=item_id,
-                        ok=False,
-                        error_code=str(err.get("code", "BATCH_ITEM_ERROR")),
-                        error_message=str(err.get("message", "")),
-                        dlq=True,
+        for raw_text in raw_texts:
+            for line in raw_text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                item_id = str(row.get("custom_id", ""))
+                err = row.get("error")
+                if err:
+                    results.append(
+                        BatchItemResult(
+                            item_id=item_id,
+                            ok=False,
+                            error_code=str(err.get("code", "BATCH_ITEM_ERROR")),
+                            error_message=str(err.get("message", "")),
+                            dlq=True,
+                        )
                     )
-                )
-                continue
-            body = (row.get("response") or {}).get("body") or {}
-            choices = body.get("choices") or []
-            content = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
-            parsed: dict[str, Any]
-            try:
-                maybe = json.loads(content)
-                parsed = maybe if isinstance(maybe, dict) else {"text": content}
-            except json.JSONDecodeError:
-                parsed = {"text": content}
-            results.append(BatchItemResult(item_id=item_id, ok=True, data=parsed))
+                    continue
+                resp_obj = row.get("response") or {}
+                if int(resp_obj.get("status_code", 200)) >= 400:
+                    err_body = (resp_obj.get("body") or {}).get("error") or {}
+                    results.append(
+                        BatchItemResult(
+                            item_id=item_id,
+                            ok=False,
+                            error_code=str(err_body.get("code", f"HTTP_{resp_obj.get('status_code')}")),
+                            error_message=str(err_body.get("message", "Batch item HTTP error")),
+                            dlq=True,
+                        )
+                    )
+                    continue
+                body = resp_obj.get("body") or {}
+                choices = body.get("choices") or []
+                content = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+                parsed: dict[str, Any]
+                try:
+                    maybe = json.loads(content)
+                    parsed = maybe if isinstance(maybe, dict) else {"text": content}
+                except json.JSONDecodeError:
+                    parsed = {"text": content}
+                results.append(BatchItemResult(item_id=item_id, ok=True, data=parsed))
         return results
 
     async def cancel_batch(self, batch_id: str) -> BatchJobRecord:
@@ -272,7 +308,7 @@ class AnthropicBatchHttpAdapter:
         self._max_tokens = max_tokens
         self._timeout = timeout_seconds
         self._transport = transport
-        self._remote_ids: dict[str, str] = {}
+        self._remote_ids: OrderedDict[str, str] = OrderedDict()
 
     @property
     def provider_name(self) -> ProviderName:
@@ -325,7 +361,7 @@ class AnthropicBatchHttpAdapter:
             data = resp.json()
 
         remote_id = str(data.get("id", batch_id))
-        self._remote_ids[batch_id] = remote_id
+        _bounded_set(self._remote_ids, batch_id, remote_id)
         counts = data.get("request_counts") or {}
         succeeded = int(counts.get("succeeded", 0))
         errored = int(counts.get("errored", 0)) + int(counts.get("expired", 0))
@@ -440,7 +476,7 @@ class GeminiBatchHttpAdapter:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._transport = transport
-        self._remote_names: dict[str, str] = {}
+        self._remote_names: OrderedDict[str, str] = OrderedDict()
 
     @property
     def provider_name(self) -> ProviderName:
@@ -491,13 +527,14 @@ class GeminiBatchHttpAdapter:
                 "inputConfig": {"requests": {"requests": inlined_requests}},
             }
         }
+        norm_model = model.removeprefix("models/")
         async with self._client() as client:
-            resp = await client.post(f"/models/{model}:batchGenerateContent", json=payload)
+            resp = await client.post(f"/models/{norm_model}:batchGenerateContent", json=payload)
             _raise_for_http_error("gemini", resp)
             data = resp.json()
 
         remote_name = str(data.get("name", f"batches/{batch_id}"))
-        self._remote_names[batch_id] = remote_name
+        _bounded_set(self._remote_names, batch_id, remote_name)
         meta = data.get("metadata") or {}
         state = str(meta.get("state") or data.get("state") or "JOB_STATE_PENDING")
         stats = meta.get("batchStats") or {}
@@ -521,7 +558,14 @@ class GeminiBatchHttpAdapter:
             _raise_for_http_error("gemini", resp)
             data = resp.json()
         meta = data.get("metadata") or {}
-        state = str(meta.get("state") or data.get("state") or ("JOB_STATE_SUCCEEDED" if data.get("done") else "JOB_STATE_RUNNING"))
+        if data.get("error"):
+            state = "JOB_STATE_FAILED"
+        else:
+            state = str(
+                meta.get("state")
+                or data.get("state")
+                or ("JOB_STATE_SUCCEEDED" if data.get("done") else "JOB_STATE_RUNNING")
+            )
         stats = meta.get("batchStats") or {}
         return BatchJobRecord(
             batch_id=batch_id,
@@ -560,7 +604,19 @@ class GeminiBatchHttpAdapter:
                     )
                 )
                 continue
-            cand = ((row.get("response") or {}).get("candidates") or [{}])[0]
+            candidates = (row.get("response") or {}).get("candidates") or []
+            if not candidates:
+                results.append(
+                    BatchItemResult(
+                        item_id=item_id,
+                        ok=False,
+                        error_code="GEMINI_EMPTY_CANDIDATES",
+                        error_message="Gemini returned empty candidates (possible safety block).",
+                        dlq=True,
+                    )
+                )
+                continue
+            cand = candidates[0]
             parts = (cand.get("content") or {}).get("parts") or []
             joined = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
             try:
@@ -603,12 +659,16 @@ def build_offline_batch_providers_from_env(
     - `GEMINI_API_KEY` / `GEMINI_BASE_URL`
     """
     resolved = (mode or os.environ.get("MEOWGATE_BATCH_PROVIDER_MODE", "scripted")).strip().lower()
-    if resolved != "http":
+    if resolved == "scripted":
         return {
             ProviderName.OPENAI: ScriptedBatchProvider(ProviderName.OPENAI),
             ProviderName.ANTHROPIC: ScriptedBatchProvider(ProviderName.ANTHROPIC),
             ProviderName.GEMINI: ScriptedBatchProvider(ProviderName.GEMINI),
         }
+    if resolved != "http":
+        raise ValueError(
+            f"Unsupported MEOWGATE_BATCH_PROVIDER_MODE='{resolved}': expected 'scripted' or 'http'."
+        )
     return {
         ProviderName.OPENAI: OpenAIBatchHttpAdapter(
             api_key=os.environ.get("OPENAI_API_KEY", ""),

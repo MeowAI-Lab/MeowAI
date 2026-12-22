@@ -59,7 +59,7 @@ class LegalComplianceSpeechStore:
 
     RISKY_PROMISE_PATTERNS = (
         re.compile(r"(?:私下返点|免审批|口头承诺|无条件退款|包过|保本|100%保证|绝对收益)"),
-        re.compile(r"(?:[一二三四五六八九十\d\.]+折|免费赠送|私下优惠)"),
+        re.compile(r"(?:[一二三四五六七八九十\d\.]+折|免费赠送|私下优惠)"),
     )
 
     STATIC_SAFE_FALLBACK = (

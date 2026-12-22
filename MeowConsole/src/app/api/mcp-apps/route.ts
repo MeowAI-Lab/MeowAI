@@ -1,23 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { resolvePrincipalFromRequest, verifyMutationSecurity } from "@/server/auth/session";
+import {
+  attachSessionCookies,
+  resolvePrincipalFromRequest,
+  verifyMutationSecurity,
+} from "@/server/auth/session";
 import { getConsoleRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal, newlyIssuedCookie } = auth;
   const uri = req.nextUrl.searchParams.get("uri");
   if (!uri) {
     return NextResponse.json({ error: "MISSING_MCP_APP_URI" }, { status: 400 });
   }
-  const app = getConsoleRuntime().getMcpApp(uri);
+  const app = getConsoleRuntime().getMcpApp(principal.tenantId, uri);
   if (!app) {
     return NextResponse.json({ error: "UNKNOWN_MCP_APP_URI" }, { status: 404 });
   }
-  return NextResponse.json({
+  const res = NextResponse.json({
     resourceUri: app.resourceUri,
     title: app.title,
     mimeType: "text/html+mcp",
@@ -25,12 +33,16 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     html: app.html,
     allowedTools: app.allowedTools,
   });
+  if (newlyIssuedCookie) {
+    attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
+  }
+  return res;
 }
 
 const ReverseToolSchema = z.object({
   resourceUri: z.string(),
   toolName: z.string(),
-  arguments: z.record(z.unknown()).default({}),
+  arguments: z.record(z.string(), z.unknown()).default({}),
   sessionId: z.string().default("sess_mcp_app"),
   runId: z.string().optional(),
 });
@@ -40,7 +52,11 @@ const ReverseToolSchema = z.object({
  * Deny-by-Default allowlist; L2 writes NEVER execute silently — they mint a real HMAC-protected HITL ticket!
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
@@ -51,7 +67,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const { resourceUri, toolName, arguments: args, sessionId, runId } = parsed.data;
   const runtimeSvc = getConsoleRuntime();
-  if (!runtimeSvc.isMcpAppToolAllowed(resourceUri, toolName)) {
+  if (!runtimeSvc.isMcpAppToolAllowed(principal.tenantId, resourceUri, toolName)) {
     return NextResponse.json(
       {
         error: "MCP_APP_TOOL_DENIED",
@@ -61,11 +77,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
   }
 
-  const ops = runtimeSvc.getOpsSnapshot();
+  const ops = runtimeSvc.getOpsSnapshot(principal.tenantId);
   const ticket = runtimeSvc.approvals.createTicket({
     runId: runId ?? `run_mcpapp_${randomUUID().slice(0, 8)}`,
     sessionId,
-    backend: "meowharness",
+    backend: "mcp_app",
+    localOnly: true,
     tenantId: principal.tenantId,
     requesterId: principal.userId,
     actionType: "mcp_app_reverse_tool",

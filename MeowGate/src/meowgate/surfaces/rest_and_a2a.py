@@ -8,8 +8,8 @@ from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
-from meowcore.config_base import validate_production_secret
+from fastapi.responses import JSONResponse, StreamingResponse
+from meowcore.config_base import resolve_strict_environment, validate_production_secret
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
 from meowcore.protocol import (
     BearerAuthError,
@@ -172,7 +172,7 @@ def build_rest_router(
     environment: str | None = None,
 ) -> APIRouter:
     router = APIRouter()
-    resolved_env = environment or os.environ.get("MEOWGATE_ENV", "dev")
+    resolved_env = resolve_strict_environment("MEOWGATE", explicit=environment)
     resolved_secret = auth_hmac_secret or os.environ.get("MEOWGATE_HMAC_SECRET", DEFAULT_DEV_GATE_HMAC_SECRET)
     resolved_admin_token = admin_bearer_token or os.environ.get(
         "MEOWGATE_ADMIN_TOKEN", DEFAULT_DEV_GATE_ADMIN_TOKEN
@@ -221,18 +221,31 @@ def build_rest_router(
         }
 
     @router.get("/readyz")
-    async def readyz() -> dict[str, Any]:
+    async def readyz() -> Response:
+        if sidecar.kill_switch.global_kill:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "ready": False,
+                    "service": "MeowGate",
+                    "kill_switch": "global_kill",
+                },
+            )
         ks_level = (
-            "global_kill"
-            if sidecar.kill_switch.global_kill
+            "degraded_read_only"
+            if sidecar.kill_switch.force_human_fallback
             else ("tool_shedding" if sidecar.kill_switch.shed_lanes else "normal")
         )
-        return {
-            "status": "ready",
-            "ready": True,
-            "service": "MeowGate",
-            "kill_switch": ks_level,
-        }
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ready",
+                "ready": True,
+                "service": "MeowGate",
+                "kill_switch": ks_level,
+            },
+        )
 
     @router.post("/v1/admin/kill-switch")
     async def set_kill_switch(body: KillSwitchPayload, _admin: AdminPrincipal) -> dict[str, Any]:
@@ -246,11 +259,15 @@ def build_rest_router(
             sidecar.kill_switch.force_human_fallback = False
         elif resolved == StandardKillSwitchLevel.GLOBAL_KILL:
             sidecar.kill_switch.global_kill = True
+            sidecar.kill_switch.shed_lanes.clear()
+            sidecar.kill_switch.force_human_fallback = False
         elif resolved == StandardKillSwitchLevel.TOOL_SHEDDING:
             sidecar.kill_switch.global_kill = False
+            sidecar.kill_switch.force_human_fallback = False
             sidecar.kill_switch.shed_lanes = set(body.shed_lanes or ["batch", "extraction"])
         elif resolved == StandardKillSwitchLevel.DEGRADED_READ_ONLY:
             sidecar.kill_switch.global_kill = False
+            sidecar.kill_switch.shed_lanes.clear()
             sidecar.kill_switch.force_human_fallback = True
         return {
             "ok": True,
@@ -375,13 +392,13 @@ def build_rest_router(
         body: SubmitBatchApiRequest,
         principal: AuthPrincipal,
     ) -> dict[str, Any]:
-        del principal
         rec = await sidecar.submit_offline_batch(
             provider=body.provider,
             batch_id=body.batch_id,
             model=body.model,
             items=body.items,
             system_prompt=body.system_prompt,
+            tenant_id=principal.tenant_id,
         )
         return rec.model_dump(mode="json")
 
@@ -389,11 +406,15 @@ def build_rest_router(
     async def stream_batch_jsonl(
         provider: ProviderName,
         batch_id: str,
-        _principal: AuthPrincipal,
+        principal: AuthPrincipal,
     ) -> StreamingResponse:
-        """Streams completed batch items as NDJSON/JSONL with Nginx proxy_buffering disabled."""
+        """Streams completed batch items as NDJSON/JSONL scoped strictly to verified principal.tenant_id."""
         try:
-            results = await sidecar.batch_engine.get_offline_batch_results(provider=provider, batch_id=batch_id)
+            results = await sidecar.batch_engine.get_offline_batch_results(
+                provider=provider,
+                batch_id=batch_id,
+                tenant_id=principal.tenant_id,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.") from exc
 
@@ -408,7 +429,7 @@ def build_rest_router(
         )
 
     @router.get("/v1/metrics")
-    async def metrics() -> dict[str, Any]:
+    async def metrics(_principal: AuthPrincipal) -> dict[str, Any]:
         return {
             "unit_economics": sidecar.telemetry.unit_economics_snapshot(),
             "l1_cache": {"hits": sidecar.gateway.l1_cache.hits, "misses": sidecar.gateway.l1_cache.misses},

@@ -68,7 +68,9 @@ async def test_p11_temporal_bridge_config_and_psycopg_dbos_store() -> None:
         )
     )
     kwargs = bridge.build_activity_timeout_kwargs()
-    assert kwargs["maximum_attempts"] == 4
+    rp = kwargs["retry_policy"]
+    max_att = rp["maximum_attempts"] if isinstance(rp, dict) else rp.maximum_attempts
+    assert max_att == 4
     assert kwargs["start_to_close_timeout"].total_seconds() == 45.0
 
     executed_sql: list[tuple[str, tuple[Any, ...] | None]] = []

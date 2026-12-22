@@ -18,8 +18,11 @@ class AsyncDaemonInbox:
 
     _event: asyncio.Event = field(default_factory=asyncio.Event)
     _items: list[dict[str, Any]] = field(default_factory=list)
+    max_items: int = 1000
 
     def push(self, item: dict[str, Any]) -> None:
+        if len(self._items) >= self.max_items:
+            del self._items[: len(self._items) - self.max_items + 1]
         self._items.append(dict(item))
         self._event.set()
 
@@ -109,12 +112,17 @@ class AlwaysOnDaemon:
                 f"Unattended cron '{job_id}' cannot run {tier.value} mutations.",
                 rule_id="CRON_L2_FORBIDDEN",
             )
-        self.last_fired[job_id] = self.clock.monotonic_seconds()
         if dry_run:
+            if len(self.last_fired) >= 10_000 and job_id not in self.last_fired:
+                self.last_fired.pop(next(iter(self.last_fired)))
+            self.last_fired[job_id] = self.clock.monotonic_seconds()
             return {"job_id": job_id, "dry_run": True, "real_send": False}
         if not self.server_credentials_configured:
             raise PolicyDeniedError(
                 f"Cron '{job_id}' needs server credentials when dry_run=False.",
                 rule_id="CRON_MISSING_CREDS",
             )
+        if len(self.last_fired) >= 10_000 and job_id not in self.last_fired:
+            self.last_fired.pop(next(iter(self.last_fired)))
+        self.last_fired[job_id] = self.clock.monotonic_seconds()
         return {"job_id": job_id, "dry_run": False, "real_send": True}

@@ -40,10 +40,18 @@ class RuntimeControlPlane:
         self.force_human_escalation = False
         self.shedded_tools.difference_update(_WIKI_WRITE_TOOLS)
 
-    def apply_standard_level(self, level: StandardKillSwitchLevel, reason: str = "") -> None:
+    def apply_standard_level(
+        self,
+        level: StandardKillSwitchLevel,
+        reason: str = "",
+        *,
+        shed_lanes: list[str] | None = None,
+    ) -> None:
         """Apply unified MeowCore KillSwitchLevel directly to this authoritative control plane."""
         if level == StandardKillSwitchLevel.NORMAL:
             self.deactivate_kill_switch()
+            if shed_lanes is not None:
+                self.shedded_tools.clear()
             return
         if level == StandardKillSwitchLevel.GLOBAL_KILL:
             self.activate_kill_switch(reason or "global_kill")
@@ -51,7 +59,12 @@ class RuntimeControlPlane:
         self.kill_switch_active = False
         self.kill_switch_level = level.value
         self.kill_switch_reason = reason or level.value
-        self.shedded_tools.update(_WIKI_WRITE_TOOLS)
+        if shed_lanes:
+            for lane in shed_lanes:
+                if lane.strip():
+                    self.shedded_tools.add(lane.strip())
+        else:
+            self.shedded_tools.update(_WIKI_WRITE_TOOLS)
         self.force_human_escalation = level == StandardKillSwitchLevel.DEGRADED_READ_ONLY
 
     def shed_tool(self, tool_name: str) -> None:

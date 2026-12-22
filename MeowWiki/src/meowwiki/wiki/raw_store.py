@@ -106,12 +106,16 @@ def safe_utf8_filename(name: str, *, suffix: str = ".md", max_bytes: int = 200) 
 
 def assert_raw_immutable_for_agent(rel_path: str) -> None:
     """Hard-block any agent write/delete targeting immutable `raw/` or protected control paths."""
-    normalized = rel_path.replace("\\", "/").lstrip("/")
+    import posixpath
+
+    normalized = posixpath.normpath(rel_path.replace("\\", "/")).lstrip("/")
     if (
         normalized == "raw"
         or normalized.startswith("raw/")
         or normalized == "SCHEMA.md"
+        or normalized == ".git"
         or normalized.startswith(".git/")
+        or normalized.startswith("..")
     ):
         raise RawPathSecurityError(
             f"Automated modification of immutable path '{rel_path}' is strictly forbidden."

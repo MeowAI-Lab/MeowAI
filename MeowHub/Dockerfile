@@ -22,8 +22,9 @@ RUN uv sync --locked --no-dev --extra mcp --extra production \
 USER 10001:10001
 EXPOSE 8040 8041
 
+ENV MEOWHUB_HEALTH_PORT=8040
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8040/healthz')" || exit 1
+    CMD python -c "import os, urllib.request; p = os.environ.get('MEOWHUB_HEALTH_PORT', '8040'); urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz')" || exit 1
 
 ENTRYPOINT ["meowhub"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8040"]

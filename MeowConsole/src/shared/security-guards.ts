@@ -192,10 +192,13 @@ export function normalizeAndSanitizeMermaid(rawSource: string): {
       line = next;
     }
 
-    // Strip illegal HTML tags inside Mermaid node labels
-    if (line.includes("<script") || line.includes("<img") || line.includes("onerror=")) {
+    // Strip illegal HTML tags & inline event handlers inside Mermaid node labels (case-insensitive, including <svg)
+    if (/(?:<\s*(?:script|img|svg|iframe|object|embed|style|link|meta)\b|\bon[a-z]+\s*=|javascript\s*:)/i.test(line)) {
       blockedDirectives.push("HTML injection inside Mermaid label");
-      line = line.replace(/<[^>]+>/g, "");
+      line = line
+        .replace(/<[^>]*>/g, "")
+        .replace(/\bon[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s\]"]+)/gi, "")
+        .replace(/javascript\s*:/gi, "");
     }
 
     cleanedLines.push(line);
@@ -319,7 +322,7 @@ export function verifyVerbatimQuote(quote: string, sourceText: string): boolean 
   return norm(sourceText).includes(q);
 }
 
-/** Escape SSE special Unicode line separators (`\x85`, `\u2028`, `\u2029` — Dify `sse.py`). */
+/** Escape SSE special Unicode line separators (`\x85`, `\u2028`, `\u2029`). */
 export function escapeSseDataString(raw: string): string {
   return raw
     .replace(/\u0085/g, "\\u0085")

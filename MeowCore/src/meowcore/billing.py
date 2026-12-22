@@ -55,6 +55,14 @@ class ModelPricing:
 
 DEFAULT_MODEL_PRICING: dict[str, ModelPricing] = {
     "claude-sonnet-4-6": ModelPricing(Fraction(3), Fraction(375, 100), Fraction(3, 10), Fraction(15)),
+    "claude-sonnet-4-20250514": ModelPricing(Fraction(3), Fraction(375, 100), Fraction(3, 10), Fraction(15)),
+    "claude-3-5-haiku-20241022": ModelPricing(Fraction(8, 10), Fraction(1), Fraction(8, 100), Fraction(4)),
+    "gpt-4o-mini": ModelPricing(Fraction(15, 100), Fraction(15, 100), Fraction(75, 1000), Fraction(6, 10)),
+    "gpt-4o": ModelPricing(Fraction(25, 10), Fraction(25, 10), Fraction(125, 100), Fraction(10)),
+    "gpt-4.1-mini": ModelPricing(Fraction(4, 10), Fraction(4, 10), Fraction(1, 10), Fraction(16, 10)),
+    "gpt-4.1": ModelPricing(Fraction(2), Fraction(2), Fraction(5, 10), Fraction(8)),
+    "gpt-5-mini": ModelPricing(Fraction(25, 100), Fraction(25, 100), Fraction(25, 1000), Fraction(2)),
+    "gpt-5": ModelPricing(Fraction(125, 100), Fraction(125, 100), Fraction(125, 1000), Fraction(10)),
     "gpt-5.5": ModelPricing(Fraction(25, 10), Fraction(25, 10), Fraction(25, 100), Fraction(10)),
     "gemini-2.5-pro": ModelPricing(Fraction(125, 100), Fraction(125, 100), Fraction(31, 100), Fraction(10)),
     "gemini-2.5-flash": ModelPricing(Fraction(15, 100), Fraction(15, 100), Fraction(4, 100), Fraction(60, 100)),
@@ -107,15 +115,27 @@ class LedgerEntry:
 class TeamFinOpsLedger:
     """Two-phase exact Fraction USD ledger unifying LLM token + Sandbox compute TCO billing."""
 
-    def __init__(self, pricing: dict[str, ModelPricing] | None = None) -> None:
+    def __init__(
+        self,
+        pricing: dict[str, ModelPricing] | None = None,
+        *,
+        max_entries: int = 50_000,
+        max_reservations: int = 20_000,
+        max_dedup_tokens: int = 50_000,
+    ) -> None:
         self.pricing = dict(pricing or DEFAULT_MODEL_PRICING)
+        self._lock = threading.Lock()
+        self._max_entries = max(64, int(max_entries))
+        self._max_reservations = max(64, int(max_reservations))
+        self._max_dedup_tokens = max(64, int(max_dedup_tokens))
         self._team_policies: dict[tuple[str, str], TeamBudgetPolicy] = {}
-        self._reservations: dict[str, QuotaReservation] = {}
-        self._entries: list[LedgerEntry] = []
-        self._dedup_tokens: set[str] = set()
+        self._reservations: OrderedDict[str, QuotaReservation] = OrderedDict()
+        self._entries: deque[LedgerEntry] = deque(maxlen=self._max_entries)
+        self._dedup_tokens: OrderedDict[str, Fraction] = OrderedDict()
 
     def set_team_budget(self, policy: TeamBudgetPolicy) -> None:
-        self._team_policies[(policy.org_id, policy.team_id)] = policy
+        with self._lock:
+            self._team_policies[(policy.org_id, policy.team_id)] = policy
 
     def _effective_committed_and_reserved(self, org_id: str, team_id: str) -> Fraction:
         committed = sum(
@@ -148,34 +168,45 @@ class TeamFinOpsLedger:
         max_output_tokens: int,
         dedup_token: str | None = None,
     ) -> tuple[QuotaReservation, bool, str | None]:
-        price = self._require_pricing(attribution.model_id)
-        worst_case = (
-            Fraction(max(0, estimated_input_tokens), 1_000_000) * price.input_per_1m
-            + Fraction(max(0, max_output_tokens), 1_000_000) * price.output_per_1m
-        )
-        pol = self._team_policies.get((attribution.org_id, attribution.team_id))
-        soft_warn = False
-        downgrade_to: str | None = None
+        with self._lock:
+            price = self._require_pricing(attribution.model_id)
+            worst_case = (
+                Fraction(max(0, estimated_input_tokens), 1_000_000) * price.input_per_1m
+                + Fraction(max(0, max_output_tokens), 1_000_000) * price.output_per_1m
+            )
+            pol = self._team_policies.get((attribution.org_id, attribution.team_id))
+            soft_warn = False
+            downgrade_to: str | None = None
 
-        if pol is not None:
-            projected = self._effective_committed_and_reserved(attribution.org_id, attribution.team_id) + worst_case
-            if projected > pol.monthly_hard_cap_usd:
-                raise BudgetExceededError(
-                    f"TEAM_BUDGET_100PCT_BLOCKED:{attribution.org_id}/{attribution.team_id} "
-                    f"projected=${float(projected):.4f} > cap=${float(pol.monthly_hard_cap_usd):.4f}"
-                )
-            if projected >= (pol.monthly_hard_cap_usd * pol.soft_warn_ratio):
-                soft_warn = True
-                downgrade_to = pol.downgrade_model_id
+            if pol is not None:
+                projected = self._effective_committed_and_reserved(attribution.org_id, attribution.team_id) + worst_case
+                if projected > pol.monthly_hard_cap_usd:
+                    raise BudgetExceededError(
+                        f"TEAM_BUDGET_100PCT_BLOCKED:{attribution.org_id}/{attribution.team_id} "
+                        f"projected=${float(projected):.4f} > cap=${float(pol.monthly_hard_cap_usd):.4f}"
+                    )
+                if projected >= (pol.monthly_hard_cap_usd * pol.soft_warn_ratio):
+                    soft_warn = True
+                    downgrade_to = pol.downgrade_model_id
 
-        res = QuotaReservation(
-            reservation_id=f"rsv_{uuid.uuid4().hex[:10]}",
-            attribution=attribution,
-            reserved_usd=worst_case,
-            dedup_token=dedup_token or f"ddp_{uuid.uuid4().hex[:10]}",
-        )
-        self._reservations[res.reservation_id] = res
-        return res, soft_warn, downgrade_to
+            if len(self._reservations) >= self._max_reservations:
+                # Evict oldest terminal reservations first
+                for rid in list(self._reservations.keys()):
+                    if self._reservations[rid].status in ("COMMITTED", "RELEASED"):
+                        self._reservations.pop(rid, None)
+                        if len(self._reservations) < self._max_reservations:
+                            break
+                if len(self._reservations) >= self._max_reservations:
+                    self._reservations.popitem(last=False)
+
+            res = QuotaReservation(
+                reservation_id=f"rsv_{uuid.uuid4().hex[:10]}",
+                attribution=attribution,
+                reserved_usd=worst_case,
+                dedup_token=dedup_token or f"ddp_{uuid.uuid4().hex[:10]}",
+            )
+            self._reservations[res.reservation_id] = res
+            return res, soft_warn, downgrade_to
 
     def commit_llm_usage(
         self,
@@ -188,48 +219,66 @@ class TeamFinOpsLedger:
         reasoning_tokens: int = 0,
         span_kind: str = "SERVER",
     ) -> Fraction:
-        res = self._reservations.get(reservation_id)
-        if res is None:
-            raise KeyError(f"Unknown reservation_id: {reservation_id}")
-        if span_kind.upper() != "SERVER":
-            return Fraction(0)
-        if res.dedup_token in self._dedup_tokens:
-            return res.actual_usd
+        with self._lock:
+            res = self._reservations.get(reservation_id)
+            if res is None:
+                raise KeyError(f"Unknown reservation_id: {reservation_id}")
+            if span_kind.upper() != "SERVER":
+                return Fraction(0)
+            if res.status in ("COMMITTED", "RELEASED"):
+                return res.actual_usd
+            if res.dedup_token in self._dedup_tokens:
+                prior_actual = self._dedup_tokens[res.dedup_token]
+                res.actual_usd = prior_actual
+                res.status = "RELEASED"
+                return prior_actual
 
-        if reasoning_tokens > output_tokens:
-            raise ValueError(
-                f"BILLING_INVARIANT_VIOLATION: reasoning_tokens ({reasoning_tokens}) > output_tokens ({output_tokens})"
-            )
+            if reasoning_tokens > output_tokens:
+                raise ValueError(
+                    f"BILLING_INVARIANT_VIOLATION: reasoning_tokens ({reasoning_tokens}) > output_tokens ({output_tokens})"
+                )
 
-        price = self._require_pricing(res.attribution.model_id)
-        actual = (
-            Fraction(max(0, input_uncached_tokens), 1_000_000) * price.input_per_1m
-            + Fraction(max(0, cache_write_tokens), 1_000_000) * price.cache_write_per_1m
-            + Fraction(max(0, cache_read_tokens), 1_000_000) * price.cache_read_per_1m
-            + Fraction(max(0, output_tokens), 1_000_000) * price.output_per_1m
-        )
-        res.actual_usd = actual
-        res.status = "COMMITTED"
-        self._dedup_tokens.add(res.dedup_token)
-        self._entries.append(
-            LedgerEntry(
-                entry_id=f"led_{uuid.uuid4().hex[:10]}",
-                category="llm_tokens",
-                attribution=res.attribution,
-                cost_usd=actual,
-                input_tokens=input_uncached_tokens,
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=cache_write_tokens,
-                output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
+            price = self._require_pricing(res.attribution.model_id)
+            actual = (
+                Fraction(max(0, input_uncached_tokens), 1_000_000) * price.input_per_1m
+                + Fraction(max(0, cache_write_tokens), 1_000_000) * price.cache_write_per_1m
+                + Fraction(max(0, cache_read_tokens), 1_000_000) * price.cache_read_per_1m
+                + Fraction(max(0, output_tokens), 1_000_000) * price.output_per_1m
             )
-        )
-        return actual
+            res.actual_usd = actual
+            res.status = "COMMITTED"
+            if len(self._dedup_tokens) >= self._max_dedup_tokens:
+                self._dedup_tokens.popitem(last=False)
+            self._dedup_tokens[res.dedup_token] = actual
+            self._entries.append(
+                LedgerEntry(
+                    entry_id=f"led_{uuid.uuid4().hex[:10]}",
+                    category="llm_tokens",
+                    attribution=res.attribution,
+                    cost_usd=actual,
+                    input_tokens=input_uncached_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                )
+            )
+            return actual
+
+    def release_reservation(self, reservation_id: str) -> bool:
+        """Release an unused `RESERVED` quota hold so failed pre-dispatch calls don't leak budget."""
+        with self._lock:
+            res = self._reservations.get(reservation_id)
+            if res is not None and res.status == "RESERVED":
+                res.status = "RELEASED"
+                return True
+            return False
 
     def lock_reservation_fail_closed(self, reservation_id: str) -> None:
-        res = self._reservations.get(reservation_id)
-        if res is not None and res.status == "RESERVED":
-            res.status = "LOCKED_FAIL_CLOSED"
+        with self._lock:
+            res = self._reservations.get(reservation_id)
+            if res is not None and res.status == "RESERVED":
+                res.status = "LOCKED_FAIL_CLOSED"
 
     def charge_sandbox_tco(
         self,
@@ -247,20 +296,25 @@ class TeamFinOpsLedger:
             + Fraction(ram_ms, 1000) * SANDBOX_RAM_GB_PER_SECOND_USD
             + Fraction(egress_mb, 1024) * SANDBOX_EGRESS_PER_GB_USD
         )
-        self._entries.append(
-            LedgerEntry(
-                entry_id=f"sbx_{uuid.uuid4().hex[:10]}",
-                category="sandbox_tco",
-                attribution=attribution,
-                cost_usd=cost,
-                sandbox_vcpu_seconds=vcpu_seconds,
-                sandbox_ram_gb_seconds=ram_gb_seconds,
+        with self._lock:
+            self._entries.append(
+                LedgerEntry(
+                    entry_id=f"sbx_{uuid.uuid4().hex[:10]}",
+                    category="sandbox_tco",
+                    attribution=attribution,
+                    cost_usd=cost,
+                    sandbox_vcpu_seconds=vcpu_seconds,
+                    sandbox_ram_gb_seconds=ram_gb_seconds,
+                )
             )
-        )
         return cost
 
     def chargeback_report(self, *, org_id: str | None = None) -> dict[str, Any]:
-        filtered = [e for e in self._entries if org_id is None or e.attribution.org_id == org_id]
+        with self._lock:
+            filtered = [e for e in self._entries if org_id is None or e.attribution.org_id == org_id]
+            locked_count = sum(
+                1 for r in self._reservations.values() if r.status == "LOCKED_FAIL_CLOSED"
+            )
         total = sum((e.cost_usd for e in filtered), Fraction(0))
         by_team: dict[str, Fraction] = {}
         by_harness: dict[str, Fraction] = {}
@@ -281,9 +335,7 @@ class TeamFinOpsLedger:
             "by_team_usd": {k: str(v) for k, v in by_team.items()},
             "by_harness_usd": {k: str(v) for k, v in by_harness.items()},
             "entries_count": len(filtered),
-            "locked_fail_closed_reservations": sum(
-                1 for r in self._reservations.values() if r.status == "LOCKED_FAIL_CLOSED"
-            ),
+            "locked_fail_closed_reservations": locked_count,
         }
 
 
@@ -372,32 +424,50 @@ class DrfFairScheduler:
         total_ram_gb: float = 256.0,
         max_dominant_share_per_tenant: float = 0.5,
     ) -> None:
-        self.total_vcpus = total_vcpus
-        self.total_ram_gb = total_ram_gb
-        self.max_dominant_share_per_tenant = max_dominant_share_per_tenant
+        if total_vcpus <= 0 or total_ram_gb <= 0:
+            raise ValueError("DRF scheduler requires positive total_vcpus and total_ram_gb")
+        if max_dominant_share_per_tenant <= 0:
+            raise ValueError("DRF scheduler requires positive max_dominant_share_per_tenant")
+        self.total_vcpus = float(total_vcpus)
+        self.total_ram_gb = float(total_ram_gb)
+        self.max_dominant_share_per_tenant = float(max_dominant_share_per_tenant)
+        self._lock = threading.Lock()
         self._usage: dict[str, TenantResourceUsage] = {}
 
     def dominant_share(self, tenant_key: str) -> float:
-        u = self._usage.get(tenant_key, TenantResourceUsage())
-        return max(u.vcpus_used / self.total_vcpus, u.ram_gb_used / self.total_ram_gb)
+        with self._lock:
+            u = self._usage.get(tenant_key)
+            if u is None:
+                return 0.0
+            return max(u.vcpus_used / self.total_vcpus, u.ram_gb_used / self.total_ram_gb)
 
     def admit_sandbox(self, tenant_key: str, *, vcpus: float = 2.0, ram_gb: float = 4.0) -> tuple[bool, float]:
-        u = self._usage.setdefault(tenant_key, TenantResourceUsage())
-        projected_share = max(
-            (u.vcpus_used + vcpus) / self.total_vcpus,
-            (u.ram_gb_used + ram_gb) / self.total_ram_gb,
-        )
-        if projected_share > self.max_dominant_share_per_tenant:
-            return False, round(projected_share, 4)
-        u.vcpus_used += vcpus
-        u.ram_gb_used += ram_gb
-        u.active_sessions += 1
-        return True, round(projected_share, 4)
+        req_vcpus = max(0.0, float(vcpus))
+        req_ram = max(0.0, float(ram_gb))
+        with self._lock:
+            existing = self._usage.get(tenant_key)
+            cur_vcpus = existing.vcpus_used if existing is not None else 0.0
+            cur_ram = existing.ram_gb_used if existing is not None else 0.0
+            projected_share = max(
+                (cur_vcpus + req_vcpus) / self.total_vcpus,
+                (cur_ram + req_ram) / self.total_ram_gb,
+            )
+            if projected_share > self.max_dominant_share_per_tenant:
+                return False, round(projected_share, 4)
+            u = existing if existing is not None else TenantResourceUsage()
+            u.vcpus_used += req_vcpus
+            u.ram_gb_used += req_ram
+            u.active_sessions += 1
+            self._usage[tenant_key] = u
+            return True, round(projected_share, 4)
 
     def release_sandbox(self, tenant_key: str, *, vcpus: float = 2.0, ram_gb: float = 4.0) -> None:
-        u = self._usage.get(tenant_key)
-        if u is None:
-            return
-        u.vcpus_used = max(0.0, u.vcpus_used - vcpus)
-        u.ram_gb_used = max(0.0, u.ram_gb_used - ram_gb)
-        u.active_sessions = max(0, u.active_sessions - 1)
+        with self._lock:
+            u = self._usage.get(tenant_key)
+            if u is None:
+                return
+            u.vcpus_used = max(0.0, u.vcpus_used - max(0.0, float(vcpus)))
+            u.ram_gb_used = max(0.0, u.ram_gb_used - max(0.0, float(ram_gb)))
+            u.active_sessions = max(0, u.active_sessions - 1)
+            if u.active_sessions == 0:
+                self._usage.pop(tenant_key, None)

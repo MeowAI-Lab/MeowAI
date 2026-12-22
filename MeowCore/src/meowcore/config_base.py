@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import os
 import re
+from typing import Any
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "testserver", "::1"})
+DEFAULT_LOCAL_HOSTS: frozenset[str] = frozenset(
+    {"localhost", "127.0.0.1", "testserver", "::1", "host.docker.internal"}
+)
 
 
 def resolve_allowed_hosts(
@@ -38,7 +41,8 @@ def resolve_allowed_hosts(
         cleaned = h.strip().lower()
         if cleaned:
             hosts.add(cleaned)
-    all_env_vars = ("MEOW_ALLOWED_HOSTS", f"{svc.upper()}_ALLOWED_HOSTS", *env_vars)
+    svc_env = svc.upper().replace("-", "_")
+    all_env_vars = ("MEOW_ALLOWED_HOSTS", f"{svc_env}_ALLOWED_HOSTS", *env_vars)
     for var in all_env_vars:
         raw = os.environ.get(var, "")
         if not raw:
@@ -128,6 +132,37 @@ def is_dev_environment(environment: str) -> bool:
     return environment.strip().lower() in DEV_ENVIRONMENTS
 
 
+def resolve_strict_environment(
+    service_prefix: str | None = None,
+    *,
+    explicit: str | None = None,
+) -> str:
+    """Resolve effective environment across service-specific and global env vars with anti-downgrade precedence.
+
+    If ANY configured env var (`explicit`, `<PREFIX>_ENVIRONMENT`, `<PREFIX>_ENV`, `<PREFIX>_PROFILE`,
+    `MEOW_ENV`, `MEOW_ENVIRONMENT`) is non-dev (e.g. `production` or `staging`), returns that non-dev value
+    so a global `MEOW_ENV=production` can never be silently downgraded by a default `"dev"`.
+    """
+    candidates: list[str] = []
+    if explicit and explicit.strip():
+        candidates.append(explicit.strip())
+    if service_prefix and service_prefix.strip():
+        norm_prefix = service_prefix.strip().upper().rstrip("_").replace("-", "_")
+        for suffix in ("ENVIRONMENT", "ENV", "PROFILE"):
+            val = os.environ.get(f"{norm_prefix}_{suffix}", "").strip()
+            if val:
+                candidates.append(val)
+    for global_var in ("MEOW_ENV", "MEOW_ENVIRONMENT"):
+        val = os.environ.get(global_var, "").strip()
+        if val:
+            candidates.append(val)
+
+    for cand in candidates:
+        if not is_dev_environment(cand):
+            return cand
+    return candidates[0] if candidates else "dev"
+
+
 def validate_production_secret(
     secret: str,
     *,
@@ -185,6 +220,48 @@ class MeowBaseSettings(BaseSettings):
     )
     zdr_enforced: bool = Field(default=True)
     inference_geo: str = Field(default="cn-shanghai")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_global_meow_env_fallbacks(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        prefix = str(cls.model_config.get("env_prefix") or "").strip().upper()
+        norm_prefix = prefix.rstrip("_") if prefix else None
+
+        # Anti-downgrade environment resolution across explicit/service/profile/MEOW_ENV
+        explicit_env = updated.get("environment")
+        explicit_profile = updated.get("profile")
+        if explicit_env is None:
+            resolved_env = resolve_strict_environment(
+                norm_prefix,
+                explicit=str(explicit_profile) if explicit_profile is not None else None,
+            )
+            updated["environment"] = resolved_env
+        elif explicit_profile is not None and not is_dev_environment(str(explicit_profile)) and is_dev_environment(
+            str(explicit_env)
+        ):
+            updated["environment"] = str(explicit_profile)
+        elif is_dev_environment(str(explicit_env)):
+            # Respect global MEOW_ENV=production anti-downgrade if no explicit non-dev override
+            global_env = resolve_strict_environment(norm_prefix)
+            if not is_dev_environment(global_env):
+                updated["environment"] = global_env
+
+        # Shared global MEOW_* fallbacks when service-prefixed env var & explicit kwarg are absent
+        fallback_map = (
+            ("hmac_secret", "MEOW_HMAC_SECRET"),
+            ("telemetry_privacy_mode", "MEOW_TELEMETRY_PRIVACY_MODE"),
+            ("zdr_enforced", "MEOW_ZDR_ENFORCED"),
+            ("inference_geo", "MEOW_INFERENCE_GEO"),
+        )
+        for field_name, global_var in fallback_map:
+            if field_name not in updated or updated[field_name] is None:
+                val = os.environ.get(global_var)
+                if val is not None and val.strip() != "":
+                    updated[field_name] = val.strip()
+        return updated
 
     @model_validator(mode="after")
     def _enforce_enterprise_fail_closed_invariants(self) -> MeowBaseSettings:

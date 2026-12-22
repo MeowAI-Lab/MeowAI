@@ -43,7 +43,8 @@ class SQLGuardViolationError(MeowRAGError):
 
 _FORBIDDEN_KEYWORDS_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|"
-    r"VACUUM|REINDEX|COPY|GRANT|REVOKE|TRUNCATE|MERGE|CALL|EXEC|EXECUTE|INTO\s+OUTFILE)\b",
+    r"VACUUM|REINDEX|COPY|GRANT|REVOKE|TRUNCATE|MERGE|CALL|EXEC|EXECUTE|INTO\s+OUTFILE|"
+    r"UNION|INTERSECT|EXCEPT|RECURSIVE)\b",
     re.IGNORECASE,
 )
 _FORBIDDEN_FUNCTIONS_RE = re.compile(
@@ -51,14 +52,34 @@ _FORBIDDEN_FUNCTIONS_RE = re.compile(
     r"randomblob|zeroblob|sqlite_master|sqlite_schema|pg_catalog|information_schema)\b",
     re.IGNORECASE,
 )
+_STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
 _TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_.]*)", re.IGNORECASE)
+_PAREN_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s*\(", re.IGNORECASE)
 _FROM_CLAUSE_RE = re.compile(
     r"\bFROM\s+(.*?)(?=\bWHERE\b|\bGROUP\b|\bHAVING\b|\bORDER\b|\bLIMIT\b|\bUNION\b|\bINTERSECT\b|\bEXCEPT\b|\)|$)",
     re.IGNORECASE | re.DOTALL,
 )
 _QUOTED_IDENT_RE = re.compile(r'["`\[]\s*[a-zA-Z_][a-zA-Z0-9_.]*\s*["`\]]')
-_LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
-_SELECT_STAR_RE = re.compile(r"\bSELECT\s+(?:DISTINCT\s+)?(?:\w+\.)?\*", re.IGNORECASE)
+_OUTER_LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)(?:\s+OFFSET\s+\d+)?\s*$", re.IGNORECASE)
+_SELECT_PROJ_RE = re.compile(r"\bSELECT\s+(.*?)\bFROM\b", re.IGNORECASE | re.DOTALL)
+_COUNT_STAR_RE = re.compile(r"\bCOUNT\s*\(\s*\*\s*\)", re.IGNORECASE)
+
+
+def _strip_sql_string_literals(sql: str) -> str:
+    """Replace single-quoted SQL string literals with empty literals for safe static inspection."""
+    return _STRING_LITERAL_RE.sub("''", sql)
+
+
+def _rewrite_sql_outside_literals(sql: str, rewriter: Any) -> str:
+    """Apply `rewriter` ONLY to non-string-literal SQL segments so string literals are never corrupted."""
+    parts: list[str] = []
+    last = 0
+    for m in _STRING_LITERAL_RE.finditer(sql):
+        parts.append(rewriter(sql[last : m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(rewriter(sql[last:]))
+    return "".join(parts)
 
 
 class SafeReadOnlySQLTrack:
@@ -123,36 +144,41 @@ class SafeReadOnlySQLTrack:
         if not cleaned:
             raise SQLGuardViolationError("Check 1 failed: empty SQL.")
 
-        # Check 1: Single statement, no comments, no stacked queries
-        if "--" in cleaned or "/*" in cleaned or "*/" in cleaned:
+        # Check 1: Single statement, no comments, no stacked queries (inspect outside string literals)
+        code_only = _strip_sql_string_literals(cleaned)
+        if "--" in code_only or "/*" in code_only or "*/" in code_only:
             raise SQLGuardViolationError("Check 1 failed: SQL comments are forbidden.")
         stripped_trailing = cleaned.rstrip(";").strip()
-        if ";" in stripped_trailing:
+        code_stripped = _strip_sql_string_literals(stripped_trailing)
+        if ";" in code_stripped:
             raise SQLGuardViolationError("Check 1 failed: stacked multi-statement SQL is forbidden.")
 
-        # Check 2: Strictly SELECT (or WITH ... SELECT)
-        upper = stripped_trailing.upper()
+        # Check 2: Strictly SELECT (or non-recursive WITH ... SELECT)
+        upper = code_stripped.upper()
         if not (upper.startswith("SELECT ") or upper.startswith("WITH ")):
             raise SQLGuardViolationError("Check 2 failed: only SELECT statements are permitted.")
 
-        # Check 3: No DDL/DML/admin keywords
-        kw = _FORBIDDEN_KEYWORDS_RE.search(stripped_trailing)
+        # Check 3: No DDL/DML/admin/set-op/recursive keywords
+        kw = _FORBIDDEN_KEYWORDS_RE.search(code_stripped)
         if kw:
             raise SQLGuardViolationError(f"Check 3 failed: forbidden keyword {kw.group(0)!r}.")
 
         # Check 4: No dangerous functions or system catalogs
-        fn = _FORBIDDEN_FUNCTIONS_RE.search(stripped_trailing)
+        fn = _FORBIDDEN_FUNCTIONS_RE.search(code_stripped)
         if fn:
             raise SQLGuardViolationError(f"Check 4 failed: forbidden function/catalog {fn.group(0)!r}.")
 
-        # Check 5: Table whitelist + forbid quoted identifiers & implicit comma joins (prevents FROM t1, t2 tenant bypass!)
-        if _QUOTED_IDENT_RE.search(stripped_trailing):
+        # Check 5: Table whitelist + forbid parenthesized table refs, quoted identifiers, & comma joins
+        if _PAREN_TABLE_REF_RE.search(code_stripped):
+            raise SQLGuardViolationError(
+                "Check 5 failed: parenthesized table references / derived tables are forbidden."
+            )
+        if _QUOTED_IDENT_RE.search(code_stripped):
             raise SQLGuardViolationError(
                 "Check 5 failed: quoted table/column identifiers are forbidden in read-only SQL track."
             )
-        for from_match in _FROM_CLAUSE_RE.finditer(stripped_trailing):
+        for from_match in _FROM_CLAUSE_RE.finditer(code_stripped):
             from_segment = from_match.group(1)
-            # Strip nested parentheses (e.g. JOIN ... ON fn(a, b)) before checking for top-level commas
             depth = 0
             top_level_chars: list[str] = []
             for ch in from_segment:
@@ -167,22 +193,24 @@ class SafeReadOnlySQLTrack:
                     "Check 5 failed: implicit comma joins (FROM t1, t2) are forbidden; use explicit JOIN."
                 )
 
-        referenced = [m.group(1).lower() for m in _TABLE_REF_RE.finditer(stripped_trailing)]
+        referenced = [m.group(1).lower() for m in _TABLE_REF_RE.finditer(code_stripped)]
         if not referenced:
             raise SQLGuardViolationError("Check 5 failed: SELECT must reference an allowed table.")
         for tbl in referenced:
             if tbl not in self._allowed_tables:
                 raise SQLGuardViolationError(f"Check 5 failed: table {tbl!r} is not in whitelist.")
 
-        # Check 6: Forbid SELECT *
-        if _SELECT_STAR_RE.search(stripped_trailing):
-            raise SQLGuardViolationError("Check 6 failed: SELECT * is forbidden; name explicit columns.")
+        # Check 6: Forbid wildcards anywhere in SELECT projection (e.g. `SELECT *`, `SELECT 1, *`, `SELECT t.*`), allowing COUNT(*)
+        for proj_match in _SELECT_PROJ_RE.finditer(code_stripped):
+            proj_without_count = _COUNT_STAR_RE.sub("COUNT(1)", proj_match.group(1))
+            if re.search(r"(?:^|,|\s|\.)\*(?:\s|,|$)", proj_without_count):
+                raise SQLGuardViolationError("Check 6 failed: SELECT * is forbidden; name explicit columns.")
 
-        # Check 7: Explicit LIMIT <= max_limit
-        lim_match = _LIMIT_RE.search(stripped_trailing)
+        # Check 7: Explicit outer LIMIT <= max_limit at query tail
+        lim_match = _OUTER_LIMIT_RE.search(code_stripped)
         if not lim_match:
             raise SQLGuardViolationError(
-                f"Check 7 failed: explicit LIMIT (<= {self._max_limit}) is required."
+                f"Check 7 failed: explicit outer LIMIT (<= {self._max_limit}) is required."
             )
         lim_val = int(lim_match.group(1))
         if lim_val <= 0 or lim_val > self._max_limit:
@@ -191,8 +219,33 @@ class SafeReadOnlySQLTrack:
             )
 
         # Check 8: Reject attempts to reference internal tenant parameter directly
-        if "_ctx_tenant_id" in stripped_trailing:
+        if "_ctx_tenant_id" in code_stripped:
             raise SQLGuardViolationError("Check 8 failed: reserved tenant bind parameter referenced.")
+
+    def _execute_sync_with_step_budget(
+        self,
+        scoped_sql: str,
+        bind_params: dict[str, Any],
+        *,
+        max_vm_steps: int = 50_000,
+    ) -> list[dict[str, Any]]:
+        steps = 0
+
+        def _progress() -> int:
+            nonlocal steps
+            steps += 1000
+            return 1 if steps > max_vm_steps else 0
+
+        self._conn.set_progress_handler(_progress, 1000)
+        try:
+            rows = self._conn.execute(scoped_sql, bind_params).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise SQLGuardViolationError("Query exceeded SQLite VM step budget.") from exc
+            raise
+        finally:
+            self._conn.set_progress_handler(None, 0)
 
     async def execute_readonly(
         self,
@@ -200,32 +253,33 @@ class SafeReadOnlySQLTrack:
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Validate SQL and execute inside a tenant-isolated read-only scope."""
+        """Validate SQL and execute inside a tenant-isolated read-only scope (non-blocking)."""
         await self.validate_sql(sql)
         normalized_sql = sql.strip().rstrip(";").strip()
 
-        # Check 8 runtime enforcement: rewrite EVERY table reference to a tenant-scoped subquery
-        # preserving explicit aliases so the query can NEVER observe another tenant's rows!
-        scoped_sql = normalized_sql
-        for tbl in self._allowed_tables:
-            def _rewrite_table(match: re.Match[str], table_name: str = tbl) -> str:
-                kw = match.group(1)
-                tail = match.group(2) or ""
-                if tail:
-                    return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id){tail}"
-                return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id) AS {table_name}"
+        # Check 8 runtime enforcement: rewrite EVERY table reference outside string literals
+        def _rewrite_segment(segment: str) -> str:
+            out = segment
+            for tbl in self._allowed_tables:
+                def _rewrite_table(match: re.Match[str], table_name: str = tbl) -> str:
+                    kw = match.group(1)
+                    tail = match.group(2) or ""
+                    if tail:
+                        return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id){tail}"
+                    return f"{kw} (SELECT * FROM {table_name} WHERE tenant_id = :_ctx_tenant_id) AS {table_name}"
 
-            scoped_sql = re.sub(
-                rf"\b(FROM|JOIN)\s+{re.escape(tbl)}\b"
-                rf"(\s+(?:AS\s+)?(?!WHERE\b|JOIN\b|LEFT\b|RIGHT\b|INNER\b|OUTER\b|CROSS\b|ON\b|GROUP\b|HAVING\b|ORDER\b|LIMIT\b|UNION\b)[a-zA-Z_][a-zA-Z0-9_]*)?",
-                _rewrite_table,
-                scoped_sql,
-                flags=re.IGNORECASE,
-            )
+                out = re.sub(
+                    rf"\b(FROM|JOIN)\s+{re.escape(tbl)}\b"
+                    rf"(\s+(?:AS\s+)?(?!WHERE\b|JOIN\b|LEFT\b|RIGHT\b|INNER\b|OUTER\b|CROSS\b|ON\b|GROUP\b|HAVING\b|ORDER\b|LIMIT\b|UNION\b)[a-zA-Z_][a-zA-Z0-9_]*)?",
+                    _rewrite_table,
+                    out,
+                    flags=re.IGNORECASE,
+                )
+            return out
 
+        scoped_sql = _rewrite_sql_outside_literals(normalized_sql, _rewrite_segment)
         bind_params = dict(params or {})
         bind_params["_ctx_tenant_id"] = ctx.tenant_id
 
         async with self._lock:
-            rows = self._conn.execute(scoped_sql, bind_params).fetchall()
-        return [dict(r) for r in rows]
+            return await asyncio.to_thread(self._execute_sync_with_step_budget, scoped_sql, bind_params)

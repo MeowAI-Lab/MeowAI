@@ -13,19 +13,48 @@ Production MCP invariants enforced (Ch 07 / Ch 14 / Ch 22):
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 from typing import Any, Literal
-from uuid import uuid4
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from meowwiki import __version__
 from meowwiki.domain.context import RequestContext, get_request_context
-from meowwiki.domain.errors import MeowWikiError
+from meowwiki.domain.errors import MeowWikiError, TenantAccessDeniedError
 from meowwiki.transports.mcp.server import READONLY_ANNOTATIONS, truncate_utf8_bytes
 from meowwiki.wiki.models import RawSource
 from meowwiki.wiki.raw_store import safe_utf8_filename
 from meowwiki.wiki.service import WikiService
+
+_WIKI_WRITE_ROLES: frozenset[str] = frozenset(
+    {"admin", "wiki:write", "writer", "editor", "steward", "engineer", "ops"}
+)
+
+
+def _cap_json_payload(payload: dict[str, Any], *, max_bytes: int, list_key: str | None = None) -> dict[str, Any]:
+    """Ensure total serialized JSON response never exceeds `max_bytes` UTF-8 bytes."""
+    if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+        return payload
+    out = dict(payload)
+    if list_key and isinstance(out.get(list_key), list):
+        items = list(out[list_key])
+        while items and len(json.dumps({**out, list_key: items}, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            items.pop()
+        out[list_key] = items
+        if "count" in out:
+            out["count"] = len(items)
+        out["truncated"] = True
+        return out
+    for text_key in ("content", "answer", "index_markdown"):
+        if isinstance(out.get(text_key), str):
+            overhead = len(json.dumps({**out, text_key: ""}, ensure_ascii=False).encode("utf-8"))
+            avail = max(64, max_bytes - overhead - 32)
+            out[text_key], _ = truncate_utf8_bytes(out[text_key], max_bytes=avail)
+            out["truncated"] = True
+            return out
+    return out
 
 WIKI_MCP_CORE_INSTRUCTIONS = (
     "MeowRAG Standalone Enterprise LLM Wiki (Zero-Vector Knowledge-as-Code). "
@@ -55,6 +84,13 @@ def register_wiki_mcp(
     def _active_ctx() -> RequestContext:
         return get_request_context() or wiki_service.default_mcp_ctx
 
+    async def _redact(text: str) -> str:
+        return (await wiki_service.pii_gateway.redact_for_human_ui(text)).redacted_text
+
+    def _require_write_role(ctx: RequestContext) -> None:
+        if not (ctx.acl_roles & _WIKI_WRITE_ROLES):
+            raise TenantAccessDeniedError("Write role required for Wiki MCP write tool.")
+
     # ------------------------------------------------------------------
     # 6 Default Read-Only Wiki Tools (Zero Vector / Zero RAG!)
     # ------------------------------------------------------------------
@@ -72,7 +108,8 @@ def register_wiki_mcp(
                 if domain
                 else await wiki_service.store.render_index_md(ctx)
             )
-            safe_index, truncated = truncate_utf8_bytes(index_md, max_bytes=max_response_bytes // 2)
+            redacted_index = await _redact(index_md)
+            safe_index, truncated = truncate_utf8_bytes(redacted_index, max_bytes=max_response_bytes // 2)
             payload: dict[str, Any] = {
                 "domain": domain or "root",
                 "index_markdown": safe_index,
@@ -81,7 +118,7 @@ def register_wiki_mcp(
             if include_pagerank:
                 docmap = await wiki_service.search_engine.build_docmap(ctx)
                 payload["docmap"] = docmap
-            return payload
+            return _cap_json_payload(payload, max_bytes=max_response_bytes)
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -103,14 +140,14 @@ def register_wiki_mcp(
             )
             items: list[dict[str, Any]] = []
             for hit in res.hits:
-                text = hit.snippet if response_format == "concise" else hit.page.body
+                text = await _redact(hit.snippet if response_format == "concise" else hit.page.body)
                 safe_text, _ = truncate_utf8_bytes(
                     text, max_bytes=500 if response_format == "concise" else 3000
                 )
                 items.append(
                     {
                         "slug": hit.page.frontmatter.slug,
-                        "title": hit.page.frontmatter.title,
+                        "title": await _redact(hit.page.frontmatter.title),
                         "type": hit.page.frontmatter.type,
                         "status": hit.page.frontmatter.status,
                         "score": hit.score,
@@ -128,7 +165,7 @@ def register_wiki_mcp(
             }
             if not items:
                 out["similar_slugs"] = await wiki_service.search_engine.find_similar_slugs(ctx, query)
-            return out
+            return _cap_json_payload(out, max_bytes=max_response_bytes, list_key="items")
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -158,22 +195,26 @@ def register_wiki_mcp(
                 end_line=end_line,
                 max_bytes=min(30720, max_response_bytes),
             )
-            safe_text, truncated = truncate_utf8_bytes(numbered, max_bytes=max_response_bytes)
+            redacted_numbered = await _redact(numbered)
+            safe_text, truncated = truncate_utf8_bytes(redacted_numbered, max_bytes=max(256, max_response_bytes - 1024))
             backlinks = await wiki_service.store.get_backlinks(ctx, slug)
-            return {
-                "found": True,
-                "slug": page.frontmatter.slug,
-                "title": page.frontmatter.title,
-                "type": page.frontmatter.type,
-                "status": page.frontmatter.status,
-                "version": page.frontmatter.version,
-                "sources": page.frontmatter.sources,
-                "outlinks": page.wikilinks,
-                "backlinks": backlinks,
-                "content": safe_text,
-                "truncated": truncated or (next_cursor is not None),
-                "next_cursor": next_cursor,
-            }
+            return _cap_json_payload(
+                {
+                    "found": True,
+                    "slug": page.frontmatter.slug,
+                    "title": await _redact(page.frontmatter.title),
+                    "type": page.frontmatter.type,
+                    "status": page.frontmatter.status,
+                    "version": page.frontmatter.version,
+                    "sources": page.frontmatter.sources,
+                    "outlinks": page.wikilinks,
+                    "backlinks": backlinks,
+                    "content": safe_text,
+                    "truncated": truncated or (next_cursor is not None),
+                    "next_cursor": next_cursor,
+                },
+                max_bytes=max_response_bytes,
+            )
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -197,16 +238,20 @@ def register_wiki_mcp(
                 end_line=end_line,
                 max_bytes=min(30720, max_response_bytes),
             )
-            safe_text, truncated = truncate_utf8_bytes(text, max_bytes=max_response_bytes)
-            return {
-                "found": True,
-                "source_id": src.source_id,
-                "title": src.title,
-                "rel_path": src.rel_path,
-                "content": safe_text,
-                "truncated": truncated or (next_cursor is not None),
-                "next_cursor": next_cursor,
-            }
+            redacted = await _redact(text)
+            safe_text, truncated = truncate_utf8_bytes(redacted, max_bytes=max(256, max_response_bytes - 512))
+            return _cap_json_payload(
+                {
+                    "found": True,
+                    "source_id": src.source_id,
+                    "title": await _redact(src.title),
+                    "rel_path": src.rel_path,
+                    "content": safe_text,
+                    "truncated": truncated or (next_cursor is not None),
+                    "next_cursor": next_cursor,
+                },
+                max_bytes=max_response_bytes,
+            )
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -222,41 +267,59 @@ def register_wiki_mcp(
             timeout_s = wiki_service.mcp_chunk_timeout_seconds
 
             if continuation_token:
-                task = wiki_service.get_query_task(continuation_token)
+                task = wiki_service.get_query_task(continuation_token, ctx=ctx)
                 if task is None:
-                    raise ToolError("Unknown or expired continuation_token.")
+                    raise ToolError("Unknown, unauthorized, or expired continuation_token.")
                 token = continuation_token
             else:
-                token = f"wcont_{uuid4().hex[:12]}"
+                token = f"wcont_{secrets.token_urlsafe(32)}"
                 task = asyncio.create_task(wiki_service.query_engine.query(ctx, question))
-                wiki_service.register_query_task(token, task)
+                wiki_service.register_query_task(
+                    token,
+                    task,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                )
 
+            in_progress = False
             try:
                 res = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
             except TimeoutError:
+                in_progress = True
                 return {
                     "status": "in_progress",
                     "continuation_token": token,
                     "hint": "Wiki query is still running; call wiki_query again with this continuation_token.",
                 }
+            finally:
+                if not in_progress and task.done():
+                    wiki_service.pop_query_task(token)
 
-            wiki_service.pop_query_task(token)
-            safe_ans, truncated = truncate_utf8_bytes(res.answer, max_bytes=max_response_bytes)
-            return {
-                "status": "completed",
-                "run_id": res.run_id,
-                "answer": safe_ans,
-                "truncated": truncated,
-                "refused": res.refused,
-                "refusal_reason": res.refusal_reason,
-                "hop_count": res.hop_count,
-                "bm25_short_circuit": res.bm25_short_circuit,
-                "consulted_slugs": res.consulted_slugs,
-                "raw_sources_checked": res.raw_sources_checked,
-                "needs_human_verification": res.needs_human_verification,
-                "verification_warnings": res.verification_warnings,
-                "citations": [c.model_dump() for c in res.citations],
-            }
+            redacted_ans = await _redact(res.answer)
+            safe_ans, truncated = truncate_utf8_bytes(redacted_ans, max_bytes=max(256, max_response_bytes - 2048))
+            redacted_cits = [
+                {**c.model_dump(), "verbatim_quote": await _redact(c.verbatim_quote)}
+                for c in res.citations
+            ]
+            return _cap_json_payload(
+                {
+                    "status": "completed",
+                    "run_id": res.run_id,
+                    "answer": safe_ans,
+                    "truncated": truncated,
+                    "refused": res.refused,
+                    "refusal_reason": res.refusal_reason,
+                    "hop_count": res.hop_count,
+                    "bm25_short_circuit": res.bm25_short_circuit,
+                    "consulted_slugs": res.consulted_slugs,
+                    "raw_sources_checked": res.raw_sources_checked,
+                    "needs_human_verification": res.needs_human_verification,
+                    "verification_warnings": res.verification_warnings,
+                    "citations": redacted_cits,
+                },
+                max_bytes=max_response_bytes,
+                list_key="citations",
+            )
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -269,7 +332,7 @@ def register_wiki_mcp(
             report = await wiki_service.linter.run_lint(ctx)
             data = report.model_dump(mode="json")
             data["prompt_messages"] = [iss.prompt_message for iss in report.issues]
-            return data
+            return _cap_json_payload(data, max_bytes=max_response_bytes, list_key="issues")
         except MeowWikiError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -290,7 +353,10 @@ def register_wiki_mcp(
             try:
                 wiki_service.control_plane.assert_tool_available("wiki_ingest_source")
                 ctx = _active_ctx()
+                _require_write_role(ctx)
                 fname = safe_utf8_filename(source_id, suffix=".md")
+                non_pub = ctx.acl_roles - {"public"}
+                safe_acl = frozenset(non_pub) if non_pub else frozenset({"public"})
                 raw = RawSource(
                     source_id=source_id,
                     tenant_id=ctx.tenant_id,
@@ -298,7 +364,7 @@ def register_wiki_mcp(
                     rel_path=f"raw/sources/{fname}",
                     category=category,
                     content=content,
-                    acl_roles=ctx.acl_roles,
+                    acl_roles=safe_acl,
                     metadata={"idempotency_key": idempotency_key},
                 )
                 return await wiki_service.ingest_engine.ingest_source(ctx, raw)
@@ -316,6 +382,7 @@ def register_wiki_mcp(
             """Submit an L2 approval edit proposal (with Diff & blast radius; NEVER mutates raw/ or locked blocks)."""
             try:
                 ctx = _active_ctx()
+                _require_write_role(ctx)
                 return await wiki_service.propose_edit(
                     ctx,
                     slug=slug,
@@ -324,9 +391,10 @@ def register_wiki_mcp(
                     reason=reason,
                     idempotency_key=idempotency_key,
                 )
-            except (MeowWikiError, ValueError) as exc:
-                msg = exc.safe_public_message if isinstance(exc, MeowWikiError) else str(exc)
-                raise ToolError(msg) from None
+            except MeowWikiError as exc:
+                raise ToolError(exc.safe_public_message) from None
+            except ValueError:
+                raise ToolError("Wiki page not found or invalid edit proposal.") from None
 
         @mcp.tool(annotations=WRITE_PROPOSAL_ANNOTATIONS)
         async def wiki_file_back(
@@ -339,6 +407,7 @@ def register_wiki_mcp(
             try:
                 wiki_service.control_plane.assert_tool_available("wiki_file_back")
                 ctx = _active_ctx()
+                _require_write_role(ctx)
                 return await wiki_service.query_engine.file_back(
                     ctx,
                     title=title,
@@ -357,27 +426,24 @@ def register_wiki_mcp(
     async def wiki_index_resource() -> str:
         """ACL-filtered root `index.md` catalog of authorized Wiki pages."""
         ctx = _active_ctx()
-        text, _ = truncate_utf8_bytes(
-            await wiki_service.store.render_index_md(ctx), max_bytes=max_response_bytes
-        )
+        redacted = await _redact(await wiki_service.store.render_index_md(ctx))
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     @mcp.resource("wiki://log")
     async def wiki_log_resource() -> str:
         """Recent episodic `log.md` entries for this tenant."""
         ctx = _active_ctx()
-        text, _ = truncate_utf8_bytes(
-            await wiki_service.store.render_log_md(ctx, limit=50), max_bytes=max_response_bytes
-        )
+        redacted = await _redact(await wiki_service.store.render_log_md(ctx, limit=50))
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     @mcp.resource("wiki://sub-index/{domain}")
     async def wiki_sub_index_resource(domain: str) -> str:
         """Domain-scoped `sub-index/<domain>.md` catalog."""
         ctx = _active_ctx()
-        text, _ = truncate_utf8_bytes(
-            await wiki_service.store.render_sub_index_md(ctx, domain), max_bytes=max_response_bytes
-        )
+        redacted = await _redact(await wiki_service.store.render_sub_index_md(ctx, domain))
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     @mcp.resource("wiki://page/{slug*}")
@@ -387,7 +453,8 @@ def register_wiki_mcp(
         page = await wiki_service.store.get_page(ctx, slug.strip("/"))
         if page is None:
             return f"Wiki page '{slug}' not found or access denied."
-        text, _ = truncate_utf8_bytes(page.markdown, max_bytes=max_response_bytes)
+        redacted = await _redact(page.markdown)
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     @mcp.resource("wiki://raw/{source_id}")
@@ -397,7 +464,8 @@ def register_wiki_mcp(
         src = await wiki_service.store.get_raw_source(ctx, source_id)
         if src is None:
             return f"Raw source '{source_id}' not found or access denied."
-        text, _ = truncate_utf8_bytes(src.content, max_bytes=max_response_bytes)
+        redacted = await _redact(src.content)
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     # ------------------------------------------------------------------

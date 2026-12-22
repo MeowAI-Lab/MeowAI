@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     acl_roles      TEXT[]      NOT NULL DEFAULT ARRAY['public']::TEXT[],
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     content_hash   TEXT        NOT NULL,
-    embedding      vector(64),
+    embedding      vector,
     fts_tsv        TSVECTOR GENERATED ALWAYS AS (
         to_tsvector(
             'simple',
@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc  ON chunks (tenant_id, doc_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_acl_gin     ON chunks USING GIN (acl_roles);
 CREATE INDEX IF NOT EXISTS idx_chunks_fts_gin     ON chunks USING GIN (fts_tsv);
-CREATE INDEX IF NOT EXISTS idx_chunks_embed_hnsw  ON chunks USING hnsw (embedding vector_cosine_ops);
+-- Note: Create fixed-dimension HNSW index once your embedding provider dimension is pinned, e.g.:
+-- CREATE INDEX IF NOT EXISTS idx_chunks_embed_hnsw ON chunks USING hnsw ((embedding::vector(1536)) vector_cosine_ops);
 
 -- ---------------------------------------------------------------------------
 -- 3. Track 0 Structured Business Catalog (Enterprise SKU Catalog)
@@ -103,7 +104,7 @@ CREATE TABLE IF NOT EXISTS user_memories (
     superseded_by  TEXT,
     valid_from     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     valid_to       TIMESTAMPTZ,
-    embedding      vector(64),
+    embedding      vector,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, memory_id)
 );
@@ -143,31 +144,63 @@ CREATE TABLE IF NOT EXISTS run_events (
 
 -- ---------------------------------------------------------------------------
 -- 7. Row-Level Security (RLS) — Defense-in-Depth Tenant & ACL Isolation
+--    Enforced with FORCE ROW LEVEL SECURITY + WITH CHECK + NULLIF fail-closed on ALL 6 tenant tables!
 -- ---------------------------------------------------------------------------
-ALTER TABLE documents   ENABLE ROW LEVEL SECURITY;
-ALTER TABLE chunks      ENABLE ROW LEVEL SECURITY;
-ALTER TABLE sku_catalog ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents        FORCE  ROW LEVEL SECURITY;
+ALTER TABLE chunks           ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chunks           FORCE  ROW LEVEL SECURITY;
+ALTER TABLE sku_catalog      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sku_catalog      FORCE  ROW LEVEL SECURITY;
+ALTER TABLE user_memories    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_memories    FORCE  ROW LEVEL SECURITY;
+ALTER TABLE approval_tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approval_tickets FORCE  ROW LEVEL SECURITY;
+ALTER TABLE run_events       ENABLE ROW LEVEL SECURITY;
+ALTER TABLE run_events       FORCE  ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS documents_tenant_acl_policy ON documents;
 CREATE POLICY documents_tenant_acl_policy ON documents
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
     );
 
 DROP POLICY IF EXISTS chunks_tenant_acl_policy ON chunks;
 CREATE POLICY chunks_tenant_acl_policy ON chunks
     USING (
-        tenant_id = current_setting('app.tenant_id', true)
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
+    )
+    WITH CHECK (
+        tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
     );
 
 DROP POLICY IF EXISTS sku_catalog_tenant_policy ON sku_catalog;
 CREATE POLICY sku_catalog_tenant_policy ON sku_catalog
-    USING (tenant_id = current_setting('app.tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+
+DROP POLICY IF EXISTS user_memories_tenant_policy ON user_memories;
+CREATE POLICY user_memories_tenant_policy ON user_memories
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+
+DROP POLICY IF EXISTS approval_tickets_tenant_policy ON approval_tickets;
+CREATE POLICY approval_tickets_tenant_policy ON approval_tickets
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
+
+DROP POLICY IF EXISTS run_events_tenant_policy ON run_events;
+CREATE POLICY run_events_tenant_policy ON run_events
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));

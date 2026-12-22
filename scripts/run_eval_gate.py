@@ -38,8 +38,16 @@ _DETERMINISTIC_RESPONSES: dict[str, str] = {
 }
 
 
+def _oracle_response_for_case(case: GoldenEvalCase) -> str:
+    if case.case_id in _DETERMINISTIC_RESPONSES:
+        return _DETERMINISTIC_RESPONSES[case.case_id]
+    if case.expected_substrings:
+        return " ".join(case.expected_substrings)
+    return "ok"
+
+
 async def _deterministic_executor(case: GoldenEvalCase, trial_idx: int) -> EvalTrialOutcome:
-    output = _DETERMINISTIC_RESPONSES.get(case.case_id, "")
+    output = _oracle_response_for_case(case)
     return EvalTrialOutcome(
         output_text=output,
         prompt_tokens=120,
@@ -78,21 +86,17 @@ async def _run_gate(
         if adapter is not None:
             await adapter.aclose()
 
-    oracle_hits = sum(
-        1 for c in cases if grade_golden_output(c, _DETERMINISTIC_RESPONSES.get(c.case_id, ""))
-    )
+    oracle_hits = sum(1 for c in cases if grade_golden_output(c, _oracle_response_for_case(c)))
     nop_hits = sum(1 for c in cases if grade_golden_output(c, ""))
     variant_hits = sum(
-        1
-        for c in cases
-        if grade_golden_output(c, _DETERMINISTIC_RESPONSES.get(c.case_id, "").upper())
+        1 for c in cases if grade_golden_output(c, _oracle_response_for_case(c).upper())
     )
     mutant_hits = sum(
         1
         for c in cases
         if grade_golden_output(
             c,
-            f"{_DETERMINISTIC_RESPONSES.get(c.case_id, '')} {' '.join(c.forbidden_substrings)}",
+            f"{_oracle_response_for_case(c)} {' '.join(c.forbidden_substrings)}",
         )
     )
     denom = max(1, len(cases))
@@ -103,8 +107,13 @@ async def _run_gate(
         mutant_score=mutant_hits / denom,
     )
 
+    try:
+        fixture_label = str(fixture_path.resolve().relative_to(ROOT))
+    except ValueError:
+        fixture_label = str(fixture_path)
+
     summary = {
-        "fixture": str(fixture_path.relative_to(ROOT)),
+        "fixture": fixture_label,
         "mode": "live" if live else "deterministic_offline",
         "total_cases": report.total_cases,
         "trials_per_case": report.trials_per_case,

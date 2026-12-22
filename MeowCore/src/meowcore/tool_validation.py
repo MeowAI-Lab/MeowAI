@@ -12,12 +12,48 @@ Enforces enterprise ACI tool invariants before ANY authorization or side effect 
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
 
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
-_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """Remove trailing commas before `}` or `]` without mutating commas inside double-quoted JSON strings."""
+    out: list[str] = []
+    in_str = False
+    esc = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def has_unterminated_json_string(raw: str) -> bool:
@@ -65,7 +101,7 @@ def repair_tool_json_bounded(
         m = _FENCE_RE.match(candidate)
         if m:
             candidate = m.group(1).strip()
-        candidate = _TRAILING_COMMA_RE.sub(r"\1", candidate)
+        candidate = _strip_trailing_commas_outside_strings(candidate)
 
         # Balance unclosed braces/brackets outside strings
         open_braces = 0
@@ -125,7 +161,7 @@ def _matches_json_type(value: Any, expected: str) -> bool:
         # Explicitly reject bool masquerading as int (isinstance(True, int) is True in Python!)
         return isinstance(value, int) and not isinstance(value, bool)
     if expected == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
     if expected == "string":
         return isinstance(value, str)
     if expected == "array":
@@ -162,6 +198,9 @@ def _validate_node(value: Any, schema: dict[str, Any], path: str, violations: li
             violations.append(f"{path}: string length {len(value)} > maxLength {max_len}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(value):
+            violations.append(f"{path}: non-finite number {value!r} is forbidden")
+            return
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
         if isinstance(minimum, (int, float)) and value < minimum:

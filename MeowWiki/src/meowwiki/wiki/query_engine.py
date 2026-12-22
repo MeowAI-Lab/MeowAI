@@ -30,7 +30,7 @@ from meowwiki.wiki.models import (
 from meowwiki.wiki.search import WikiSearchEngine
 from meowwiki.wiki.store import SQLiteWikiStore
 
-_EXACT_CODE_RE = re.compile(r"\b(?:ML-[A-Z0-9-]+|ERR-[A-Z0-9-]+)\b")
+_EXACT_CODE_RE = re.compile(r"\b[A-Za-z]{2,8}-[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})?\b")
 
 
 class WikiQueryResponse(BaseModel):
@@ -233,43 +233,60 @@ class WikiQueryEngine:
         Defaults to `status="draft"` + `WikiReviewItem(kind="edit_proposal")` so unreviewed
         chat outputs NEVER silently pollute shared enterprise Wiki pages.
         """
-        safe_answer = (await self._pii.redact_for_llm(answer)).redacted_text
-        slug_tail = re.sub(r"[^a-zA-Z0-9_-]+", "-", title.lower()).strip("-") or f"syn-{ctx.run_id[-6:]}"
+        safe_title = (await self._pii.redact_for_human_ui(title)).redacted_text
+        safe_question = (await self._pii.redact_for_human_ui(question)).redacted_text
+        safe_answer = (await self._pii.redact_for_human_ui(answer)).redacted_text
+        slug_tail = re.sub(r"[^a-zA-Z0-9_-]+", "-", safe_title.lower()).strip("-") or f"syn-{ctx.run_id[-6:]}"
         slug = f"syntheses/{slug_tail[:80]}"
 
-        # Collect authoritative source refs from referenced authorized pages only
+        # Collect authoritative source refs & derive conservative ACL from consulted pages (never downgrade to public!)
         collected_sources: set[str] = set()
         valid_links: list[str] = []
+        consulted_acl_sets: list[set[str]] = []
         for s in source_slugs:
             p = await self._store.get_page(ctx, s)
             if p is not None:
                 valid_links.append(p.frontmatter.slug)
                 collected_sources.update(p.frontmatter.sources)
+                consulted_acl_sets.append(set(p.frontmatter.acl_roles))
+
+        if consulted_acl_sets:
+            if any("public" not in aset for aset in consulted_acl_sets):
+                non_pub_sets = [aset - {"public"} for aset in consulted_acl_sets if (aset - {"public"})]
+                common_non_pub = set.intersection(*non_pub_sets) if non_pub_sets else set()
+                derived_acl = sorted(common_non_pub) if common_non_pub else ["admin"]
+            else:
+                common_all = set.intersection(*consulted_acl_sets)
+                derived_acl = sorted(common_all) if common_all else ["public"]
+        else:
+            non_pub_caller = ctx.acl_roles - {"public"}
+            derived_acl = sorted(non_pub_caller) if non_pub_caller else ["public"]
 
         links_md = ", ".join(f"[[{s}]]" for s in valid_links) if valid_links else "无"
         body = (
-            f"# {title}\n\n"
-            f"## 原始问题\n{question.strip()}\n\n"
+            f"# {safe_title}\n\n"
+            f"## 原始问题\n{safe_question.strip()}\n\n"
             f"## 综合结论 ([inferred])\n{safe_answer.strip()}\n\n"
             f"## 引用 Wiki 页面\n- [inferred] 参考页面：{links_md}\n"
         )
 
         fm = WikiFrontmatter(
             slug=slug,
-            title=title,
+            title=safe_title,
             type="synthesis",
-            summary=f"问答沉淀：{question[:40]}",
+            summary=f"问答沉淀：{safe_question[:40]}",
             tags=["synthesis", "file-back"],
             status="active" if auto_publish else "draft",
             confidence="high" if valid_links else "medium",
             sources=sorted(collected_sources),
             tenant_id=ctx.tenant_id,
-            acl_roles=sorted(ctx.acl_roles),
+            acl_roles=derived_acl,
         )
         saved = await self._store.save_page(
             WikiPageRecord(frontmatter=fm, body=body),
             reason="file_back_synthesis",
             author_id=ctx.user_id,
+            caller_ctx=ctx,
         )
 
         review_id: str | None = None

@@ -1,6 +1,13 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 
 export type ConsoleTheme = "dark" | "light";
 
@@ -18,45 +25,60 @@ const ThemeContext = createContext<ThemeContextValue>({
   toggleTheme: () => {},
 });
 
+const listeners = new Set<() => void>();
+
+function readStoredTheme(): ConsoleTheme {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function subscribeTheme(listener: () => void): () => void {
+  listeners.add(listener);
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === THEME_STORAGE_KEY) listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+function notifyThemeListeners(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
 export function ThemeProvider({ children }: Readonly<{ children: React.ReactNode }>) {
-  const [theme, setThemeState] = useState<ConsoleTheme>("dark");
+  const theme = useSyncExternalStore<ConsoleTheme>(
+    subscribeTheme,
+    readStoredTheme,
+    () => "dark",
+  );
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === "light" || saved === "dark") {
-        setThemeState(saved);
-        document.documentElement.dataset.theme = saved;
-      } else {
-        document.documentElement.dataset.theme = "dark";
-      }
-    } catch {
-      // Ignore storage access errors in locked-down browsers
-    }
-  }, []);
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   const setTheme = useCallback((next: ConsoleTheme) => {
-    setThemeState(next);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, next);
       document.documentElement.dataset.theme = next;
     } catch {
       // Ignore storage quota / privacy mode errors
     }
+    notifyThemeListeners();
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setThemeState((prev) => {
-      const next: ConsoleTheme = prev === "dark" ? "light" : "dark";
-      try {
-        window.localStorage.setItem(THEME_STORAGE_KEY, next);
-        document.documentElement.dataset.theme = next;
-      } catch {
-        // Ignore storage quota / privacy mode errors
-      }
-      return next;
-    });
-  }, []);
+    const next: ConsoleTheme = readStoredTheme() === "dark" ? "light" : "dark";
+    setTheme(next);
+  }, [setTheme]);
 
   const value = useMemo(
     () => ({ theme, setTheme, toggleTheme }),

@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import shlex
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -101,13 +102,24 @@ class TrustBand(StrEnum):
 
 
 class TrustLadder:
-    """Dynamic 0-1000 behavioral trust score restricting write privileges upon violations."""
+    """Dynamic 0-1000 behavioral trust score scoped per (tenant_id, user_id)."""
 
-    def __init__(self, initial_scores: dict[str, int] | None = None) -> None:
-        self._scores: dict[str, int] = dict(initial_scores or {})
+    def __init__(self, initial_scores: dict[str | tuple[str, str], int] | None = None) -> None:
+        self._scores: dict[tuple[str, str], int] = {}
+        self._legacy_scores: dict[str, int] = {}
+        for k, v in (initial_scores or {}).items():
+            if isinstance(k, tuple):
+                self._scores[k] = v
+            else:
+                self._legacy_scores[k] = v
 
     def score_of(self, principal: Principal) -> int:
-        return self._scores.get(principal.user_id, principal.trust_score)
+        key = (principal.tenant_id, principal.user_id)
+        if key in self._scores:
+            return self._scores[key]
+        if principal.user_id in self._legacy_scores:
+            return self._legacy_scores[principal.user_id]
+        return principal.trust_score
 
     def band_of(self, principal: Principal) -> TrustBand:
         score = self.score_of(principal)
@@ -123,12 +135,12 @@ class TrustLadder:
 
     def penalize(self, principal: Principal, delta: int = 100) -> int:
         next_score = max(0, self.score_of(principal) - abs(delta))
-        self._scores[principal.user_id] = next_score
+        self._scores[(principal.tenant_id, principal.user_id)] = next_score
         return next_score
 
     def reward(self, principal: Principal, delta: int = 20) -> int:
         next_score = min(1000, self.score_of(principal) + abs(delta))
-        self._scores[principal.user_id] = next_score
+        self._scores[(principal.tenant_id, principal.user_id)] = next_score
         return next_score
 
     def assert_permitted(self, principal: Principal, tier: PermissionTier) -> None:
@@ -189,22 +201,38 @@ def assert_path_contained(root: Path, candidate: str | Path) -> Path:
 
 
 def is_protected_path(path_text: str, extra_globs: tuple[str, ...] = ()) -> bool:
-    normalized = path_text.strip().strip("\"'").replace("\\", "/")
+    normalized = path_text.strip().strip("\"'").replace("\\", "/").lower()
     basename = Path(normalized).name
     for glob in (*_PROTECTED_GLOBS, *extra_globs):
-        if fnmatch(normalized, glob) or fnmatch(basename, glob) or "/.git/" in f"/{normalized}/":
+        low_glob = glob.lower()
+        if fnmatch(normalized, low_glob) or fnmatch(basename, low_glob) or "/.git/" in f"/{normalized}/":
             return True
     return False
 
 
-class ShellAstGuard:
-    """Structural compound-command parser blocking quoted-path, 2nd-sed, subshell & redirect bypasses."""
+_SHELL_ENV_VAR_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}]*\})")
+_SHELL_BRACE_RE = re.compile(r"\{[^}]*,[^}]*\}")
+_SHELL_GLOB_CHARS = frozenset({"*", "?", "["})
 
-    def __init__(self, *, allowed_prefixes: tuple[str, ...] = ()) -> None:
+
+class ShellAstGuard:
+    """Hardened structural compound-command parser blocking &, ANSI-C, redirects, globs, wrappers & sed -i."""
+
+    def __init__(
+        self,
+        *,
+        allowed_prefixes: tuple[str, ...] = (),
+        workspace_root: Path | None = None,
+        extra_protected_globs: tuple[str, ...] = (),
+        denied_command_patterns: tuple[re.Pattern[str], ...] = (),
+    ) -> None:
         self.allowed_prefixes = allowed_prefixes
+        self.workspace_root = workspace_root
+        self.extra_protected_globs = extra_protected_globs
+        self.denied_command_patterns = denied_command_patterns
 
     def split_compound_segments(self, command: str) -> list[str]:
-        """Split compound shell command on ;, &&, ||, |, newline while preserving quotes."""
+        """Split compound shell command on ;, &&, ||, &, |, newline while handling backslash escapes."""
         segments: list[str] = []
         buf: list[str] = []
         in_single = False
@@ -213,6 +241,15 @@ class ShellAstGuard:
         n = len(command)
         while i < n:
             ch = command[i]
+            if ch == "\\" and not in_single:
+                # Preserve escaped character so \" inside double quotes doesn't desync quote state!
+                buf.append(ch)
+                if i + 1 < n:
+                    buf.append(command[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
             if ch == "'" and not in_double:
                 in_single = not in_single
                 buf.append(ch)
@@ -230,7 +267,7 @@ class ShellAstGuard:
                     buf.clear()
                     i += 2
                     continue
-                if ch in (";", "|", "\n"):
+                if ch in (";", "|", "&", "\n"):
                     seg = "".join(buf).strip()
                     if seg:
                         segments.append(seg)
@@ -247,19 +284,151 @@ class ShellAstGuard:
             segments.append(tail)
         return segments
 
+    @staticmethod
+    def _unwrap_command_tokens(tokens: list[str]) -> list[str]:
+        """Recursively unwrap leading VAR=val assignments and env/exec/command/timeout/nohup wrappers."""
+        cur = list(tokens)
+        for _ in range(8):
+            idx = 0
+            while idx < len(cur) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", cur[idx]):
+                idx += 1
+            cur = cur[idx:]
+            if not cur:
+                return []
+            head = Path(cur[0]).name.lower()
+            if head == "nohup":
+                cur = cur[1:]
+                continue
+            if head == "command":
+                j = 1
+                while j < len(cur) and cur[j].startswith("-"):
+                    if cur[j] == "--":
+                        j += 1
+                        break
+                    j += 1
+                cur = cur[j:]
+                continue
+            if head == "exec":
+                j = 1
+                while j < len(cur) and cur[j].startswith("-"):
+                    opt = cur[j]
+                    if opt == "--":
+                        j += 1
+                        break
+                    if opt == "-a" and j + 1 < len(cur):
+                        j += 2
+                        continue
+                    j += 1
+                cur = cur[j:]
+                continue
+            if head == "env":
+                j = 1
+                while j < len(cur):
+                    tok = cur[j]
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok.startswith("-"):
+                        # Handle -u VAR, -S CMD, -C DIR, or bundled flags like -iu VAR / -iS CMD
+                        if tok in ("-u", "-C", "--unset", "--chdir") and j + 1 < len(cur):
+                            j += 2
+                            continue
+                        if tok in ("-S", "--split-string") and j + 1 < len(cur):
+                            split_part = shlex.split(cur[j + 1])
+                            cur = split_part + cur[j + 2 :]
+                            j = 0
+                            break
+                        if tok.startswith("-") and "S" in tok[1:] and j + 1 < len(cur):
+                            split_part = shlex.split(cur[j + 1])
+                            cur = split_part + cur[j + 2 :]
+                            j = 0
+                            break
+                        if tok.startswith("-") and "u" in tok[1:] and j + 1 < len(cur):
+                            j += 2
+                            continue
+                        j += 1
+                        continue
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+                        j += 1
+                        continue
+                    break
+                cur = cur[j:]
+                continue
+            if head == "timeout":
+                j = 1
+                while j < len(cur) and cur[j].startswith("-"):
+                    if cur[j] in ("-s", "-k", "--signal", "--kill-after") and j + 1 < len(cur):
+                        j += 2
+                        continue
+                    j += 1
+                # Skip duration positional argument
+                if j < len(cur):
+                    j += 1
+                cur = cur[j:]
+                continue
+            break
+        return cur
+
+    @staticmethod
+    def _has_sed_inplace(args: list[str]) -> bool:
+        for a in args:
+            if a == "--in-place" or a.startswith("--in-place="):
+                return True
+            if a.startswith("-") and not a.startswith("--") and "i" in a[1:]:
+                return True
+        return False
+
     def inspect_command(self, command: str) -> PolicyDecision:
-        if "$(" in command or "`" in command:
+        for pat in self.denied_command_patterns:
+            if pat.search(command) is not None:
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    rule_id="HOOK_COMMAND_PATTERN_DENY",
+                    reason=f"Command matched denied hook pattern '{pat.pattern}'.",
+                    bypass_immune=True,
+                )
+        if "$(" in command or "`" in command or "<(" in command or ">(" in command:
             return PolicyDecision(
                 action=PolicyAction.DENY,
                 rule_id="SHELL_SUBSHELL_DENY",
-                reason="Command substitution ($(...) or backticks) is forbidden.",
+                reason="Command or process substitution ($(...), <(...), >(...), backticks) is forbidden.",
                 bypass_immune=True,
             )
-        if re.search(r"(?:^|\s)[12]?>>?\s*[^\s]+", command):
+        if "$'" in command:
             return PolicyDecision(
                 action=PolicyAction.DENY,
-                rule_id="SHELL_REDIRECT_DENY",
-                reason="Output shell redirection is forbidden; use controlled workspace write tools.",
+                rule_id="SHELL_ANSIC_QUOTE_DENY",
+                reason="ANSI-C $'...' quoting is forbidden in governed shell commands.",
+                bypass_immune=True,
+            )
+        # Block unquoted output/input redirections (both spaced and adjacent like foo>bar or <secret)
+        if re.search(r"[<>]", command):
+            # Verify whether < or > occurs outside quotes
+            in_s = False
+            in_d = False
+            i = 0
+            while i < len(command):
+                c = command[i]
+                if c == "\\" and not in_s:
+                    i += 2
+                    continue
+                if c == "'" and not in_d:
+                    in_s = not in_s
+                elif c == '"' and not in_s:
+                    in_d = not in_d
+                elif not in_s and not in_d and c in ("<", ">"):
+                    return PolicyDecision(
+                        action=PolicyAction.DENY,
+                        rule_id="SHELL_REDIRECT_DENY",
+                        reason="Shell redirection (< or >) is forbidden; use controlled workspace file tools.",
+                        bypass_immune=True,
+                    )
+                i += 1
+        if _SHELL_ENV_VAR_RE.search(command) or _SHELL_BRACE_RE.search(command):
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id="SHELL_EXPANSION_DENY",
+                reason="Shell variable ($VAR) or brace ({a,b}) expansion is forbidden.",
                 bypass_immune=True,
             )
 
@@ -272,7 +441,11 @@ class ShellAstGuard:
             )
 
         verdicts: list[PolicyDecision] = []
-        for seg in segments:
+        for raw_seg in segments:
+            # Strip enclosing subshell parens `(...)` so `(rm -rf /)` still evaluates inner verb as DENY!
+            seg = raw_seg.strip()
+            if seg.startswith("(") or seg.endswith(")"):
+                seg = seg.strip("() \t")
             try:
                 tokens = shlex.split(seg)
             except ValueError:
@@ -284,24 +457,50 @@ class ShellAstGuard:
                 )
             if not tokens:
                 continue
-            # Skip leading env assignments like FOO=1 rm -rf /
-            idx = 0
-            while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
-                idx += 1
-            if idx >= len(tokens):
+            try:
+                unwrapped = self._unwrap_command_tokens(tokens)
+            except ValueError:
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    rule_id="SHELL_PARSE_ERROR",
+                    reason="Malformed wrapper arguments rejected fail-closed.",
+                    bypass_immune=True,
+                )
+            if not unwrapped:
                 continue
-            verb = Path(tokens[idx]).name.lower()
-            args = tokens[idx + 1 :]
+            verb = Path(unwrapped[0]).name.lower()
+            args = unwrapped[1:]
 
-            # Protected path inspection on ALL unquoted & quoted arguments!
+            # Protected path, glob, and workspace containment inspection on ALL arguments!
             for arg in args:
-                if is_protected_path(arg):
+                if is_protected_path(arg, extra_globs=self.extra_protected_globs):
                     return PolicyDecision(
                         action=PolicyAction.DENY,
                         rule_id="PROTECTED_PATH_IN_SHELL",
                         reason=f"Shell command references protected path '{arg}'.",
                         bypass_immune=True,
                     )
+                if any(ch in arg for ch in _SHELL_GLOB_CHARS) and not arg.startswith("-"):
+                    return PolicyDecision(
+                        action=PolicyAction.DENY,
+                        rule_id="SHELL_GLOB_DENY",
+                        reason=f"Shell glob wildcard '{arg}' forbidden (could expand protected files).",
+                        bypass_immune=True,
+                    )
+                if (
+                    self.workspace_root is not None
+                    and not arg.startswith("-")
+                    and ("/" in arg or arg.startswith((".", "~")))
+                ):
+                    try:
+                        assert_path_contained(self.workspace_root, arg)
+                    except PolicyDeniedError:
+                        return PolicyDecision(
+                            action=PolicyAction.DENY,
+                            rule_id="PATH_ESCAPE_DENY",
+                            reason=f"Shell path argument '{arg}' escapes workspace root.",
+                            bypass_immune=True,
+                        )
 
             if verb in _FORBIDDEN_VERBS:
                 return PolicyDecision(
@@ -310,11 +509,18 @@ class ShellAstGuard:
                     reason=f"Forbidden privileged/destructive verb '{verb}'.",
                     bypass_immune=True,
                 )
-            if verb == "sed" and any(a.startswith("-i") for a in args):
+            if verb == "rg" and any(a in ("--pre", "--pre-glob") or a.startswith(("--pre=", "--pre-glob=")) for a in args):
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    rule_id="RG_PREPROCESSOR_DENY",
+                    reason="ripgrep --pre/--pre-glob executes arbitrary commands and is forbidden.",
+                    bypass_immune=True,
+                )
+            if verb == "sed" and self._has_sed_inplace(args):
                 return PolicyDecision(
                     action=PolicyAction.DENY,
                     rule_id="SED_INPLACE_DENY",
-                    reason="In-place 'sed -i' bypasses controlled file editor.",
+                    reason="In-place 'sed -i/--in-place' bypasses controlled file editor.",
                     bypass_immune=True,
                 )
             if verb == "rm":
@@ -379,7 +585,7 @@ class LocalRulePolicyEngine:
         interactive: bool = True,
         workspace_root: Path | None = None,
     ) -> None:
-        self.shell_guard = shell_guard or ShellAstGuard()
+        self.shell_guard = shell_guard or ShellAstGuard(workspace_root=workspace_root)
         self.deny_tools = set(deny_tools)
         self.ask_tools = set(ask_tools)
         self.interactive = interactive
@@ -396,6 +602,8 @@ class LocalRulePolicyEngine:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
         ask_tools: set[str] = set()
         deny_tools: set[str] = set()
+        extra_globs: list[str] = []
+        cmd_patterns: list[re.Pattern[str]] = []
         for rule in raw.get("rules", []):
             action = rule.get("action")
             for t in rule.get("tool_names", []):
@@ -403,7 +611,17 @@ class LocalRulePolicyEngine:
                     ask_tools.add(str(t))
                 elif action == "deny":
                     deny_tools.add(str(t))
+            for g in rule.get("protected_path_globs", []):
+                extra_globs.append(str(g))
+            if action == "deny":
+                for p in rule.get("command_patterns", []):
+                    cmd_patterns.append(re.compile(str(p), re.IGNORECASE))
         return cls(
+            shell_guard=ShellAstGuard(
+                workspace_root=workspace_root,
+                extra_protected_globs=tuple(extra_globs),
+                denied_command_patterns=tuple(cmd_patterns),
+            ),
             deny_tools=frozenset(deny_tools),
             ask_tools=frozenset(ask_tools),
             interactive=interactive,
@@ -447,10 +665,10 @@ class LocalRulePolicyEngine:
                 reason=f"Tool '{name}' is outside ConSecA per-turn least-privilege policy.",
             )
 
-        # 4. Path & protected-file guard across arguments
+        # 4. Path & protected-file guard across arguments (return PolicyDecision(DENY) so TrustLadder/OPA/audit run!)
         for key in ("path", "file_path", "target_path"):
             if key in args and isinstance(args[key], str):
-                if is_protected_path(args[key]):
+                if is_protected_path(args[key], extra_globs=self.shell_guard.extra_protected_globs):
                     return PolicyDecision(
                         action=PolicyAction.DENY,
                         rule_id="PROTECTED_PATH_DENY",
@@ -458,7 +676,15 @@ class LocalRulePolicyEngine:
                         bypass_immune=True,
                     )
                 if self.workspace_root is not None:
-                    assert_path_contained(self.workspace_root, args[key])
+                    try:
+                        assert_path_contained(self.workspace_root, args[key])
+                    except PolicyDeniedError as exc:
+                        return PolicyDecision(
+                            action=PolicyAction.DENY,
+                            rule_id=exc.error_code,
+                            reason=str(exc),
+                            bypass_immune=True,
+                        )
 
         # 5. Shell AST guard for any shell/exec command arguments
         if "command" in args and isinstance(args["command"], str):
@@ -517,7 +743,7 @@ class OpaHttpPolicyAdapter:
         self.mode = mode
         self.opa_url = opa_url
         self._evaluator = evaluator
-        self.shadow_diffs: list[OpaShadowDiff] = []
+        self.shadow_diffs: deque[OpaShadowDiff] = deque(maxlen=512)
 
     async def evaluate_with_local(
         self,
@@ -527,6 +753,13 @@ class OpaHttpPolicyAdapter:
         opa_input: dict[str, Any],
     ) -> PolicyDecision:
         if self._evaluator is None:
+            if self.mode == "enforce":
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    rule_id="OPA_ENFORCE_UNCONFIGURED",
+                    reason="OPA enforce mode active without configured evaluator; failing closed.",
+                    bypass_immune=True,
+                )
             return local_decision
         opa_decision = await self._evaluator(opa_input)
         if self.mode == "shadow":

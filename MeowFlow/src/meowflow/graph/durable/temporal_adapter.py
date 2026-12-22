@@ -253,6 +253,8 @@ class TemporalDurableRuntime:
                 self._deltas[(target_thread_id, ch_name)] = [
                     (step, copy.deepcopy(delta)) for step, delta in items if step <= max_step
                 ]
+        if source_thread_id in self._patches:
+            self._patches[target_thread_id] = set(self._patches[source_thread_id])
         return copied[-1].checkpoint_id
 
     async def mark_lineage_blocked(self, *, thread_id: str, reason: str) -> None:
@@ -305,13 +307,19 @@ class TemporalLiveRuntimeBridge:
         return client_mod, worker_mod, common_mod
 
     def build_activity_timeout_kwargs(self) -> dict[str, Any]:
-        """Return standard Temporal 3-level timeout kwargs for `workflow.execute_activity(...)`."""
+        """Return standard Temporal 3-level timeout kwargs + RetryPolicy for `workflow.execute_activity(...)`."""
         p = self.config.activity_policy
+        retry_policy: Any
+        try:
+            _, _, common_mod = self._import_temporalio()
+            retry_policy = common_mod.RetryPolicy(maximum_attempts=p.max_attempts)
+        except RuntimeError:
+            retry_policy = {"maximum_attempts": p.max_attempts}
         return {
             "start_to_close_timeout": timedelta(seconds=p.start_to_close_seconds),
             "schedule_to_close_timeout": timedelta(seconds=p.schedule_to_close_seconds),
             "heartbeat_timeout": timedelta(seconds=p.heartbeat_timeout_seconds),
-            "maximum_attempts": p.max_attempts,
+            "retry_policy": retry_policy,
         }
 
     async def connect(self) -> Any:

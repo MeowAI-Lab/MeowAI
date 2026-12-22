@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import secrets
 import time
+import urllib.parse
 from dataclasses import dataclass
 
 from meowhub.crypto.jcs_receipts import b64url_encode
@@ -95,8 +96,14 @@ class ZeroCredentialBroker:
         self.max_body_bytes = max_body_bytes
         self.max_bindings = max_bindings
         self._bindings: dict[str, ScopedCredentialBinding] = {}
+        self._revoked_tombstones: set[str] = set()
         self._exchanged_tokens: dict[str, ScopedExchangeToken] = {}
         self._audit_decisions: list[dict[str, object]] = []
+
+    def _record_audit(self, entry: dict[str, object]) -> None:
+        if len(self._audit_decisions) >= 10_000:
+            del self._audit_decisions[: len(self._audit_decisions) - 9_999]
+        self._audit_decisions.append(entry)
 
     def register_binding(
         self,
@@ -111,10 +118,23 @@ class ZeroCredentialBroker:
         aws_service: str | None = None,
         aws_access_key_id: str | None = None,
     ) -> ScopedCredentialBinding:
-        if len(self._bindings) >= self.max_bindings and binding_id not in self._bindings:
+        # Count ONLY active (non-revoked) bindings against max_bindings so closed sessions never exhaust slots!
+        active_count = sum(1 for b in self._bindings.values() if not b.revoked)
+        existing = self._bindings.get(binding_id)
+        if active_count >= self.max_bindings and (existing is None or existing.revoked):
             raise CredentialBrokerError(f"MAX_CREDENTIAL_BINDINGS_EXCEEDED:{self.max_bindings}")
         if len(real_secret.encode("utf-8")) > 64 * 1024:
             raise CredentialBrokerError("SECRET_EXCEEDS_64KIB_LIMIT")
+        # Reject partial AWS SigV4 configs & forbid body substitution on SigV4 bindings (prevents plaintext AWS key leak!)
+        sigv4_fields = (aws_region, aws_service, aws_access_key_id)
+        if any(sigv4_fields) and not all(sigv4_fields):
+            raise CredentialBrokerError(
+                "AWS_SIGV4_PARTIAL_CONFIG_FORBIDDEN: aws_region, aws_service, and aws_access_key_id must all be set"
+            )
+        if all(sigv4_fields) and allow_body_substitution:
+            raise CredentialBrokerError(
+                "AWS_SIGV4_BODY_SUBSTITUTION_FORBIDDEN: cannot substitute AWS secret key into request body"
+            )
         placeholder = generate_credential_placeholder()
         binding = ScopedCredentialBinding(
             binding_id=binding_id,
@@ -142,7 +162,7 @@ class ZeroCredentialBroker:
             existing.real_secret = ""
             existing.revoked = True
             existing.allowed_host = new_allowed_host.lower().rstrip(".")
-            self._audit_decisions.append(
+            self._record_audit(
                 {
                     "event": "destination_changed_credential_wiped",
                     "binding_id": binding_id,
@@ -150,11 +170,16 @@ class ZeroCredentialBroker:
                 }
             )
 
-    def revoke_binding(self, binding_id: str) -> None:
-        b = self._bindings.get(binding_id)
+    def revoke_binding(self, binding_id: str) -> bool:
+        b = self._bindings.pop(binding_id, None)
         if b is not None:
             b.real_secret = ""
             b.revoked = True
+            if len(self._revoked_tombstones) >= 20_000:
+                self._revoked_tombstones = set(list(self._revoked_tombstones)[-10_000:])
+            self._revoked_tombstones.add(binding_id)
+            return True
+        return False
 
     def transform_outbound_request(
         self,
@@ -177,8 +202,18 @@ class ZeroCredentialBroker:
         injected_ids: list[str] = []
         sigv4_resigned = False
 
+        # Reject duplicate security-sensitive headers case-insensitively
+        _dup_sensitive = frozenset({"content-encoding", "host", "authorization", "content-length"})
+        seen_lower: set[str] = set()
+        for hk in out_headers:
+            low_k = hk.lower()
+            if low_k in _dup_sensitive and low_k in seen_lower:
+                raise CredentialBrokerError(f"DUPLICATE_SENSITIVE_HEADER_REJECTED:{low_k}")
+            seen_lower.add(low_k)
+
         lower_hdr_map = {k.lower(): v for k, v in out_headers.items()}
         content_encoding = lower_hdr_map.get("content-encoding", "identity").strip().lower()
+        body_mutated = False
 
         for binding in self._bindings.values():
             if binding.revoked or not binding.real_secret:
@@ -207,6 +242,34 @@ class ZeroCredentialBroker:
                     f"PLACEHOLDER_METHOD_DENIED:binding={binding.binding_id}:method={norm_method}"
                 )
 
+            is_sigv4 = bool(binding.aws_region and binding.aws_service and binding.aws_access_key_id)
+            if is_sigv4:
+                if in_body:
+                    raise CredentialBrokerError(
+                        f"AWS_SIGV4_BODY_SUBSTITUTION_FORBIDDEN:binding={binding.binding_id}"
+                    )
+                if "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" in lower_hdr_map.get("x-amz-content-sha256", ""):
+                    raise CredentialBrokerError("AWS_SIGV4_STREAMING_PAYLOAD_UNSUPPORTED_FAIL_CLOSED")
+                # NEVER substitute raw AWS secret into headers; strip placeholder/Authorization case-insensitively!
+                for hk in [k for k, v in out_headers.items() if k.lower() == "authorization" or ph in v]:
+                    out_headers.pop(hk, None)
+                assert binding.aws_region and binding.aws_service and binding.aws_access_key_id
+                out_headers.update(
+                    self._compute_aws_sigv4_headers(
+                        method=norm_method,
+                        host=norm_host,
+                        path=norm_path,
+                        body=out_body,
+                        access_key=binding.aws_access_key_id,
+                        secret_key=binding.real_secret,
+                        region=binding.aws_region,
+                        service=binding.aws_service,
+                    )
+                )
+                injected_ids.append(binding.binding_id)
+                sigv4_resigned = True
+                continue
+
             if in_headers:
                 for hk, hv in list(out_headers.items()):
                     if ph in hv:
@@ -228,28 +291,16 @@ class ZeroCredentialBroker:
                     if hname in _FORBIDDEN_BODY_SUB_HEADERS or hname.startswith("x-amz-checksum-"):
                         raise CredentialBrokerError(f"BODY_SUB_REJECTED_SIGNED_DIGEST:{hname}")
                 out_body = out_body.replace(ph_bytes, binding.real_secret.encode("utf-8"))
+                body_mutated = True
                 if binding.binding_id not in injected_ids:
                     injected_ids.append(binding.binding_id)
 
-            # Optional AWS SigV4 Proxy Re-Signing (Codex `aws_sigv4.rs`)
-            if binding.aws_region and binding.aws_service and binding.aws_access_key_id:
-                if "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" in lower_hdr_map.get("x-amz-content-sha256", ""):
-                    raise CredentialBrokerError("AWS_SIGV4_STREAMING_PAYLOAD_UNSUPPORTED_FAIL_CLOSED")
-                out_headers.update(
-                    self._compute_aws_sigv4_headers(
-                        method=norm_method,
-                        host=norm_host,
-                        path=norm_path,
-                        body=out_body,
-                        access_key=binding.aws_access_key_id,
-                        secret_key=binding.real_secret,
-                        region=binding.aws_region,
-                        service=binding.aws_service,
-                    )
-                )
-                sigv4_resigned = True
+        if body_mutated:
+            for hk in [k for k in out_headers if k.lower() == "content-length"]:
+                out_headers.pop(hk, None)
+            out_headers["Content-Length"] = str(len(out_body))
 
-        self._audit_decisions.append(
+        self._record_audit(
             {
                 "event": "egress_transformed",
                 "host": norm_host,
@@ -298,6 +349,9 @@ class ZeroCredentialBroker:
             expires_at=now + ttl_seconds,
             max_requests=max_requests,
         )
+        if len(self._exchanged_tokens) >= 10_000:
+            oldest = next(iter(self._exchanged_tokens))
+            self._exchanged_tokens.pop(oldest, None)
         self._exchanged_tokens[tok.jti] = tok
         return tok
 
@@ -330,9 +384,26 @@ class ZeroCredentialBroker:
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
         payload_hash = hashlib.sha256(body).hexdigest()
-        canonical_headers = f"host:{host}\nx-amz-date:{amz_date}\n"
-        signed_headers = "host;x-amz-date"
-        canonical_request = f"{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        parsed_uri = urllib.parse.urlsplit(path)
+        canonical_uri = parsed_uri.path or "/"
+        query_pairs = sorted(
+            (
+                urllib.parse.quote(k, safe="-_.~"),
+                urllib.parse.quote(v, safe="-_.~"),
+            )
+            for k, v in urllib.parse.parse_qsl(parsed_uri.query, keep_blank_values=True)
+        )
+        canonical_query = "&".join(f"{k}={v}" for k, v in query_pairs)
+        canonical_headers = (
+            f"host:{host}\n"
+            f"x-amz-content-sha256:{payload_hash}\n"
+            f"x-amz-date:{amz_date}\n"
+        )
+        signed_headers = "host;x-amz-content-sha256;x-amz-date"
+        canonical_request = (
+            f"{method}\n{canonical_uri}\n{canonical_query}\n"
+            f"{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        )
         credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
         string_to_sign = (
             f"AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n"

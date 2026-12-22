@@ -61,7 +61,7 @@ class FailClosedPIIProcessor:
         placeholder_map: dict[str, str] = dict(state.get("pii_map", {}))
         updated: list[Message] = []
         for msg in request.messages:
-            if msg.role in ("user", "tool") and msg.content:
+            if msg.role in ("user", "tool", "assistant") and msg.content:
                 res = await self._pii.redact_for_llm(msg.content, existing_map=placeholder_map)
                 placeholder_map = res.placeholder_map
                 updated.append(msg.model_copy(update={"content": res.redacted_text}))
@@ -84,6 +84,12 @@ class ProviderHistoryCompatProcessor:
 
     async def process_request(self, request: LLMRequest, state: dict[str, Any]) -> LLMRequest:
         switched = bool(state.get("provider_switched", False))
+        # Collect tool_call_ids that actually have a matching tool result message
+        answered_call_ids: set[str] = {
+            msg.tool_call_id
+            for msg in request.messages
+            if msg.role == "tool" and msg.tool_call_id
+        }
         cleaned: list[Message] = []
         valid_call_ids: set[str] = set()
 
@@ -92,10 +98,20 @@ class ProviderHistoryCompatProcessor:
                 k: v for k, v in msg.metadata.items() if not (switched and k in VENDOR_PRIVATE_METADATA_KEYS)
             }
             if msg.role == "assistant":
-                for tc in msg.tool_calls:
+                # Drop dangling assistant.tool_calls that lack a matching tool result (prevents HTTP 400)
+                matched_calls = [tc for tc in msg.tool_calls if tc.call_id in answered_call_ids]
+                for tc in matched_calls:
                     valid_call_ids.add(tc.call_id)
                 thinking = [] if switched else list(msg.thinking_blocks)
-                cleaned.append(msg.model_copy(update={"thinking_blocks": thinking, "metadata": meta}))
+                cleaned.append(
+                    msg.model_copy(
+                        update={
+                            "tool_calls": matched_calls,
+                            "thinking_blocks": thinking,
+                            "metadata": meta,
+                        }
+                    )
+                )
             elif msg.role == "tool":
                 # Drop orphaned tool results whose assistant tool_call is absent
                 if msg.tool_call_id and msg.tool_call_id not in valid_call_ids:

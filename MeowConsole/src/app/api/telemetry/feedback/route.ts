@@ -15,7 +15,11 @@ const FeedbackSchema = z.object({
 });
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 

@@ -1,10 +1,10 @@
-# MeowAI Unified Multi-Service Orchestration Compose (Hardened · Wave B-08)
+# MeowAI Unified Multi-Service Orchestration Compose (Hardened)
 #
 # Launch only the business kit you need via Docker Compose profiles:
 #   docker compose --profile infra --profile kb up --build       # Knowledge Kit (RAG + Wiki + Console + PG/Redis/MinIO)
 #   docker compose --profile sop up --build                      # SOP Kit (Gate + Flow + RAG + Wiki + Console)
 #   docker compose --profile harness up --build                  # Pure Harness Kit (Harness + Gate + Wiki + Console)
-#   docker compose --profile voice up --build                    # Realtime Voice Kit (Voice + RAG + Wiki + Flow + Console)
+#   docker compose --profile voice up --build                    # Realtime Voice Kit (Voice + Gate + RAG + Wiki + Flow + Console)
 #   docker compose --profile hub up --build                      # Multi-Harness Platform Kit (Hub + Proxy + Harness + Console)
 #   docker compose --profile all up --build                      # Full Enterprise Suite
 
@@ -41,7 +41,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meowai-dev-password}
       POSTGRES_DB: ${POSTGRES_DB:-meowai}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - meowai_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -54,10 +54,11 @@ services:
     <<: *infra-hardening
     image: redis:8-alpine
     profiles: ["infra", "all"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-meowai-dev-redis-pass}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD:-meowai-dev-redis-pass} redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -71,12 +72,12 @@ services:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-meowai}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-meowai-minio-secret}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - meowai_minio:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      test: ["CMD", "mc", "ready", "local"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -100,15 +101,18 @@ services:
       meowwiki:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
-      DATABASE_URL: ${DATABASE_URL:-}
-      REDIS_URL: ${REDIS_URL:-}
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
       MEOWWIKI_URL: http://meowwiki:8020
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowrag
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowrag
       MEOWRAG_SQLITE_PATH: /data/meowrag.db
     volumes:
-      - meowai_state:/data
+      - meowrag_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
       interval: 15s
@@ -130,14 +134,17 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8020:8020"
+      - "127.0.0.1:8020:8020"
     environment:
-      DATABASE_URL: ${DATABASE_URL:-}
-      REDIS_URL: ${REDIS_URL:-}
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowwiki
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowwiki
       MEOWWIKI_SQLITE_PATH: /data/meowwiki.db
     volumes:
-      - meowai_state:/data
+      - meowwiki_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/healthz')"]
       interval: 15s
@@ -153,18 +160,22 @@ services:
     build:
       context: .
       dockerfile: MeowGate/Dockerfile
-    profiles: ["gate", "sop", "harness", "all"]
+    profiles: ["gate", "sop", "harness", "voice", "all"]
     depends_on:
       redis:
         condition: service_healthy
         required: false
     ports:
-      - "8095:8095"
+      - "127.0.0.1:8095:8095"
     environment:
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowgate
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowgate
       MEOWGATE_SQLITE_PATH: /data/meowgate.db
     volumes:
-      - meowai_state:/data
+      - meowgate_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz')"]
       interval: 15s
@@ -186,12 +197,17 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8010:8010"
+      - "127.0.0.1:8010:8010"
     environment:
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowflow
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowflow
       MEOWFLOW_SQLITE_PATH: /data/meowflow.db
     volumes:
-      - meowai_state:/data
+      - meowflow_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/healthz')"]
       interval: 15s
@@ -210,12 +226,16 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "8090:8090"
+      - "127.0.0.1:8090:8090"
     environment:
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowharness
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowharness
       MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
     volumes:
-      - meowai_state:/data
+      - meowharness_data:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz')"]
       interval: 15s
@@ -239,16 +259,25 @@ services:
         condition: service_healthy
       meowflow:
         condition: service_healthy
+      meowgate:
+        condition: service_healthy
       redis:
         condition: service_healthy
         required: false
     ports:
-      - "8030:8030"
+      - "127.0.0.1:8030:8030"
     environment:
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
       MEOWVOICE_MEOWRAG_URL: http://meowrag:8000
       MEOWVOICE_MEOWWIKI_URL: http://meowwiki:8020
       MEOWVOICE_MEOWFLOW_URL: http://meowflow:8010
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowvoice
+      MEOWVOICE_MEOWGATE_URL: http://meowgate:8095
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowvoice
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8030/healthz')"]
       interval: 15s
@@ -267,16 +296,26 @@ services:
         condition: service_healthy
       meowhub-proxy:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+        required: false
     ports:
-      - "8040:8040"
+      - "127.0.0.1:8040:8040"
     environment:
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN:-}
+      REDIS_URL: ${COMPOSE_REDIS_URL:-}
+      MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
+      MEOWHUB_SCIM_BEARER_TOKEN: ${MEOWHUB_SCIM_BEARER_TOKEN:-meowhub-dev-scim-token}
+      MEOWHUB_EGRESS_PROXY_URL: http://meowhub-proxy:8041
       MEOWHUB_MEOWHARNESS_URL: http://meowharness:8090
       MEOWHUB_MEOWRAG_URL: http://meowrag:8000
       MEOWHUB_MEOWWIKI_URL: http://meowwiki:8020
       MEOWHUB_MEOWFLOW_URL: http://meowflow:8010
       MEOWHUB_MEOWGATE_URL: http://meowgate:8095
       MEOWHUB_MEOWVOICE_URL: http://meowvoice:8030
-      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,meowhub
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowhub
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8040/healthz')"]
       interval: 15s
@@ -292,7 +331,11 @@ services:
     profiles: ["hub", "all"]
     command: ["serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
     ports:
-      - "8041:8041"
+      - "127.0.0.1:8041:8041"
+    environment:
+      MEOW_ENV: ${MEOW_ENV:-dev}
+      MEOWHUB_HEALTH_PORT: "8041"
+      MEOW_ALLOWED_HOSTS: localhost,127.0.0.1,host.docker.internal,meowhub-proxy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8041/healthz')"]
       interval: 15s
@@ -301,15 +344,38 @@ services:
       start_period: 10s
 
   # ============================================================================
-  # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000 / :3001)
+  # Layer 1 · Full-Stack Streaming Control Plane Frontend (:3000) & Sandbox Proxy (:3001)
   # ============================================================================
-  meowconsole:
+  meowconsole-sandbox-proxy:
     <<: *app-hardening
     build:
       context: ./MeowConsole
       dockerfile: Dockerfile
     profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
+    command: ["node", "sandbox-proxy/server.mjs"]
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      SANDBOX_PROXY_HOST: "0.0.0.0"
+      SANDBOX_PROXY_PORT: "3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  meowconsole:
+    <<: *app-hardening
+    build:
+      context: ./MeowConsole
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN: ${NEXT_PUBLIC_SANDBOX_PROXY_ORIGIN:-http://127.0.0.1:3001}
+    profiles: ["console", "kb", "sop", "gate", "harness", "voice", "hub", "all"]
     depends_on:
+      meowconsole-sandbox-proxy:
+        condition: service_healthy
       meowrag:
         condition: service_healthy
         required: false
@@ -332,9 +398,13 @@ services:
         condition: service_healthy
         required: false
     ports:
-      - "3000:3000"
-      - "3001:3001"
+      - "127.0.0.1:3000:3000"
     environment:
+      MEOWCONSOLE_RUNTIME_MODE: ${MEOWCONSOLE_RUNTIME_MODE:-live}
+      MEOW_HMAC_SECRET: ${MEOW_HMAC_SECRET:-}
+      MEOWVOICE_AUTH_BEARER_TOKEN: ${MEOWVOICE_AUTH_BEARER_TOKEN:-meowvoice-dev-token}
+      MEOWVOICE_ADMIN_BEARER_TOKEN: ${MEOWVOICE_ADMIN_BEARER_TOKEN:-meowvoice-dev-admin-token}
+      MEOWHUB_ADMIN_BEARER_TOKEN: ${MEOWHUB_ADMIN_BEARER_TOKEN:-meowhub-dev-admin-token}
       MEOWRAG_URL: http://meowrag:8000
       MEOWWIKI_URL: http://meowwiki:8020
       MEOWFLOW_URL: http://meowflow:8010
@@ -352,4 +422,8 @@ services:
 volumes:
   meowai_pgdata:
   meowai_minio:
-  meowai_state:
+  meowrag_data:
+  meowwiki_data:
+  meowgate_data:
+  meowflow_data:
+  meowharness_data:

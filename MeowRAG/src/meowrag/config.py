@@ -13,6 +13,10 @@ class RAGSettings(MeowBaseSettings):
     service_name: str = "meowrag"
     host: str = "127.0.0.1"
     port: int = 8000
+    jwt_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWRAG_JWT_SECRET", "jwt_secret"),
+    )
     sqlite_path: str | None = Field(
         default=None,
         validation_alias=AliasChoices("MEOWRAG_SQLITE_PATH", "sqlite_path"),

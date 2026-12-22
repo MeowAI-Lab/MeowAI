@@ -208,7 +208,7 @@ class UsageMetrics(BaseModel):
     reasoning_tokens: int = Field(default=0, ge=0)
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)
-    iterations: int = Field(default=1, ge=1)
+    iterations: int = Field(default=1, ge=0)
 
     @field_validator(
         "input_tokens",

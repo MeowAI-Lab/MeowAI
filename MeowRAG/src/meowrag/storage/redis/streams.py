@@ -12,10 +12,20 @@ from meowrag.domain.models import RunEvent
 class RedisEventStore:
     """Durable Redis Streams EventStore for SSE Last-Event-ID resumption (Ch 18)."""
 
-    def __init__(self, redis_client: Any, *, key_prefix: str = "meowrag:events:", ttl_seconds: int = 86400) -> None:
+    def __init__(
+        self,
+        redis_client: Any,
+        *,
+        key_prefix: str = "meowrag:events:",
+        ttl_seconds: int = 86400,
+        max_stream_len: int = 10_000,
+        max_replay_count: int = 2_000,
+    ) -> None:
         self._redis = redis_client
         self._prefix = key_prefix
         self._ttl = ttl_seconds
+        self._max_stream_len = max(100, int(max_stream_len))
+        self._max_replay_count = max(100, int(max_replay_count))
 
     @classmethod
     def from_url(
@@ -51,27 +61,64 @@ class RedisEventStore:
         return f"{self._prefix}{run_id}:seq"
 
     async def append(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:
-        seq = int(await self._redis.incr(self._seq_key(run_id)))
         now = datetime.now(UTC)
-        event = RunEvent(seq=seq, run_id=run_id, event_type=event_type, payload=payload, timestamp=now)
         stream_key = self._stream_key(run_id)
-        await self._redis.xadd(
-            stream_key,
-            {
-                "seq": str(seq),
-                "event_type": event_type,
-                "payload": json.dumps(payload, ensure_ascii=False),
-                "timestamp": now.isoformat(),
-            },
-        )
-        await self._redis.expire(stream_key, self._ttl)
-        await self._redis.expire(self._seq_key(run_id), self._ttl)
-        return event
+        seq_key = self._seq_key(run_id)
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        ts_iso = now.isoformat()
+
+        # Prefer atomic Lua script (1 round-trip, zero sequence gaps or non-expiring keys)
+        if hasattr(self._redis, "eval"):
+            lua = (
+                "local seq = redis.call('INCR', KEYS[1]) "
+                "redis.call('XADD', KEYS[2], 'MAXLEN', '~', tonumber(ARGV[1]), '*', "
+                "'seq', tostring(seq), 'event_type', ARGV[2], 'payload', ARGV[3], 'timestamp', ARGV[4]) "
+                "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5])) "
+                "redis.call('EXPIRE', KEYS[2], tonumber(ARGV[5])) "
+                "return seq"
+            )
+            seq = int(
+                await self._redis.eval(
+                    lua,
+                    2,
+                    seq_key,
+                    stream_key,
+                    str(self._max_stream_len),
+                    event_type,
+                    payload_json,
+                    ts_iso,
+                    str(self._ttl),
+                )
+            )
+        else:
+            seq = int(await self._redis.incr(seq_key))
+            await self._redis.xadd(
+                stream_key,
+                {
+                    "seq": str(seq),
+                    "event_type": event_type,
+                    "payload": payload_json,
+                    "timestamp": ts_iso,
+                },
+                maxlen=self._max_stream_len,
+                approximate=True,
+            )
+            await self._redis.expire(stream_key, self._ttl)
+            await self._redis.expire(seq_key, self._ttl)
+        return RunEvent(seq=seq, run_id=run_id, event_type=event_type, payload=payload, timestamp=now)
 
     async def replay_since(self, run_id: str, last_seq: int = 0) -> list[RunEvent]:
-        raw_entries = await self._redis.xrange(self._stream_key(run_id), min="-", max="+")
+        try:
+            raw_entries = await self._redis.xrange(
+                self._stream_key(run_id),
+                min="-",
+                max="+",
+                count=self._max_replay_count,
+            )
+        except TypeError:
+            raw_entries = await self._redis.xrange(self._stream_key(run_id), min="-", max="+")
         out: list[RunEvent] = []
-        for _entry_id, fields in raw_entries:
+        for _entry_id, fields in raw_entries[: self._max_replay_count]:
             seq = int(fields[b"seq"] if b"seq" in fields else fields["seq"])
             if seq <= last_seq:
                 continue

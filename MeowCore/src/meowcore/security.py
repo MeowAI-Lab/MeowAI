@@ -16,7 +16,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -37,9 +36,38 @@ _BOUNDED_ACCEPT_ENCODING = "identity, gzip"
 
 _INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 _URL_QUERY_RE = re.compile(r"(https?|wss?)://([^/\s]+)([^\s]*)", re.IGNORECASE)
+_BEARER_INLINE_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _GENERIC_SECRET_RE = re.compile(
     r"(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})"
 )
+_SENSITIVE_TELEMETRY_KEYS: frozenset[str] = frozenset(
+    {
+        "byok",
+        "api_key",
+        "apikey",
+        "x-api-key",
+        "x_api_key",
+        "authorization",
+        "proxy-authorization",
+        "proxy_authorization",
+        "refresh_token",
+        "access_token",
+        "client_secret",
+        "secret",
+        "password",
+        "passwd",
+        "cookie",
+        "set-cookie",
+        "set_cookie",
+        "private_key",
+        "hmac_secret",
+        "token",
+    }
+)
+_STREAM_TOKEN_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+/-=%.;\"\\"
+)
+_MAX_STREAM_TOKEN_HOLD = 8192
 
 _WINDOWS_SFN_RE = re.compile(r"^(?:vscode|vs[0-9a-f]{4}|gemini|gem[0-9a-f]{3})~\d+", re.IGNORECASE)
 _PROTECTED_METADATA_SEGMENTS = frozenset({".git", ".vscode", ".gemini", ".claude", ".codex", ".husky"})
@@ -173,6 +201,43 @@ class PinnedDialTarget:
     safe_accept_encoding: str = _BOUNDED_ACCEPT_ENCODING
 
 
+def _extract_host_header_hostname(host_header: str) -> str | None:
+    """Parse RFC 3986 Host header (supporting bracketed IPv6 `[2606:4700::1]:443`, rejecting empty/malformed)."""
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ch in "@/?#\\" for ch in raw):
+        return None
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        if end_idx <= 1:
+            return None
+        ipv6_str = raw[1:end_idx]
+        rest = raw[end_idx + 1 :]
+        try:
+            ipaddress.IPv6Address(ipv6_str)
+        except ValueError:
+            return None
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_str = rest[1:]
+            if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                return None
+        return ipv6_str.lower()
+    if "[" in raw or "]" in raw:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) != 2:
+            return None
+        host_part, port_str = parts
+        if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            return None
+    else:
+        host_part = raw
+    cleaned = host_part.strip().lower().rstrip(".")
+    return cleaned or None
+
+
 class DialTimeDnsPinningGuard:
     """Resolves once, validates EVERY resolved IP, blocks DoH/DoT/private ranges, and pins dial IP."""
 
@@ -207,9 +272,11 @@ class DialTimeDnsPinningGuard:
         if not raw_host:
             raise SsrfBlockedError("MISSING_HOSTNAME")
 
-        if host_header:
-            hdr_host = host_header.split(":")[0].strip().lower().rstrip(".")
-            if hdr_host and hdr_host != raw_host:
+        if host_header is not None:
+            hdr_host = _extract_host_header_hostname(host_header)
+            if not hdr_host:
+                raise SsrfBlockedError(f"INVALID_HOST_HEADER:{host_header!r}")
+            if hdr_host != raw_host:
                 raise SsrfBlockedError(f"HOST_AUTHORITY_MISMATCH:{hdr_host}!={raw_host}")
 
         port = parsed.port or (443 if scheme == "https" else 80)
@@ -314,20 +381,26 @@ def scrub_urls_for_logs(text: str) -> str:
     return _URL_QUERY_RE.sub(lambda m: f"{m.group(1)}://{m.group(2)}/***", text)
 
 
+def _scrub_telemetry_value(value: object) -> object:
+    if isinstance(value, dict):
+        return redact_byok_telemetry_copy(value)
+    if isinstance(value, (list, tuple)):
+        return [_scrub_telemetry_value(item) for item in value]
+    if isinstance(value, str):
+        cleaned = scrub_urls_for_logs(value)
+        cleaned = _BEARER_INLINE_RE.sub("Bearer [redacted]", cleaned)
+        cleaned = _GENERIC_SECRET_RE.sub("[REDACTED_KEY]", cleaned)
+        return cleaned
+    return value
+
+
 def redact_byok_telemetry_copy(payload: dict[str, object]) -> dict[str, object]:
     out: dict[str, object] = {}
     for k, v in payload.items():
-        if k.lower() in ("byok", "api_key", "apikey", "authorization", "refresh_token", "client_secret"):
+        if str(k).strip().lower() in _SENSITIVE_TELEMETRY_KEYS:
             out[k] = "[redacted]"
-        elif isinstance(v, dict):
-            out[k] = redact_byok_telemetry_copy(v)
-        elif isinstance(v, list):
-            out[k] = [
-                redact_byok_telemetry_copy(item) if isinstance(item, dict) else item
-                for item in v
-            ]
         else:
-            out[k] = v
+            out[k] = _scrub_telemetry_value(v)
     return out
 
 
@@ -382,12 +455,44 @@ class EightEncodingStreamRedactor:
         return cleaned, hits + gen_hits
 
     def feed_chunk(self, chunk: str) -> str:
-        combined = self._tail + chunk
-        redacted, _ = self.redact_text(combined)
-        keep = min(len(redacted), self._max_variant_len)
-        emit = redacted[:-keep] if keep > 0 else redacted
-        self._tail = redacted[-keep:] if keep > 0 else ""
-        return emit
+        combined = strip_invisible_unicode(self._tail + chunk)
+        if not combined:
+            return ""
+        safe_cut = len(combined) - self._max_variant_len
+        if safe_cut <= 0:
+            self._tail = combined
+            return ""
+
+        # Never split an active/straddling token across safe_cut (prevents generic-secret tail leaks)
+        if safe_cut < len(combined) and combined[safe_cut] in _STREAM_TOKEN_CHARS:
+            walk = safe_cut
+            min_walk = max(0, len(combined) - _MAX_STREAM_TOKEN_HOLD)
+            while walk > min_walk and combined[walk - 1] in _STREAM_TOKEN_CHARS:
+                walk -= 1
+            safe_cut = walk
+
+        # Also never split a registered multi-char variant straddling safe_cut
+        if safe_cut > 0 and self._variants:
+            win_start = max(0, safe_cut - self._max_variant_len)
+            win_end = min(len(combined), safe_cut + self._max_variant_len)
+            window = combined[win_start:win_end]
+            for var in self._variants:
+                idx = window.find(var)
+                while idx != -1:
+                    abs_start = win_start + idx
+                    abs_end = abs_start + len(var)
+                    if abs_start < safe_cut < abs_end:
+                        safe_cut = abs_start
+                    idx = window.find(var, idx + 1)
+
+        if safe_cut <= 0:
+            self._tail = combined
+            return ""
+
+        prefix = combined[:safe_cut]
+        self._tail = combined[safe_cut:]
+        redacted_prefix, _ = self.redact_text(prefix)
+        return redacted_prefix
 
     def flush(self) -> str:
         redacted, _ = self.redact_text(self._tail)
@@ -436,17 +541,21 @@ def validate_url_ssrf(
     parsed = urlsplit(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise SsrfBlockedError(f"Unsupported URL scheme: {parsed.scheme!r}")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise SsrfBlockedError("Credentials in URL are forbidden.")
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise SsrfBlockedError("URL hostname is empty.")
-    if allowed_hosts is not None and hostname not in allowed_hosts:
-        raise SsrfBlockedError(f"Hostname {hostname!r} not in SSRF allowlist.")
+    if allowed_hosts is not None:
+        normalized_allowed = {h.strip().lower().rstrip(".") for h in allowed_hosts}
+        if hostname not in normalized_allowed:
+            raise SsrfBlockedError(f"Hostname {hostname!r} not in SSRF allowlist.")
     if hostname in _BLOCKED_DOH_HOSTS:
         raise SsrfBlockedError(f"SSRF_BLOCKED_DOH_ENDPOINT:{hostname}")
 
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    if port == 853:
+        raise SsrfBlockedError(f"SSRF_BLOCKED_DOT_PORT:{port}")
 
     def _default_resolver(h: str, p: int) -> list[str]:
         infos = socket.getaddrinfo(h, p, type=socket.SOCK_STREAM)
@@ -525,6 +634,14 @@ def resolve_contained_path(
         raise SandboxSecurityError(
             f"PATH_ESCAPE_BLOCKED:target={resolved} not inside root={root_real}"
         )
+    for seg in resolved.relative_to(root_real).parts:
+        cleaned_seg = seg.rstrip(" .")
+        if ":" in seg:
+            raise SandboxSecurityError(f"NTFS_ADS_STREAM_FORBIDDEN:{seg}")
+        if _WINDOWS_SFN_RE.match(cleaned_seg):
+            raise SandboxSecurityError(f"WINDOWS_8_3_SFN_BLOCKED:{seg}")
+        if not allow_protected_metadata and cleaned_seg.lower() in _PROTECTED_METADATA_SEGMENTS:
+            raise SandboxSecurityError(f"PROTECTED_METADATA_WRITE_FORBIDDEN:{cleaned_seg}")
     return resolved
 
 
@@ -556,17 +673,21 @@ def safe_extract_zip_streaming(
             if name.startswith("/") or ".." in Path(name).parts:
                 raise SandboxSecurityError(f"ZIP_SLIP_PATH_FORBIDDEN:{name}")
 
+            # Check unresolved parent & target paths for symlinks BEFORE .resolve()
+            unresolved_cur = root
+            name_parts = Path(name).parts
+            for part in name_parts[:-1]:
+                unresolved_cur = unresolved_cur / part
+                if unresolved_cur.is_symlink():
+                    raise SandboxSecurityError(f"ZIP_PARENT_SYMLINK_ESCAPE:{unresolved_cur}")
+            if name_parts and (unresolved_cur / name_parts[-1]).is_symlink():
+                raise SandboxSecurityError(f"ZIP_TARGET_SYMLINK_ESCAPE:{unresolved_cur / name_parts[-1]}")
+
             target = resolve_contained_path(root, name, allow_protected_metadata=False)
             norm_key = str(target)
             if norm_key in seen_targets:
                 raise SandboxSecurityError(f"ZIP_DUPLICATE_ENTRY_FORBIDDEN:{name}")
             seen_targets.add(norm_key)
-
-            cur = target.parent
-            while cur != root and cur.is_relative_to(root):
-                if cur.is_symlink():
-                    raise SandboxSecurityError(f"ZIP_PARENT_SYMLINK_ESCAPE:{cur}")
-                cur = cur.parent
 
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, open(target, "wb") as dst:
@@ -586,23 +707,65 @@ def safe_extract_zip_streaming(
     return extracted_paths
 
 
-def read_sandbox_git_diff_safely(sandbox_repo_dir: str | Path) -> dict[str, object]:
+def _copy_git_tree_no_symlinks(
+    src: Path,
+    dst: Path,
+    *,
+    budget: list[int],
+) -> None:
+    """Copy a file or directory inside `.git/` rejecting any symlink and enforcing a total byte cap."""
+    if os.path.islink(src):
+        raise SandboxSecurityError(f"GIT_SYMLINK_FORBIDDEN:{src.name}")
+    if src.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+        for entry in os.scandir(src):
+            if entry.is_symlink():
+                raise SandboxSecurityError(f"GIT_SYMLINK_FORBIDDEN:{entry.name}")
+            child_src = Path(entry.path)
+            child_dst = dst / entry.name
+            if entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False):
+                _copy_git_tree_no_symlinks(child_src, child_dst, budget=budget)
+            else:
+                raise SandboxSecurityError(f"GIT_SPECIAL_FILE_FORBIDDEN:{entry.name}")
+    elif src.is_file():
+        st = os.lstat(src)
+        if st.st_size > budget[0]:
+            raise SandboxSecurityError("GIT_METADATA_BYTE_CAP_EXCEEDED")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
+            while True:
+                chunk = fsrc.read(16384)
+                if not chunk:
+                    break
+                budget[0] -= len(chunk)
+                if budget[0] < 0:
+                    raise SandboxSecurityError("GIT_METADATA_BYTE_CAP_EXCEEDED")
+                fdst.write(chunk)
+
+
+def read_sandbox_git_diff_safely(
+    sandbox_repo_dir: str | Path,
+    *,
+    max_git_bytes: int = 32 * 1024 * 1024,
+) -> dict[str, object]:
     repo = Path(sandbox_repo_dir).resolve()
     git_dir = repo / ".git"
+    if os.path.islink(git_dir):
+        raise SandboxSecurityError("GIT_DIR_SYMLINK_FORBIDDEN")
     if not git_dir.is_dir():
         return {"has_git": False, "status_lines": [], "alternates_stripped": False}
 
     alternates_stripped = False
+    remaining_budget = [max(1024, int(max_git_bytes))]
     with tempfile.TemporaryDirectory(prefix="meowcore-bare-git-") as tmp:
         safe_git_dir = Path(tmp) / "bare.git"
         safe_git_dir.mkdir(parents=True)
-        for sub in ("HEAD", "index", "refs", "objects"):
+        for sub in ("HEAD", "index", "refs", "objects", "packed-refs"):
             src = git_dir / sub
+            if not os.path.lexists(src):
+                continue
             dst = safe_git_dir / sub
-            if src.is_dir():
-                shutil.copytree(src, dst, symlinks=False)
-            elif src.is_file():
-                shutil.copy2(src, dst)
+            _copy_git_tree_no_symlinks(src, dst, budget=remaining_budget)
 
         alt_file = safe_git_dir / "objects" / "info" / "alternates"
         if alt_file.exists():
@@ -615,7 +778,11 @@ def read_sandbox_git_diff_safely(sandbox_repo_dir: str | Path) -> dict[str, obje
             "[diff]\n\texternal = \n\ttextconv = \n",
             encoding="utf-8",
         )
-        clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_NOSYSTEM": "1"}
+        clean_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
         proc = subprocess.run(
             [
                 "git",
@@ -623,6 +790,8 @@ def read_sandbox_git_diff_safely(sandbox_repo_dir: str | Path) -> dict[str, obje
                 f"--work-tree={repo}",
                 "-c",
                 "core.hooksPath=/dev/null",
+                "-c",
+                "safe.directory=*",
                 "status",
                 "--porcelain",
             ],

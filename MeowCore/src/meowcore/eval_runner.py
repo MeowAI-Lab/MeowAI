@@ -21,7 +21,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowcore.adapters import OpenAICompatibleChatAdapter
-from meowcore.billing import DEFAULT_MODEL_PRICING, ModelPricing
+from meowcore.billing import DEFAULT_MODEL_PRICING, ModelPricing, UnpricedModelError
 from meowcore.evaluation import bernoulli_pass_pow_k, exact_pass_at_k, exact_pass_hat_k
 
 
@@ -141,9 +141,9 @@ class GoldenEvalRunner:
         )
 
     def _compute_trial_cost(self, outcome: EvalTrialOutcome) -> Fraction:
-        price = self._pricing.get(outcome.model_id) or self._pricing.get("scripted-offline-v1")
+        price = self._pricing.get(outcome.model_id)
         if price is None:
-            return Fraction(0)
+            raise UnpricedModelError(f"UNPRICED_EVAL_MODEL_FAIL_CLOSED:{outcome.model_id}")
         uncached = max(0, outcome.prompt_tokens - outcome.cached_tokens)
         return (
             Fraction(uncached, 1_000_000) * price.input_per_1m

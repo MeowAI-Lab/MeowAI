@@ -64,6 +64,8 @@ class WebhookHmacVerifier:
         dedup_key = (turn_id, call_id)
         if dedup_key in self._seen_keys:
             return False
+        if len(self._seen_keys) >= 10_000:
+            self._seen_keys.clear()
         self._seen_keys.add(dedup_key)
         return True
 
@@ -83,8 +85,13 @@ class WebhookHmacVerifier:
                     rule_id="WEBHOOK_TIMESTAMP_MISSING",
                 )
         else:
+            if isinstance(timestamp, bool) or not isinstance(timestamp, int):
+                raise PolicyDeniedError(
+                    "Webhook timestamp must be an integer Unix epoch (booleans/floats forbidden).",
+                    rule_id="WEBHOOK_TIMESTAMP_INVALID",
+                )
             now_unix = int(self._clock.now_utc().timestamp())
-            if abs(now_unix - int(timestamp)) > self._max_age_seconds:
+            if abs(now_unix - timestamp) > self._max_age_seconds:
                 raise PolicyDeniedError(
                     f"Webhook timestamp outside ±{self._max_age_seconds}s anti-replay window.",
                     rule_id="WEBHOOK_TIMESTAMP_EXPIRED",
@@ -169,12 +176,14 @@ class AlwaysOnCronGuard:
                 f"Unattended cron job '{job_id}' cannot execute {tier.value} mutations.",
                 rule_id="CRON_L2_FORBIDDEN",
             )
-        self.last_fired_at[job_id] = self.clock.monotonic_seconds()
         if dry_run:
+            self.last_fired_at[job_id] = self.clock.monotonic_seconds()
             return {"job_id": job_id, "executed_real_send": False, "dry_run": True}
+        # Validate server credentials BEFORE mutating last_fired_at!
         if not self.server_credentials_configured:
             raise PolicyDeniedError(
                 f"Cron job '{job_id}' requested dry_run=False without verified server credentials.",
                 rule_id="CRON_MISSING_SERVER_CREDS",
             )
+        self.last_fired_at[job_id] = self.clock.monotonic_seconds()
         return {"job_id": job_id, "executed_real_send": True, "dry_run": False}

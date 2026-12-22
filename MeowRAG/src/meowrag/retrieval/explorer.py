@@ -7,6 +7,7 @@ the async event loop.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Any
@@ -29,16 +30,65 @@ class UnsafeRegexError(MeowRAGError):
 
 
 # Patterns indicative of catastrophic backtracking in backtracking engines (PCRE/stdlib `re`)
-_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*{]")
+_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*?{][^)]*\)\s*[+*{]")
 _BACKREFERENCE_RE = re.compile(r"\\[1-9]")
 _LOOKAROUND_RE = re.compile(r"\(\?[=!<]")
+_MULTI_WILDCARD_RE = re.compile(r"(?:\.\*|\.\+).*?(?:\.\*|\.\+)")
+
+
+def _has_quantified_complex_group(pattern: str) -> bool:
+    """Detect nested groups or alternation groups followed by a quantifier (e.g. `((a)+)+`, `(a|aa)+`, `(a{1,5})+`)."""
+    stack: list[dict[str, bool]] = []
+    i = 0
+    n = len(pattern)
+    in_char_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+            i += 1
+            continue
+        if ch == "]" and in_char_class:
+            in_char_class = False
+            i += 1
+            continue
+        if in_char_class:
+            i += 1
+            continue
+        if ch == "(":
+            stack.append({"has_quant": False, "has_alt": False, "has_nested_group": False})
+            if len(stack) >= 2:
+                stack[-2]["has_nested_group"] = True
+        elif ch == "|":
+            if stack:
+                stack[-1]["has_alt"] = True
+        elif ch in ("+", "*", "?", "{"):
+            if stack:
+                stack[-1]["has_quant"] = True
+        elif ch == ")" and stack:
+            frame = stack.pop()
+            next_i = i + 1
+            while next_i < n and pattern[next_i].isspace():
+                next_i += 1
+            is_quantified = next_i < n and pattern[next_i] in ("+", "*", "{")
+            if is_quantified and (frame["has_quant"] or frame["has_alt"] or frame["has_nested_group"]):
+                return True
+            if stack and (frame["has_quant"] or is_quantified):
+                stack[-1]["has_quant"] = True
+        i += 1
+    return False
 
 
 def validate_safe_regex(pattern: str, *, max_length: int = 256) -> None:
     if not pattern or len(pattern) > max_length:
         raise UnsafeRegexError(f"Regex length must be between 1 and {max_length} characters.")
-    if _NESTED_QUANTIFIER_RE.search(pattern):
-        raise UnsafeRegexError("Nested quantifiers (potential ReDoS) are forbidden.")
+    if _NESTED_QUANTIFIER_RE.search(pattern) or _has_quantified_complex_group(pattern):
+        raise UnsafeRegexError("Nested quantifiers or quantified alternations (potential ReDoS) are forbidden.")
+    if _MULTI_WILDCARD_RE.search(pattern):
+        raise UnsafeRegexError("Multiple unbounded wildcard quantifiers (e.g. `.*.*`) are forbidden.")
     if _BACKREFERENCE_RE.search(pattern):
         raise UnsafeRegexError("Regex backreferences are forbidden for linear-time safety.")
     if _LOOKAROUND_RE.search(pattern):
@@ -112,30 +162,35 @@ class SafeDocumentExplorer:
         limit: int = 20,
     ) -> list[GrepMatch]:
         compiled = _compile_linear_regex(pattern)
+        safe_limit = max(1, min(int(limit), 100))
         docs = await self._doc_store.list_documents(ctx)
         doc_filter = set(doc_ids) if doc_ids else None
-        matches: list[GrepMatch] = []
-        scanned_bytes = 0
-        deadline = time.monotonic() + self._max_grep_seconds
 
-        for doc in docs:
-            if doc_filter is not None and doc.doc_id not in doc_filter:
-                continue
-            for line_no, line in enumerate(doc.content.splitlines(), start=1):
-                if time.monotonic() > deadline:
-                    return matches
-                scanned_bytes += len(line.encode("utf-8"))
-                if scanned_bytes > self._max_grep_bytes:
-                    return matches
-                if compiled.search(line):
-                    matches.append(
-                        GrepMatch(
-                            doc_id=doc.doc_id,
-                            title=doc.title,
-                            line_no=line_no,
-                            line_text=line.strip(),
-                        )
-                    )
-                    if len(matches) >= limit:
+        def _scan_sync() -> list[GrepMatch]:
+            matches: list[GrepMatch] = []
+            scanned_bytes = 0
+            deadline = time.monotonic() + self._max_grep_seconds
+            for doc in docs:
+                if doc_filter is not None and doc.doc_id not in doc_filter:
+                    continue
+                for line_no, line in enumerate(doc.content.splitlines(), start=1):
+                    if time.monotonic() > deadline:
                         return matches
-        return matches
+                    bounded_line = line[:65536]
+                    scanned_bytes += len(bounded_line.encode("utf-8"))
+                    if scanned_bytes > self._max_grep_bytes:
+                        return matches
+                    if compiled.search(bounded_line):
+                        matches.append(
+                            GrepMatch(
+                                doc_id=doc.doc_id,
+                                title=doc.title,
+                                line_no=line_no,
+                                line_text=bounded_line.strip(),
+                            )
+                        )
+                        if len(matches) >= safe_limit:
+                            return matches
+            return matches
+
+        return await asyncio.to_thread(_scan_sync)

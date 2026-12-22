@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,8 +45,20 @@ def load_trusted_rules_from_base_ref(
     source_ref = base_ref
 
     if is_untrusted_pr:
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._/-]+", base_ref)
+            or base_ref.startswith("-")
+            or ".." in base_ref
+        ):
+            raise ValueError(f"INVALID_BASE_REF:{base_ref}")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._/-]+", rules_path)
+            or rules_path.startswith(("/", "-"))
+            or ".." in rules_path.split("/")
+        ):
+            raise ValueError(f"INVALID_RULES_PATH:{rules_path}")
         proc = subprocess.run(
-            ["git", "-C", str(repo), "cat-file", "-p", f"{base_ref}:{rules_path}"],
+            ["git", "-C", str(repo), "cat-file", "-p", "--", f"{base_ref}:{rules_path}"],
             capture_output=True,
             text=True,
             timeout=5.0,

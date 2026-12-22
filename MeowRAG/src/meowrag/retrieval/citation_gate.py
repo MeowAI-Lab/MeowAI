@@ -14,7 +14,10 @@ import unicodedata
 from meowrag.domain.errors import CitationVerificationError, PromptInjectionBlockedError
 from meowrag.domain.models import Citation, RetrievedEvidence
 
-_EXTERNAL_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(https?:|data:|javascript:)[^)]*\)", re.IGNORECASE)
+_EXTERNAL_MD_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\s*(?:\([^)]*\)|\[[^\]]*\])|<\s*(?:img|iframe|svg)\b[^>]*>",
+    re.IGNORECASE,
+)
 
 
 def _normalize_for_match(text: str) -> str:

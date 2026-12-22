@@ -33,7 +33,8 @@ def test_default_boot_smoke_health_session_and_env_alignment(monkeypatch: pytest
 
         sess = client.post(
             "/v1/sessions",
-            json={"direction": "webrtc", "tenant_id": "org-smoke", "prompt": "hello"},
+            json={"direction": "webrtc", "tenant_id": "org-default", "prompt": "hello"},
+            headers={"Authorization": "Bearer meowvoice-dev-token"},
         )
         assert sess.status_code == 200
         body = sess.json()

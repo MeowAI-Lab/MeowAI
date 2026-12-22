@@ -40,10 +40,11 @@ def test_http_security_negative_kill_switch_and_telephony_webhook() -> None:
 
 def test_wave_b_metrics_and_tenant_rate_limit_429() -> None:
     app = create_app(rate_limit_rpm=2)
+    hdrs = {"Authorization": "Bearer meowvoice-dev-token", "X-Tenant-Id": "rl-v1"}
     with TestClient(app) as client:
         for _ in range(2):
-            assert client.get("/v1/sessions", headers={"X-Tenant-Id": "rl-v1"}).status_code == 200
-        throttled = client.get("/v1/sessions", headers={"X-Tenant-Id": "rl-v1"})
+            assert client.get("/v1/sessions", headers=hdrs).status_code == 200
+        throttled = client.get("/v1/sessions", headers=hdrs)
         assert throttled.status_code == 429
         assert int(throttled.headers["retry-after"]) >= 1
         metrics = client.get("/metrics")

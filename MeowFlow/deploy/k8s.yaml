@@ -5,7 +5,8 @@ metadata:
   labels:
     app: meowflow
 spec:
-  replicas: 2
+  # SQLite WAL is single-replica; scale horizontally only after migrating service state to shared PostgreSQL.
+  replicas: 1
   selector:
     matchLabels:
       app: meowflow
@@ -17,42 +18,59 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: meowflow
           image: meowflow:0.1.0
           ports:
             - containerPort: 8010
+          env:
+            - name: MEOWFLOW_ENVIRONMENT
+              value: "production"
+            - name: MEOWFLOW_SQLITE_PATH
+              value: "/data/meowflow.db"
+            - name: MEOWFLOW_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowflow-secrets
+                  key: hmac-secret
+            - name: MEOWFLOW_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowflow-secrets
+                  key: admin-token
+            - name: MEOW_METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowflow-secrets
+                  key: metrics-bearer-token
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8010
+            periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: 8010
             periodSeconds: 10
----
-# Scale strictly on in-flight concurrency / queue depth — NEVER on CPU utilization!
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: meowflow-concurrency-hpa
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: meowflow
-  minReplicas: 2
-  maxReplicas: 20
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: meowflow_inflight_runs
-        target:
-          type: AverageValue
-          averageValue: "10"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: meowflow-data-pvc
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -63,12 +81,25 @@ spec:
     matchLabels:
       app: meowflow
   policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: meowai
+      ports:
+        - protocol: TCP
+          port: 8010
   egress:
     - to:
         - ipBlock:
             cidr: 10.96.0.10/32
       ports:
         - protocol: UDP
+          port: 53
+        - protocol: TCP
           port: 53
     - to:
         - namespaceSelector:
@@ -81,3 +112,14 @@ spec:
           port: 6379
         - protocol: TCP
           port: 8181
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

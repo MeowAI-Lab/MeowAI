@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         from meowvoice.api.mcp_server import build_mcp_server
 
         configure_runtime_logging("MeowVoice", stream=sys.stderr, force=True)
-        server = build_mcp_server()
+        server = build_mcp_server(stdio_mode=True)
         server.run()
         return 0
 

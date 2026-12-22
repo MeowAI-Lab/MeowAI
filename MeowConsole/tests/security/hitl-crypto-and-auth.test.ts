@@ -132,6 +132,7 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
         ticketId: ticket.ticketId,
         decision: "edit_and_approve",
         hmacChallenge: ticket.hmacChallenge,
+        expectedPlanHash: ticket.planHash,
         editedArgs: { quantity: 999 }, // NOT in editableFields!
         reason: "",
       },
@@ -146,6 +147,7 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
         ticketId: ticket.ticketId,
         decision: "edit_and_approve",
         hmacChallenge: ticket.hmacChallenge,
+        expectedPlanHash: ticket.planHash,
         editedArgs: { unit_price_cny: 215 },
         reason: "Adjusted floor price",
       },
@@ -305,7 +307,7 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
     if (!confused.ok) expect(confused.code).toBe("CONFUSED_DEPUTY_DIGEST_MISMATCH");
   });
 
-  it("issues signed HttpOnly session tokens and enforces Zero Token Passthrough across all 5 backends", () => {
+  it("issues signed HttpOnly session tokens and enforces Zero Token Passthrough across all 7 backends", () => {
     const { token, principal } = createSignedSessionToken("admin");
     expect(verifySignedSessionToken(token)?.userId).toBe("ops_admin");
     expect(verifySignedSessionToken(`${token.slice(0, -2)}00`)).toBeNull();
@@ -316,6 +318,7 @@ describe("Cryptographic HITL Control Plane, Dual-Authority Receipts & Zero-Trust
     expect(ragHeaders.Authorization).not.toBe(wikiHeaders.Authorization); // Independent aud JWTs!
     expect(ragHeaders.traceparent).toContain("4bf92f3577b34da6a3ce929d0e0e4736");
     expect(gateHeaders["X-Audience"]).toBe("meowgate");
+    expect(gateHeaders.Authorization).toMatch(/^Bearer v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
   });
 
   it("supports 4th HITL decision `respond` skipping tool execution without ever coercing to approved (C-06)", () => {

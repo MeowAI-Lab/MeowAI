@@ -47,6 +47,7 @@ from meowcore.config_base import (
     assert_single_worker_for_sqlite,
     is_dev_environment,
     resolve_allowed_hosts,
+    resolve_strict_environment,
     validate_production_secret,
 )
 from meowcore.crypto import (
@@ -101,7 +102,10 @@ from meowcore.governance import (
 )
 from meowcore.http_ops import (
     DEFAULT_EXEMPT_OPS_PATHS,
+    DEFAULT_HOST_GUARD_EXEMPT_PATHS,
+    MCP_PRINCIPAL_CTX,
     PROMETHEUS_CONTENT_TYPE,
+    DnsRebindingGuardMiddleware,
     MCPBearerAuthMiddleware,
     MeowMetricsRegistry,
     RedactingJsonLogFormatter,
@@ -109,10 +113,12 @@ from meowcore.http_ops import (
     TenantRateLimiter,
     configure_runtime_logging,
     extract_rate_limit_tenant,
+    get_mcp_principal,
     install_standard_http_governance,
     make_tenant_rate_limit_dependency,
     mount_metrics_route,
     normalize_route_bucket,
+    parse_http_host_header,
     redact_log_text,
 )
 from meowcore.llm_gateway import RoutedModelPlan, UnifiedModelRouter
@@ -202,6 +208,7 @@ __all__ = [
     "assert_single_worker_for_sqlite",
     "is_dev_environment",
     "resolve_allowed_hosts",
+    "resolve_strict_environment",
     "validate_production_secret",
     # Crypto
     "KeyRole",
@@ -300,6 +307,11 @@ __all__ = [
     # HTTP Ops, Rate Limiting, Structured Logging & Metrics
     "PROMETHEUS_CONTENT_TYPE",
     "DEFAULT_EXEMPT_OPS_PATHS",
+    "DEFAULT_HOST_GUARD_EXEMPT_PATHS",
+    "MCP_PRINCIPAL_CTX",
+    "get_mcp_principal",
+    "parse_http_host_header",
+    "DnsRebindingGuardMiddleware",
     "MCPBearerAuthMiddleware",
     "MeowMetricsRegistry",
     "RedactingJsonLogFormatter",

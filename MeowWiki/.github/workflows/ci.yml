@@ -12,8 +12,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev --extra security --extra server
+      - run: uv sync --frozen --extra dev --extra security --extra server
       - run: uv run ruff check src tests
       - run: uv run mypy src
       - run: uv run pytest -v -m "unit or security or integration or contract"
@@ -25,7 +28,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev --extra security --extra server
+      - run: uv sync --frozen --extra dev --extra security --extra server
       - run: uv run pytest -v -m regression
       - run: uv run meowwiki info

@@ -16,14 +16,24 @@ if [[ ${#pid_files[@]} -eq 0 ]]; then
   exit 0
 fi
 
+# Recursively signal an entire process tree (handles npm -> sh -> next dev -> next-server grandchildren)
+signal_tree() {
+  local pid="$1"
+  local sig="$2"
+  local children
+  children="$(pgrep -P "${pid}" 2>/dev/null || true)"
+  for child in ${children}; do
+    signal_tree "${child}" "${sig}"
+  done
+  kill "-${sig}" "${pid}" 2>/dev/null || true
+}
+
 for pid_file in "${pid_files[@]}"; do
   name="$(basename "${pid_file}" .pid)"
   pid="$(cat "${pid_file}")"
   if kill -0 "${pid}" 2>/dev/null; then
-    echo "[dev_down] Stopping ${name} (PID ${pid})..."
-    # Terminate child processes spawned by uv/npm wrapper as well
-    pkill -TERM -P "${pid}" 2>/dev/null || true
-    kill -TERM "${pid}" 2>/dev/null || true
+    echo "[dev_down] Stopping ${name} (PID ${pid}) and descendants..."
+    signal_tree "${pid}" "TERM"
     for _ in $(seq 1 15); do
       if ! kill -0 "${pid}" 2>/dev/null; then
         break
@@ -31,8 +41,7 @@ for pid_file in "${pid_files[@]}"; do
       sleep 0.2
     done
     if kill -0 "${pid}" 2>/dev/null; then
-      pkill -KILL -P "${pid}" 2>/dev/null || true
-      kill -KILL "${pid}" 2>/dev/null || true
+      signal_tree "${pid}" "KILL"
     fi
     echo "[OK] Stopped ${name}"
   else

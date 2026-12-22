@@ -1,0 +1,33 @@
+# Gitleaks configuration for MeowAI-python
+# Extends built-in secret detection rules while explicitly allowlisting
+# documented local-dev default examples, synthetic DLP/security unit-test fixtures,
+# and archived synthetic test strings from historical baseline commits.
+
+title = "MeowAI-python Secret Hygiene Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic DLP/security test fixtures, documented local-dev placeholders, and historical baseline synthetic strings"
+commits = [
+  "c8399c97668ba1018983ffd69e34424df31b8991",
+  "e8351efb3399bb232a4834e76c5f799bdac1459e",
+  "324807cccd3ecaad30f1b9277d8196e1f8434f7a",
+]
+paths = [
+  '''^\.env\.example$''',
+  '''^Meow[^/]+/\.env\.example$''',
+  '''^docker-compose\.yml$''',
+  '''^Meow[^/]+/docker-compose\.yml$''',
+  '''^Meow[^/]+/tests/''',
+  '''^MeowCore/contracts/jcs_hmac_golden_vectors\.json$''',
+  '''^scripts/smoke_live\.py$''',
+]
+regexes = [
+  '''meow[a-z]*-dev-[a-z0-9_-]*''',
+  '''(?:twilio|plivo)-dev-auth-token''',
+  '''replace-with-32-byte-random-[a-z-]+-in-prod!!''',
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+]

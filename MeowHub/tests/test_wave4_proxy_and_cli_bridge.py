@@ -40,21 +40,24 @@ def test_p8_live_http_egress_proxy_swaps_placeholder_and_dlp_scrubs_echo() -> No
 
     app = create_egress_proxy_app(http_transport=httpx.MockTransport(_upstream_handler))
     client = TestClient(app)
+    ctrl_hdr = {"Authorization": f"Bearer {app.state.control_token}"}
 
     reg = client.post(
         "/proxy/bindings",
         json={
             "binding_id": "openai_live",
-            "real_secret": "sk-live-super-secret-998877",
+            "real_secret": "meow_live_demo_secret_998877",
             "allowed_host": "api.openai.com",
             "allowed_path_prefix": "/v1/",
             "allowed_methods": ["POST"],
         },
+        headers=ctrl_hdr,
     )
     assert reg.status_code == 200
     placeholder = reg.json()["placeholder"]
+    tunnel_hdr = {"X-MeowHub-Tunnel-Token": reg.json()["tunnel_token"]}
     assert placeholder.startswith("meowhc_")
-    assert "sk-live-super-secret-998877" not in reg.text
+    assert "meow_live_demo_secret_998877" not in reg.text
 
     fwd = client.post(
         "/proxy/forward",
@@ -64,15 +67,16 @@ def test_p8_live_http_egress_proxy_swaps_placeholder_and_dlp_scrubs_echo() -> No
             "headers": {"Authorization": f"Bearer {placeholder}"},
             "body_text": '{"model":"gpt-4o-mini"}',
         },
+        headers=tunnel_hdr,
     )
     assert fwd.status_code == 200
     data = fwd.json()
     assert data["upstream_forwarded"] is True
     assert data["status_code"] == 200
-    assert seen_auth_headers == ["Bearer sk-live-super-secret-998877"]
+    assert seen_auth_headers == ["Bearer meow_live_demo_secret_998877"]
     # Real secret MUST be scrubbed from BOTH response_body and response_headers by 8-encoding DLP!
-    assert "sk-live-super-secret-998877" not in data["response_body"]
-    assert "sk-live-super-secret-998877" not in json.dumps(data["response_headers"])
+    assert "meow_live_demo_secret_998877" not in data["response_body"]
+    assert "meow_live_demo_secret_998877" not in json.dumps(data["response_headers"])
     assert data["dlp_redactions"] >= 1
 
     # Upstream 302 redirects are blocked fail-closed (zero cross-host credential leak)
@@ -83,6 +87,7 @@ def test_p8_live_http_egress_proxy_swaps_placeholder_and_dlp_scrubs_echo() -> No
             "url": "https://api.openai.com/v1/redirect",
             "headers": {"Authorization": f"Bearer {placeholder}"},
         },
+        headers=tunnel_hdr,
     )
     assert redir.status_code == 403
     assert "UPSTREAM_REDIRECT_BLOCKED" in redir.text

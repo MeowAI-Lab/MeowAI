@@ -16,7 +16,7 @@ from typing import Any
 
 from meowgate.domain.errors import PolicyDeniedError
 from meowgate.domain.models import FailMode, GuardrailVerdict, RiskTier
-from meowgate.domain.ports import sha256_hex
+from meowgate.domain.ports import ClockPort, SystemClock, sha256_hex
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
 _CHAT_CONTROL_TOKEN_RE = re.compile(r"<\|(?:im_start|im_end|eot_id|endoftext|start_header_id|end_header_id)\|>")
@@ -88,7 +88,8 @@ class EightEncodingStreamScrubber:
         for s in secrets:
             self._variants.extend(_secret_variants(s))
         self._variants = sorted(set(self._variants), key=len, reverse=True)
-        self._overlap = max(32, overlap_chars)
+        max_variant_len = max((len(v) for v in self._variants), default=0)
+        self._overlap = max(32, overlap_chars, max_variant_len)
         self._tail_buf = ""
 
     def _scrub_text(self, text: str) -> str:
@@ -123,10 +124,21 @@ def check_egress_markdown_images(text: str, *, allowlisted_hosts: frozenset[str]
     if _BAD_SCHEME_RE.search(text) is not None:
         violations.append("FORBIDDEN_URL_SCHEME")
     for m in _MD_IMAGE_RE.finditer(text):
-        url = m.group(1).strip()
-        parsed = urllib.parse.urlparse(url)
+        raw_target = m.group(1).strip()
+        if not raw_target:
+            continue
+        # Strip CommonMark angle-bracket URL wrapper `<https://...>` and optional title `"..."`
+        if raw_target.startswith("<") and ">" in raw_target:
+            url = raw_target[1 : raw_target.index(">")].strip()
+        else:
+            url = raw_target.split(None, 1)[0].strip()
+        if url.startswith("//"):
+            parsed = urllib.parse.urlparse("https:" + url)
+        else:
+            parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "").lower()
         host = (parsed.hostname or "").lower()
-        if parsed.scheme in ("http", "https") and host not in allowlisted_hosts:
+        if scheme in ("http", "https") and host and host not in allowlisted_hosts:
             violations.append(f"EXFIL_MARKDOWN_IMAGE:{host}")
     return violations
 
@@ -157,16 +169,22 @@ class FailClosedPiiGateway:
             # IRON INVARIANT: Fail-Closed returning [REDACTED], NEVER Fail-Open plaintext!
             return "[REDACTED]", True
 
+    def _sanitize_recursive(self, obj: Any) -> Any:
+        if isinstance(obj, str):
+            clean, _ = self.sanitize(obj)
+            return clean
+        if isinstance(obj, dict):
+            return {k: self._sanitize_recursive(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._sanitize_recursive(v) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(self._sanitize_recursive(v) for v in obj)
+        return obj
+
     def anonymize_for_human_reviewer(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Dual-end PII protection covering human review queues too."""
-        out: dict[str, Any] = {}
-        for k, v in payload.items():
-            if isinstance(v, str):
-                clean, _ = self.sanitize(v)
-                out[k] = clean
-            else:
-                out[k] = v
-        return out
+        """Dual-end recursive PII protection covering human review queues (including nested dicts/lists)."""
+        res = self._sanitize_recursive(payload)
+        return res if isinstance(res, dict) else {}
 
 
 def check_shadowed_gatekeeper_config(
@@ -185,6 +203,14 @@ def check_shadowed_gatekeeper_config(
 
 
 @dataclass(slots=True)
+class _BreakerCounters:
+    consecutive_blocks: int = 0
+    cumulative_blocks: int = 0
+    manual_fallback_active: bool = False
+    updated_mono: float = 0.0
+
+
+@dataclass(slots=True)
 class BlindToolOutputGatekeeper:
     """Auto-Mode Gatekeeper sidecar physically blind to raw untrusted tool outputs (for MeowHarness & MeowFlow)."""
 
@@ -192,34 +218,43 @@ class BlindToolOutputGatekeeper:
     allowlisted_image_hosts: frozenset[str] = frozenset()
     max_consecutive_blocks: int = 3
     max_cumulative_blocks: int = 20
-    consecutive_blocks: int = 0
-    cumulative_blocks: int = 0
-    manual_fallback_active: bool = False
+    breaker_ttl_seconds: float = 900.0
+    clock: ClockPort = field(default_factory=SystemClock)
+    _scope_counters: dict[tuple[str, str], _BreakerCounters] = field(default_factory=dict)
     _external_reviewer: Callable[[str, str, dict[str, Any]], Awaitable[str]] | None = None
+
+    def _get_counters(self, *, tenant_id: str = "default", run_id: str = "default") -> _BreakerCounters:
+        now = self.clock.monotonic_seconds()
+        key = (tenant_id, run_id)
+        ctr = self._scope_counters.get(key)
+        if ctr is not None and (now - ctr.updated_mono) >= self.breaker_ttl_seconds:
+            del self._scope_counters[key]
+            ctr = None
+        if ctr is None:
+            ctr = _BreakerCounters(updated_mono=now)
+            self._scope_counters[key] = ctr
+        return ctr
+
+    @property
+    def consecutive_blocks(self) -> int:
+        return self._get_counters().consecutive_blocks
+
+    @property
+    def cumulative_blocks(self) -> int:
+        return self._get_counters().cumulative_blocks
+
+    @property
+    def manual_fallback_active(self) -> bool:
+        return self._get_counters().manual_fallback_active
+
+    def is_manual_fallback_active(self, *, tenant_id: str = "default", run_id: str = "default") -> bool:
+        return self._get_counters(tenant_id=tenant_id, run_id=run_id).manual_fallback_active
 
     def inspect_text_ingress(self, text: str, *, fail_mode: FailMode = FailMode.CLOSED) -> GuardrailVerdict:
         norm = normalize_and_strip_control_tokens(text)
         sanitized, failed_closed = self.pii_gateway.sanitize(norm)
-        if failed_closed:
-            if fail_mode == FailMode.OPEN:
-                return GuardrailVerdict(
-                    action="allow",
-                    risk_tier=RiskTier.LOW,
-                    fail_mode=fail_mode,
-                    rule_id="PII_FAIL_OPEN_HELPER",
-                    reason="Helper lane fail-open on detector fault.",
-                    redacted_text=sanitized,
-                )
-            return GuardrailVerdict(
-                action="deny",
-                risk_tier=RiskTier.HIGH,
-                fail_mode=FailMode.CLOSED,
-                rule_id="PII_GATEWAY_FAIL_CLOSED",
-                reason="PII sanitization backend failed; blocking fail-closed with [REDACTED].",
-                redacted_text="[REDACTED]",
-                triggered_categories=("pii_gateway_fault",),
-            )
 
+        # Always run deterministic injection & markdown image exfil checks even in FailMode.OPEN!
         triggered: list[str] = []
         for cat, pat in _INJECTION_RULES:
             if pat.search(norm) is not None:
@@ -234,9 +269,30 @@ class BlindToolOutputGatekeeper:
                 fail_mode=FailMode.CLOSED,
                 rule_id="L0_DETERMINISTIC_GUARD_BLOCK",
                 reason=f"Blocked by deterministic L0 guardrail: {triggered}",
-                redacted_text=sanitized,
+                redacted_text="[REDACTED]" if failed_closed else sanitized,
                 triggered_categories=tuple(triggered),
             )
+
+        if failed_closed:
+            if fail_mode == FailMode.OPEN:
+                return GuardrailVerdict(
+                    action="allow",
+                    risk_tier=RiskTier.LOW,
+                    fail_mode=fail_mode,
+                    rule_id="PII_FAIL_OPEN_HELPER",
+                    reason="Helper lane fail-open on detector fault (after L0 deterministic checks passed).",
+                    redacted_text=sanitized,
+                )
+            return GuardrailVerdict(
+                action="deny",
+                risk_tier=RiskTier.HIGH,
+                fail_mode=FailMode.CLOSED,
+                rule_id="PII_GATEWAY_FAIL_CLOSED",
+                reason="PII sanitization backend failed; blocking fail-closed with [REDACTED].",
+                redacted_text="[REDACTED]",
+                triggered_categories=("pii_gateway_fault",),
+            )
+
         return GuardrailVerdict(
             action="allow",
             risk_tier=RiskTier.LOW,
@@ -254,13 +310,16 @@ class BlindToolOutputGatekeeper:
         proposed_args: dict[str, Any],
         risk_tier: RiskTier | None = None,
         fail_mode: FailMode = FailMode.CLOSED,
+        tenant_id: str = "default",
+        run_id: str = "default",
     ) -> GuardrailVerdict:
         """Evaluates proposed action STRICTLY from trusted intent + args (physically blind to raw tool outputs!)."""
         # IRON INVARIANT: Unrecognized action risk tier defaults to MEDIUM, NEVER LOW!
         effective_risk = risk_tier if risk_tier is not None else RiskTier.MEDIUM
         digest = sha256_hex({"action": proposed_action, "args": proposed_args})
+        ctr = self._get_counters(tenant_id=tenant_id, run_id=run_id)
 
-        if self.manual_fallback_active:
+        if ctr.manual_fallback_active:
             return GuardrailVerdict(
                 action="ask",
                 risk_tier=RiskTier.HIGH,
@@ -271,13 +330,15 @@ class BlindToolOutputGatekeeper:
                 blind_to_tool_output=True,
             )
 
-        # Deterministic scan of every string value in proposed_args (ignoring any untrusted tool observations!)
+        # Deterministic scan of every string key & value in proposed_args (ignoring untrusted tool observations!)
         def _collect_strings(obj: Any) -> list[str]:
             if isinstance(obj, str):
                 return [normalize_and_strip_control_tokens(obj)]
             if isinstance(obj, dict):
                 out: list[str] = []
-                for v in obj.values():
+                for k, v in obj.items():
+                    if isinstance(k, str):
+                        out.append(normalize_and_strip_control_tokens(k))
                     out.extend(_collect_strings(v))
                 return out
             if isinstance(obj, (list, tuple)):
@@ -290,7 +351,7 @@ class BlindToolOutputGatekeeper:
         for val_str in _collect_strings(proposed_args):
             for cat, pat in _INJECTION_RULES:
                 if pat.search(val_str) is not None:
-                    self._record_block()
+                    self._record_block(tenant_id=tenant_id, run_id=run_id)
                     return GuardrailVerdict(
                         action="deny",
                         risk_tier=RiskTier.HIGH,
@@ -301,21 +362,24 @@ class BlindToolOutputGatekeeper:
                         args_sha256=digest,
                         blind_to_tool_output=True,
                     )
+            md_errs = check_egress_markdown_images(val_str, allowlisted_hosts=self.allowlisted_image_hosts)
+            if md_errs:
+                self._record_block(tenant_id=tenant_id, run_id=run_id)
+                return GuardrailVerdict(
+                    action="deny",
+                    risk_tier=RiskTier.HIGH,
+                    fail_mode=FailMode.CLOSED,
+                    rule_id="BLIND_REVIEW_DENY:markdown_exfil",
+                    reason=f"Proposed action '{proposed_action}' matched egress markdown exfiltration: {md_errs}",
+                    triggered_categories=tuple(md_errs),
+                    args_sha256=digest,
+                    blind_to_tool_output=True,
+                )
 
         if self._external_reviewer is not None:
             try:
-                verdict = await self._external_reviewer(trusted_user_intent, proposed_action, proposed_args)
-                if verdict == "deny":
-                    self._record_block()
-                    return GuardrailVerdict(
-                        action="deny",
-                        risk_tier=RiskTier.HIGH,
-                        fail_mode=FailMode.CLOSED,
-                        rule_id="BLIND_CLASSIFIER_DENY",
-                        reason="Independent blind-to-tool-output classifier denied action.",
-                        args_sha256=digest,
-                        blind_to_tool_output=True,
-                    )
+                raw_verdict = await self._external_reviewer(trusted_user_intent, proposed_action, proposed_args)
+                verdict = raw_verdict.strip().lower() if isinstance(raw_verdict, str) else ""
                 if verdict == "ask":
                     return GuardrailVerdict(
                         action="ask",
@@ -323,6 +387,18 @@ class BlindToolOutputGatekeeper:
                         fail_mode=FailMode.CLOSED,
                         rule_id="BLIND_CLASSIFIER_ASK",
                         reason="Independent blind-to-tool-output classifier requires human confirmation.",
+                        args_sha256=digest,
+                        blind_to_tool_output=True,
+                    )
+                # Strict allowlist: ONLY exact "allow" passes; anything else ("deny", "block", "", unknown) fails closed!
+                if verdict != "allow":
+                    self._record_block(tenant_id=tenant_id, run_id=run_id)
+                    return GuardrailVerdict(
+                        action="deny",
+                        risk_tier=RiskTier.HIGH,
+                        fail_mode=FailMode.CLOSED,
+                        rule_id="BLIND_CLASSIFIER_DENY",
+                        reason=f"Independent blind-to-tool-output classifier denied action (verdict={raw_verdict!r}).",
                         args_sha256=digest,
                         blind_to_tool_output=True,
                     )
@@ -337,7 +413,7 @@ class BlindToolOutputGatekeeper:
                         args_sha256=digest,
                         blind_to_tool_output=True,
                     )
-                self._record_block()
+                self._record_block(tenant_id=tenant_id, run_id=run_id)
                 return GuardrailVerdict(
                     action="deny",
                     risk_tier=RiskTier.HIGH,
@@ -359,7 +435,8 @@ class BlindToolOutputGatekeeper:
                 blind_to_tool_output=True,
             )
 
-        self.consecutive_blocks = 0
+        ctr.consecutive_blocks = 0
+        ctr.updated_mono = self.clock.monotonic_seconds()
         return GuardrailVerdict(
             action="allow",
             risk_tier=effective_risk,
@@ -370,14 +447,16 @@ class BlindToolOutputGatekeeper:
             blind_to_tool_output=True,
         )
 
-    def _record_block(self) -> None:
-        self.consecutive_blocks += 1
-        self.cumulative_blocks += 1
+    def _record_block(self, *, tenant_id: str = "default", run_id: str = "default") -> None:
+        ctr = self._get_counters(tenant_id=tenant_id, run_id=run_id)
+        ctr.consecutive_blocks += 1
+        ctr.cumulative_blocks += 1
+        ctr.updated_mono = self.clock.monotonic_seconds()
         if (
-            self.consecutive_blocks >= self.max_consecutive_blocks
-            or self.cumulative_blocks >= self.max_cumulative_blocks
+            ctr.consecutive_blocks >= self.max_consecutive_blocks
+            or ctr.cumulative_blocks >= self.max_cumulative_blocks
         ):
-            self.manual_fallback_active = True
+            ctr.manual_fallback_active = True
 
 
 async def run_parallel_input_guardrail(

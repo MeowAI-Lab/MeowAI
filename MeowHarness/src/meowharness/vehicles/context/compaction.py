@@ -258,12 +258,28 @@ class ContextCompactionEngine:
         self._last_full_tokens = actual
         return self.cache_monitor.record_usage(usage)
 
+    def reset_run_state(self) -> None:
+        """Reset per-run token/stale-byte watermarks so prior runs never leak into new runs."""
+        self._last_full_tokens = 0
+        self._stale_bytes = 0
+
     def spill_tool_result_if_oversized(self, result: ToolResult) -> ToolResult:
         raw = json.dumps(result.envelope.model_dump(mode="json"), ensure_ascii=False)
         if len(raw) <= self.max_single_tool_chars:
             return result
         spilled = self.spill_store.spill(raw, preview_chars=2000)
         self._stale_bytes += len(raw.encode("utf-8"))
+        if result.is_error or not result.envelope.ok:
+            new_env = result.envelope.model_copy(
+                update={
+                    "ok": False,
+                    "status": "error",
+                    "data": spilled,
+                    "truncated": True,
+                    "error_code": result.envelope.error_code or "TOOL_ERROR",
+                }
+            )
+            return result.model_copy(update={"envelope": new_env, "is_error": True})
         return result.model_copy(
             update={
                 "envelope": ToolResultEnvelope.success(
@@ -306,7 +322,11 @@ class ContextCompactionEngine:
         sidecar = self.sidecars[fp]
         sys_prefix = [m for m in messages if m.role == "system"]
         pinned_keep = [m for m in messages if m.pinned and m.role != "system"]
-        tail_user = [m for m in messages[-2:] if m.role == "user" and not m.pinned]
+        # Keep only unpinned trailing user messages (never sever assistant(tool_calls)/tool pairs)
+        tail_user = [
+            m for m in messages[-2:]
+            if m.role == "user" and not m.pinned and not m.tool_calls and m.tool_result is None
+        ]
         return [*sys_prefix, *pinned_keep, sidecar.summary_message, *tail_user]
 
     def prepare_messages(

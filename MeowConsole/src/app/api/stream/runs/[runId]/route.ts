@@ -10,13 +10,19 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ runId: string }> },
 ): Promise<Response> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return new Response(JSON.stringify({ error: auth.error, message: auth.message }), {
+      status: auth.status,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  const { principal } = auth;
   const { runId } = await context.params;
   const runtimeSvc = getConsoleRuntime();
 
-  const active = runtimeSvc.getActiveRun(runId, principal.tenantId);
-  const existingEvents = runtimeSvc.eventLog.replayAfter(runId, 0);
-  if (!active && existingEvents.length === 0) {
+  // P0-3: Strictly enforce tenantId + owner isolation even AFTER run events exist in eventLog!
+  if (!runtimeSvc.canAccessRun(principal, runId)) {
     return new Response(
       JSON.stringify({ error: "RUN_NOT_FOUND", message: "Run not found in caller tenant scope." }),
       { status: 404, headers: { "Content-Type": "application/json" } },

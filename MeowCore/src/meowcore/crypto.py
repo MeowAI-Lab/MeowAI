@@ -83,8 +83,11 @@ def canonicalize_jcs(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(canonicalize_jcs(item) for item in value) + "]"
     if isinstance(value, dict):
+        for raw_k in value:
+            if not isinstance(raw_k, str):
+                raise TypeError(f"JCS_NON_STRING_DICT_KEY: {type(raw_k).__name__}")
         keys = sorted(
-            (str(k) for k in value),
+            value.keys(),
             key=lambda s: s.encode("utf-16-be"),
         )
         items = [
@@ -166,9 +169,16 @@ def verify_hmac_ui_challenge(
         return False, "STALE_POLICY_VERSION", None
     if isinstance(expires_at_raw, str):
         ts = now or datetime.now(UTC)
-        exp = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+        try:
+            exp = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return False, "HMAC_CHALLENGE_TAMPERED", None
+        if exp.tzinfo is None:
+            return False, "HMAC_CHALLENGE_TAMPERED", None
         if ts > exp:
             return False, "TICKET_EXPIRED_FAIL_CLOSED", None
+    elif expires_at_raw is not None:
+        return False, "HMAC_CHALLENGE_TAMPERED", None
     return True, "VERIFIED", parsed
 
 
@@ -280,10 +290,19 @@ class PinnedKeyRegistry:
             return None
         return entry.public_key
 
-    def get_signing_private_key(self, key_id: str, expected_role: KeyRole) -> Ed25519PrivateKey:
+    def get_signing_private_key(
+        self,
+        key_id: str,
+        expected_role: KeyRole,
+        *,
+        now: datetime | None = None,
+    ) -> Ed25519PrivateKey:
         entry = self._keys.get(key_id)
         if entry is None or entry.role != expected_role or entry.revoked or entry.private_key is None:
             raise PermissionError(f"UNPINNED_OR_REVOKED_KEY:{key_id}")
+        ts = now or datetime.now(UTC)
+        if ts > entry.expires_at:
+            raise PermissionError(f"EXPIRED_SIGNING_KEY:{key_id}")
         return entry.private_key
 
     @classmethod
@@ -400,7 +419,13 @@ def verify_dual_authority_receipt(
     ts = now or datetime.now(UTC)
     if receipt.policy_version != expected_policy_version:
         return False, "STALE_POLICY_VERSION"
-    if ts > datetime.fromisoformat(receipt.expires_at):
+    try:
+        exp_dt = datetime.fromisoformat(receipt.expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False, "RECEIPT_MALFORMED_EXPIRES_AT"
+    if exp_dt.tzinfo is None:
+        return False, "RECEIPT_MALFORMED_EXPIRES_AT"
+    if ts > exp_dt:
         return False, "RECEIPT_EXPIRED_FAIL_CLOSED"
     if not hmac.compare_digest(receipt.action_digest, expected_action_digest):
         return False, "CONFUSED_DEPUTY_ACTION_DIGEST_MISMATCH"
@@ -430,4 +455,7 @@ def verify_dual_authority_receipt(
         pub.verify(b64url_decode(receipt.signature_b64url), canonicalize_jcs(unsigned).encode("utf-8"))
     except (ValueError, InvalidSignature):
         return False, "ED25519_SIGNATURE_INVALID"
+    expected_receipt_hash = sha256_jcs_hex({**unsigned, "signature_b64url": receipt.signature_b64url})
+    if not hmac.compare_digest(receipt.receipt_hash, expected_receipt_hash):
+        return False, "RECEIPT_HASH_TAMPERED"
     return True, "VERIFIED"

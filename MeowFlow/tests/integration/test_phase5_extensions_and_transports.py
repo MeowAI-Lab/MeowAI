@@ -331,8 +331,21 @@ async def test_unified_rest_sse_a2a_oauth_dns_rebinding_and_fastmcp_integration(
         assert "event: run_started" not in sse_resume.text
         assert "event: completed" in sse_resume.text
 
-        steer_resp = await client.post(
+        # Steering a completed (terminal) run must fail with 409 Conflict; steering an interrupted run succeeds!
+        steer_completed = await client.post(
             f"/v1/runs/{run_id}/steer",
+            headers=sales_headers,
+            json={"instruction": "Prefer 4000K panels"},
+        )
+        assert steer_completed.status_code == 409
+        int_run = await client.post(
+            "/v1/runs",
+            headers=sales_headers,
+            json={"query": "Request approval for 4000K panels"},
+        )
+        assert int_run.status_code == 200 and int_run.json()["status"] == "interrupted"
+        steer_resp = await client.post(
+            f"/v1/runs/{int_run.json()['run_id']}/steer",
             headers=sales_headers,
             json={"instruction": "Prefer 4000K panels"},
         )
@@ -386,7 +399,7 @@ async def test_unified_rest_sse_a2a_oauth_dns_rebinding_and_fastmcp_integration(
         )
 
     # 7. FastMCP Server shares the EXACT same MeowFlowService live state!
-    mcp = build_mcp_server(service)
+    mcp = build_mcp_server(service, allow_stdio_default=True)
     async with FastMCPClient(mcp) as mcp_client:
         tools_list = await mcp_client.list_tools()
         tool_names = {t.name for t in tools_list}

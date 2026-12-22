@@ -67,15 +67,24 @@ class MeowWikiClient:
         slug: str,
         proposed_body: str,
         reason: str,
-        expected_version: int | None = None,
+        expected_version: int = 1,
         idempotency_key: str | None = None,
         traceparent: str | None = None,
     ) -> dict[str, Any]:
+        from uuid import uuid4
+
+        idem = idempotency_key or f"prop_{uuid4().hex[:12]}"
         async with self._client() as c:
             r = await c.post(
-                f"/v1/wiki/pages/{slug}/propose",
-                json={"proposed_body": proposed_body, "reason": reason, "expected_version": expected_version},
-                headers=self._headers(traceparent=traceparent, idempotency_key=idempotency_key),
+                "/v1/wiki/propose-edit",
+                json={
+                    "slug": slug,
+                    "expected_version": expected_version,
+                    "patch_body": proposed_body,
+                    "reason": reason,
+                    "idempotency_key": idem,
+                },
+                headers=self._headers(traceparent=traceparent, idempotency_key=idem),
             )
             r.raise_for_status()
             return dict(r.json())
@@ -91,7 +100,7 @@ class MeowWikiClient:
     ) -> dict[str, Any]:
         async with self._client() as c:
             r = await c.post(
-                f"/v1/wiki/proposals/{ticket_id}/commit",
+                f"/v1/wiki/approvals/{ticket_id}/resume",
                 json={"human_receipt": human_receipt, "agent_receipt": agent_receipt},
                 headers=self._headers(traceparent=traceparent, idempotency_key=idempotency_key),
             )

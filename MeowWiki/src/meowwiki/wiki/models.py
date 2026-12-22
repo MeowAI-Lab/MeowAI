@@ -13,7 +13,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from meowwiki.domain.errors import MeowWikiError
 from meowwiki.domain.models import TaintLevel, compute_sha256
@@ -28,8 +28,20 @@ _HUMAN_LOCKED_RE = re.compile(
     r"<!--\s*human-locked:\s*start\s*-->(.*?)<!--\s*human-locked:\s*end\s*-->",
     re.DOTALL | re.IGNORECASE,
 )
-_YAML_ANCHOR_OR_ALIAS_RE = re.compile(r"(?:^|[\s:\[,])([&*][A-Za-z0-9_-]+)")
 _FORBIDDEN_YAML_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_.-]{0,199}$")
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):  # type: ignore[misc]
+    """Parser-level YAML SafeLoader blocking ALL anchors and aliases (incl. flow sequences)."""
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise WikiSchemaError("YAML aliases are forbidden in Wiki frontmatter (anti-Alias-Bomb).")
+        event = self.peek_event()
+        if getattr(event, "anchor", None) is not None:
+            raise WikiSchemaError("YAML anchors are forbidden in Wiki frontmatter (anti-Alias-Bomb).")
+        return super().compose_node(parent, index)
 
 
 class WikiSchemaError(MeowWikiError):
@@ -100,13 +112,13 @@ def assert_human_locked_blocks_intact(
 
 
 def safe_load_frontmatter_yaml(raw_yaml: str, *, max_bytes: int = 16384, max_keys: int = 64) -> dict[str, Any]:
-    """Parse YAML frontmatter with Alias-Bomb and prototype-pollution defenses (QMD pitfall fix)."""
+    """Parse YAML frontmatter with parser-level Alias-Bomb and prototype-pollution defenses."""
     if len(raw_yaml.encode("utf-8")) > max_bytes:
         raise WikiSchemaError(f"YAML frontmatter exceeds {max_bytes} byte limit.")
-    if _YAML_ANCHOR_OR_ALIAS_RE.search(raw_yaml):
-        raise WikiSchemaError("YAML anchors/aliases are forbidden in Wiki frontmatter (anti-Alias-Bomb).")
     try:
-        parsed = yaml.safe_load(raw_yaml)
+        parsed = yaml.load(raw_yaml, Loader=_NoAliasSafeLoader)
+    except WikiSchemaError:
+        raise
     except yaml.YAMLError as exc:
         raise WikiSchemaError(f"Malformed YAML frontmatter: {exc}") from exc
 
@@ -130,6 +142,22 @@ class WikiFrontmatter(BaseModel):
     id: str = Field(default_factory=lambda: f"wiki_{uuid4().hex[:12]}")
     slug: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=256)
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        s = value.strip()
+        if (
+            not s
+            or s.startswith("/")
+            or s.endswith("/")
+            or "\\" in s
+            or ".." in s.split("/")
+            or "//" in s
+            or not _SAFE_SLUG_RE.match(s)
+        ):
+            raise ValueError(f"Invalid Wiki slug {value!r}: path traversal or illegal characters forbidden.")
+        return s
     type: WikiPageType = "concept"
     summary: str = Field(default="", max_length=120)
     aliases: list[str] = Field(default_factory=list)

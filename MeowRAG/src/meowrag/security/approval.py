@@ -255,7 +255,12 @@ def verify_receipt(
         raise ReceiptVerificationError("Receipt payload binding does not match approval ticket.")
 
     ref_now = now or datetime.now(UTC)
-    if ref_now > datetime.fromisoformat(receipt.expires_at):
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    exp_dt = datetime.fromisoformat(receipt.expires_at.replace("Z", "+00:00"))
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=UTC)
+    if ref_now > exp_dt:
         raise ReceiptVerificationError(f"Receipt {expected_schema!r} has expired.")
 
     pub = registry.require_valid_key(receipt.key_id, expected_role=expected_role, now=ref_now)
@@ -298,12 +303,33 @@ class ApprovalManager:
         *,
         registry: PinnedKeyRegistry,
         control_plane: RuntimeControlPlane,
+        max_tickets: int = 10_000,
     ) -> None:
         self._registry = registry
         self._control = control_plane
+        self._max_tickets = max(100, int(max_tickets))
         self._lock = asyncio.Lock()
         self._tickets: dict[tuple[str, str], ApprovalTicket] = {}
         self._by_idempotency: dict[tuple[str, str], ApprovalTicket] = {}
+
+    def _evict_if_needed(self, now: datetime) -> None:
+        if len(self._tickets) < self._max_tickets:
+            return
+        expired_keys = [
+            k
+            for k, t in self._tickets.items()
+            if t.status in ("EXPIRED", "REJECTED") or now > (
+                t.expires_at.replace(tzinfo=UTC) if t.expires_at.tzinfo is None else t.expires_at
+            )
+        ]
+        for k in expired_keys:
+            t = self._tickets.pop(k, None)
+            if t is not None:
+                self._by_idempotency.pop((t.tenant_id, t.idempotency_key), None)
+        while len(self._tickets) >= self._max_tickets:
+            oldest_key = next(iter(self._tickets))
+            t = self._tickets.pop(oldest_key)
+            self._by_idempotency.pop((t.tenant_id, t.idempotency_key), None)
 
     async def create_ticket(
         self,
@@ -317,9 +343,15 @@ class ApprovalManager:
         ttl_seconds: int = 900,
     ) -> ApprovalTicket:
         async with self._lock:
+            now = datetime.now(UTC)
             existing = self._by_idempotency.get((ctx.tenant_id, idempotency_key))
             if existing is not None:
-                return existing
+                exp = existing.expires_at.replace(tzinfo=UTC) if existing.expires_at.tzinfo is None else existing.expires_at
+                if existing.status in ("PENDING", "EXECUTED") and now <= exp:
+                    return existing
+                # Rotate expired/rejected idempotency keys instead of deadlocking permanently
+                self._by_idempotency.pop((ctx.tenant_id, idempotency_key), None)
+            self._evict_if_needed(now)
             ticket = ApprovalTicket(
                 tenant_id=ctx.tenant_id,
                 idempotency_key=idempotency_key,
@@ -327,7 +359,7 @@ class ApprovalManager:
                 expected_version=expected_version,
                 action_type=action_type,
                 payload=payload,
-                expires_at=datetime.now(UTC) + timedelta(seconds=ttl_seconds),
+                expires_at=now + timedelta(seconds=ttl_seconds),
             )
             self._tickets[(ctx.tenant_id, ticket.ticket_id)] = ticket
             self._by_idempotency[(ctx.tenant_id, idempotency_key)] = ticket
@@ -359,9 +391,16 @@ class ApprovalManager:
             # Check 5 (fast idempotent replay): already executed -> return cached result without re-running!
             if ticket.status == "EXECUTED" and ticket.execution_result is not None:
                 return {**ticket.execution_result, "deduplicated": True}
+            if ticket.status == "REJECTED":
+                raise ReceiptVerificationError(f"Approval ticket {ticket_id!r} was rejected.")
+            if ticket.status == "EXPIRED":
+                raise ReceiptVerificationError(f"Approval ticket {ticket_id!r} has expired.")
 
             ref_now = now or datetime.now(UTC)
-            if ref_now > ticket.expires_at:
+            if ref_now.tzinfo is None:
+                ref_now = ref_now.replace(tzinfo=UTC)
+            exp_dt = ticket.expires_at.replace(tzinfo=UTC) if ticket.expires_at.tzinfo is None else ticket.expires_at
+            if ref_now > exp_dt:
                 ticket.status = "EXPIRED"
                 raise ReceiptVerificationError(f"Approval ticket {ticket_id!r} has expired.")
 

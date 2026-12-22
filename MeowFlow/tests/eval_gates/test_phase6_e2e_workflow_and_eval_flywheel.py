@@ -217,7 +217,7 @@ def test_production_delivery_bundle_and_two_job_ci_redline() -> None:
     assert "X-Accel-Buffering no" in nginx
 
     k8s = (REPO_ROOT / "deploy" / "k8s.yaml").read_text(encoding="utf-8")
-    assert "meowflow_inflight_runs" in k8s
+    assert "/readyz" in k8s
     assert "NetworkPolicy" in k8s
 
     ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

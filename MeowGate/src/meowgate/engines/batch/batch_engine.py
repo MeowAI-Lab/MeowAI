@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Awaitable, Callable, Sequence
@@ -15,19 +16,46 @@ from pathlib import Path
 from typing import Any
 
 from meowgate.domain.errors import (
+    BudgetExceededError,
+    CircuitOpenError,
     MeowGateError,
     ModelRefusalError,
     PolicyDeniedError,
     TerminalBusinessError,
+    UnpricedModelError,
 )
 from meowgate.domain.models import (
     BatchItemRequest,
     BatchItemResult,
     BatchJobRecord,
+    BatchJobStatus,
     ProviderName,
 )
 from meowgate.domain.ports import sha256_hex
 from meowgate.domain.protocols import ProviderBatchProtocol
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not isinstance(run_id, str) or not _SAFE_RUN_ID_RE.match(run_id) or ".." in run_id:
+        raise TerminalBusinessError(
+            f"Invalid run_id '{run_id}': must match ^[A-Za-z0-9._-]{{1,128}}$ without '..'.",
+            error_code="INVALID_RUN_ID",
+        )
+    return run_id
+
+
+def _validate_tenant_id(tenant_id: str) -> str:
+    cleaned = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    if not cleaned:
+        raise PolicyDeniedError("Missing tenant_id for offline batch operation.", rule_id="MISSING_TENANT_ID")
+    return cleaned
+
+
+def _scoped_adapter_batch_id(tenant_id: str, batch_id: str) -> str:
+    """Unambiguous length-prefixed + hashed composite key preventing delimiter collisions."""
+    return f"t{len(tenant_id)}_{sha256_hex(f'{tenant_id}:{batch_id}')[:16]}_{batch_id}"
 
 
 class ToonMicroBatchCodec:
@@ -71,11 +99,19 @@ class WorkflowJournal:
     def __init__(self, journal_dir: Path, run_id: str) -> None:
         self.journal_dir = journal_dir.resolve()
         self.journal_dir.mkdir(parents=True, exist_ok=True)
-        self.run_id = run_id
-        self.journal_path = self.journal_dir / f"{run_id}.journal.jsonl"
-        self.manifest_path = self.journal_dir / f"{run_id}.manifest.json"
-        self.lock_path = self.journal_dir / f"{run_id}.lock"
+        safe_id = _validate_run_id(run_id)
+        self.run_id = safe_id
+        self.journal_path = (self.journal_dir / f"{safe_id}.journal.jsonl").resolve()
+        self.manifest_path = (self.journal_dir / f"{safe_id}.manifest.json").resolve()
+        self.lock_path = (self.journal_dir / f"{safe_id}.lock").resolve()
+        for p in (self.journal_path, self.manifest_path, self.lock_path):
+            if not p.is_relative_to(self.journal_dir):
+                raise PolicyDeniedError(
+                    f"Journal path escapes journal_dir for run_id='{run_id}'.",
+                    rule_id="JOURNAL_PATH_TRAVERSAL",
+                )
         self._lock_fd: int | None = None
+        self._write_lock = threading.Lock()
 
     @staticmethod
     def semantic_key(*, kind: str, item_id: str, payload: dict[str, Any], schema_version: str = "v1") -> str:
@@ -122,25 +158,35 @@ class WorkflowJournal:
         if not self.journal_path.exists():
             return {}
         done: dict[str, BatchItemResult] = {}
-        for line in self.journal_path.read_text(encoding="utf-8").splitlines():
+        lines = self.journal_path.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
             if not line.strip():
                 continue
-            row = json.loads(line)
-            done[str(row["semantic_key"])] = BatchItemResult.model_validate(row["result"]).model_copy(
-                update={"from_journal": True}
-            )
+            try:
+                row = json.loads(line)
+                done[str(row["semantic_key"])] = BatchItemResult.model_validate(row["result"]).model_copy(
+                    update={"from_journal": True}
+                )
+            except (json.JSONDecodeError, KeyError, ValueError):
+                # Tolerate torn trailing line from SIGKILL/power-loss crash
+                if idx == len(lines) - 1:
+                    break
+                raise
         return done
 
     def append_result(self, semantic_key: str, result: BatchItemResult) -> None:
-        with self.journal_path.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"semantic_key": semantic_key, "result": result.model_dump(mode="json")},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                + "\n"
+        line = (
+            json.dumps(
+                {"semantic_key": semantic_key, "result": result.model_dump(mode="json")},
+                ensure_ascii=False,
+                sort_keys=True,
             )
+            + "\n"
+        )
+        with self._write_lock, self.journal_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 class IngestCommitCoordinator:
@@ -263,21 +309,43 @@ class DualTrackBatchEngine:
                 Path(path_str).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(path_str, check_same_thread=False)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
             if path_str != ":memory:":
                 conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS offline_batch_jobs (
+                    tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
                     provider TEXT NOT NULL,
                     batch_id TEXT NOT NULL,
                     record_json TEXT NOT NULL,
                     results_json TEXT NOT NULL,
-                    PRIMARY KEY (provider, batch_id)
+                    PRIMARY KEY (tenant_id, provider, batch_id)
                 );
                 """
             )
+            # Migrate legacy table lacking tenant_id if present
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(offline_batch_jobs)").fetchall()}
+            if "tenant_id" not in cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE offline_batch_jobs RENAME TO offline_batch_jobs_legacy;
+                    CREATE TABLE offline_batch_jobs (
+                        tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
+                        provider TEXT NOT NULL,
+                        batch_id TEXT NOT NULL,
+                        record_json TEXT NOT NULL,
+                        results_json TEXT NOT NULL,
+                        PRIMARY KEY (tenant_id, provider, batch_id)
+                    );
+                    INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, record_json, results_json)
+                    SELECT 'tenant_default', provider, batch_id, record_json, results_json FROM offline_batch_jobs_legacy;
+                    DROP TABLE offline_batch_jobs_legacy;
+                    """
+                )
             conn.commit()
             self._db = conn
+        self._tenant_batch_keys: dict[tuple[str, ProviderName, str], str] = {}
 
     def close(self) -> None:
         with self._db_lock:
@@ -287,6 +355,7 @@ class DualTrackBatchEngine:
 
     def _save_offline_batch(
         self,
+        tenant_id: str,
         provider: ProviderName,
         record: BatchJobRecord,
         results: list[BatchItemResult],
@@ -296,13 +365,14 @@ class DualTrackBatchEngine:
                 return
             self._db.execute(
                 """
-                INSERT INTO offline_batch_jobs(provider, batch_id, record_json, results_json)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(provider, batch_id) DO UPDATE SET
+                INSERT INTO offline_batch_jobs(tenant_id, provider, batch_id, record_json, results_json)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, provider, batch_id) DO UPDATE SET
                     record_json = excluded.record_json,
                     results_json = excluded.results_json
                 """,
                 (
+                    tenant_id,
                     provider.value,
                     record.batch_id,
                     record.model_dump_json(),
@@ -314,15 +384,18 @@ class DualTrackBatchEngine:
     def _load_offline_batch_row(
         self,
         column: str,
+        tenant_id: str,
         provider: ProviderName,
         batch_id: str,
     ) -> str | None:
+        if column not in ("record_json", "results_json"):
+            raise ValueError(f"Unsupported column: {column}")
         with self._db_lock:
             if self._db is None:
                 return None
             row = self._db.execute(
-                f"SELECT {column} FROM offline_batch_jobs WHERE provider = ? AND batch_id = ?",
-                (provider.value, batch_id),
+                f"SELECT {column} FROM offline_batch_jobs WHERE tenant_id = ? AND provider = ? AND batch_id = ?",
+                (tenant_id, provider.value, batch_id),
             ).fetchone()
             return str(row[column]) if row is not None else None
 
@@ -363,6 +436,8 @@ class DualTrackBatchEngine:
                         try:
                             data = await worker_fn(item)
                             res = BatchItemResult(item_id=item.item_id, ok=True, data=data)
+                            # Flush each paid item immediately to journal so crash mid-batch preserves work!
+                            await asyncio.to_thread(journal.append_result, skey, res)
                             return orig_idx, skey, res, False
                         except (TerminalBusinessError, PolicyDeniedError, ModelRefusalError) as exc:
                             # Permanent errors: 0 retries -> instant DLQ!
@@ -394,18 +469,25 @@ class DualTrackBatchEngine:
             )
 
             first_err: BaseException | None = None
-            for out in outcomes:
+            for (orig_idx, item), out in zip(indexed, outcomes, strict=True):
                 if isinstance(out, BaseException):
                     first_err = first_err or out
+                    err_res = BatchItemResult(
+                        item_id=item.item_id,
+                        ok=False,
+                        error_code=type(out).__name__,
+                        error_message=str(out),
+                        dlq=True,
+                    )
+                    dlq.append(err_res)
+                    results_by_idx[orig_idx] = err_res
                     continue
-                orig_idx, skey, res, was_resumed = out
+                o_idx, _skey, res, was_resumed = out
                 if was_resumed:
                     resumed_count += 1
-                elif res.ok:
-                    await asyncio.to_thread(journal.append_result, skey, res)
-                else:
+                elif not res.ok:
                     dlq.append(res)
-                results_by_idx[orig_idx] = res
+                results_by_idx[o_idx] = res
 
             ordered = tuple(results_by_idx[i] for i in range(len(items)) if i in results_by_idx)
             succeeded = sum(1 for r in ordered if r.ok)
@@ -460,6 +542,8 @@ class DualTrackBatchEngine:
                 by_id = {str(r["item_id"]): r for r in returned}
                 return [BatchItemResult(item_id=eid, ok=True, data=by_id[eid]) for eid in expected_ids]
             raise TerminalBusinessError(f"Coverage violation: {errs}", error_code="TOON_COVERAGE_FAIL")
+        except (BudgetExceededError, PolicyDeniedError, UnpricedModelError, CircuitOpenError):
+            raise
         except Exception as exc:  # noqa: BLE001
             if len(items) == 1:
                 code = exc.error_code if isinstance(exc, MeowGateError) else type(exc).__name__
@@ -490,55 +574,151 @@ class DualTrackBatchEngine:
         items: Sequence[BatchItemRequest],
         system_prompt: str,
         json_schema: dict[str, Any] | None = None,
+        tenant_id: str = "tenant_default",
     ) -> BatchJobRecord:
+        tid = _validate_tenant_id(tenant_id)
         adapter = self._offline.get(provider)
         if adapter is None:
             raise TerminalBusinessError(
                 f"No offline Batch API provider registered for '{provider.value}'.",
                 error_code="UNREGISTERED_BATCH_PROVIDER",
             )
-        rec = await adapter.start_batch(
-            batch_id=batch_id,
+        scoped_id = _scoped_adapter_batch_id(tid, batch_id)
+        rec_raw = await adapter.start_batch(
+            batch_id=scoped_id,
             model=model,
             items=items,
             system_prompt=system_prompt,
             json_schema=json_schema,
         )
+        # Preserve caller-facing batch_id while storing scoped/remote identifiers in metadata
+        meta = dict(rec_raw.metadata)
+        meta["tenant_id"] = tid
+        meta["scoped_batch_id"] = scoped_id
+        rec = rec_raw.model_copy(update={"batch_id": batch_id, "metadata": meta})
+        self._tenant_batch_keys[(tid, provider, batch_id)] = scoped_id
         if self._db is not None:
-            try:
-                res_items = await adapter.get_batch_results(batch_id)
-            except KeyError:
-                res_items = []
-            await asyncio.to_thread(self._save_offline_batch, provider, rec, res_items)
+            res_items: list[BatchItemResult] = []
+            # Only fetch results eagerly when already completed (e.g. ScriptedBatchProvider);
+            # live async cloud batches are in_progress and must NOT fail on eager result fetch.
+            if rec.status == BatchJobStatus.COMPLETED:
+                try:
+                    res_items = await adapter.get_batch_results(scoped_id)
+                except (KeyError, MeowGateError):
+                    res_items = []
+            await asyncio.to_thread(self._save_offline_batch, tid, provider, rec, res_items)
         return rec
 
-    async def get_offline_batch_status(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
-        try:
-            return await self._offline[provider].get_batch_status(batch_id)
-        except KeyError:
-            if self._db is not None:
-                raw_rec = await asyncio.to_thread(
-                    self._load_offline_batch_row, "record_json", provider, batch_id
-                )
-                if raw_rec is not None:
-                    return BatchJobRecord.model_validate_json(raw_rec)
-            raise
-
-    async def get_offline_batch_results(self, *, provider: ProviderName, batch_id: str) -> list[BatchItemResult]:
-        try:
-            return await self._offline[provider].get_batch_results(batch_id)
-        except KeyError:
-            if self._db is not None:
-                raw_res = await asyncio.to_thread(
-                    self._load_offline_batch_row, "results_json", provider, batch_id
-                )
-                if raw_res is not None:
-                    raw = json.loads(raw_res)
-                    return [BatchItemResult.model_validate(item) for item in raw]
-            raise
-
-    async def cancel_offline_batch(self, *, provider: ProviderName, batch_id: str) -> BatchJobRecord:
-        rec = await self._offline[provider].cancel_batch(batch_id)
+    async def get_offline_batch_status(
+        self,
+        *,
+        provider: ProviderName,
+        batch_id: str,
+        tenant_id: str = "tenant_default",
+    ) -> BatchJobRecord:
+        tid = _validate_tenant_id(tenant_id)
+        scoped_id = self._tenant_batch_keys.get((tid, provider, batch_id))
+        saved_rec: BatchJobRecord | None = None
         if self._db is not None:
-            await asyncio.to_thread(self._save_offline_batch, provider, rec, [])
+            raw_rec = await asyncio.to_thread(
+                self._load_offline_batch_row, "record_json", tid, provider, batch_id
+            )
+            if raw_rec is not None:
+                saved_rec = BatchJobRecord.model_validate_json(raw_rec)
+                if scoped_id is None:
+                    scoped_id = str(
+                        saved_rec.metadata.get("remote_batch_id")
+                        or saved_rec.metadata.get("remote_batch_name")
+                        or saved_rec.metadata.get("scoped_batch_id")
+                        or _scoped_adapter_batch_id(tid, batch_id)
+                    )
+        if scoped_id is None:
+            raise KeyError(f"Batch '{batch_id}' not found for tenant '{tid}'.")
+        try:
+            polled = await self._offline[provider].get_batch_status(scoped_id)
+            rec = polled.model_copy(update={"batch_id": batch_id, "metadata": {**polled.metadata, "tenant_id": tid, "scoped_batch_id": scoped_id}})
+            if self._db is not None:
+                existing_res_raw = await asyncio.to_thread(
+                    self._load_offline_batch_row, "results_json", tid, provider, batch_id
+                )
+                existing_res = (
+                    [BatchItemResult.model_validate(item) for item in json.loads(existing_res_raw)]
+                    if existing_res_raw
+                    else []
+                )
+                await asyncio.to_thread(self._save_offline_batch, tid, provider, rec, existing_res)
+            return rec
+        except KeyError:
+            if saved_rec is not None:
+                return saved_rec
+            raise
+
+    async def get_offline_batch_results(
+        self,
+        *,
+        provider: ProviderName,
+        batch_id: str,
+        tenant_id: str = "tenant_default",
+    ) -> list[BatchItemResult]:
+        tid = _validate_tenant_id(tenant_id)
+        scoped_id = self._tenant_batch_keys.get((tid, provider, batch_id))
+        saved_rec: BatchJobRecord | None = None
+        saved_res: list[BatchItemResult] | None = None
+        if self._db is not None:
+            raw_rec = await asyncio.to_thread(
+                self._load_offline_batch_row, "record_json", tid, provider, batch_id
+            )
+            raw_res = await asyncio.to_thread(
+                self._load_offline_batch_row, "results_json", tid, provider, batch_id
+            )
+            if raw_rec is not None:
+                saved_rec = BatchJobRecord.model_validate_json(raw_rec)
+                if scoped_id is None:
+                    scoped_id = str(
+                        saved_rec.metadata.get("remote_batch_id")
+                        or saved_rec.metadata.get("remote_batch_name")
+                        or saved_rec.metadata.get("scoped_batch_id")
+                        or _scoped_adapter_batch_id(tid, batch_id)
+                    )
+            if raw_res is not None:
+                saved_res = [BatchItemResult.model_validate(item) for item in json.loads(raw_res)]
+        if scoped_id is None:
+            raise KeyError(f"Batch '{batch_id}' not found for tenant '{tid}'.")
+        try:
+            items = await self._offline[provider].get_batch_results(scoped_id)
+            if self._db is not None and saved_rec is not None:
+                await asyncio.to_thread(self._save_offline_batch, tid, provider, saved_rec, items)
+            return items
+        except KeyError:
+            if saved_res is not None:
+                return saved_res
+            raise
+
+    async def cancel_offline_batch(
+        self,
+        *,
+        provider: ProviderName,
+        batch_id: str,
+        tenant_id: str = "tenant_default",
+    ) -> BatchJobRecord:
+        tid = _validate_tenant_id(tenant_id)
+        scoped_id = self._tenant_batch_keys.get((tid, provider, batch_id))
+        if scoped_id is None and self._db is not None:
+            raw_rec = await asyncio.to_thread(
+                self._load_offline_batch_row, "record_json", tid, provider, batch_id
+            )
+            if raw_rec is not None:
+                saved_rec = BatchJobRecord.model_validate_json(raw_rec)
+                scoped_id = str(
+                    saved_rec.metadata.get("remote_batch_id")
+                    or saved_rec.metadata.get("remote_batch_name")
+                    or saved_rec.metadata.get("scoped_batch_id")
+                    or _scoped_adapter_batch_id(tid, batch_id)
+                )
+        if scoped_id is None:
+            raise KeyError(f"Batch '{batch_id}' not found for tenant '{tid}'.")
+        rec_raw = await self._offline[provider].cancel_batch(scoped_id)
+        rec = rec_raw.model_copy(update={"batch_id": batch_id, "metadata": {**rec_raw.metadata, "tenant_id": tid, "scoped_batch_id": scoped_id}})
+        if self._db is not None:
+            await asyncio.to_thread(self._save_offline_batch, tid, provider, rec, [])
         return rec

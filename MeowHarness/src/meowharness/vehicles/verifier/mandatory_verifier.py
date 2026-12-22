@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -50,6 +51,11 @@ class MandatoryVerifierGate:
         self.same_failure_streak = 0
         self._last_failure_sig = ""
 
+    def reset_for_run(self) -> None:
+        self.attempts = 0
+        self.same_failure_streak = 0
+        self._last_failure_sig = ""
+
     async def verify(
         self,
         *,
@@ -67,7 +73,7 @@ class MandatoryVerifierGate:
 
         self.attempts += 1
         try:
-            passed, summary, fix_hint = self._check_fn(dict(context))
+            passed, summary, fix_hint = await asyncio.to_thread(self._check_fn, dict(context))
         except Exception as exc:  # noqa: BLE001
             return VerifierResult(
                 status=VerifierStatus.ERROR,

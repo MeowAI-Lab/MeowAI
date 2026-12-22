@@ -198,7 +198,7 @@ def test_crypto_jcs_utf16_hmac_ed25519_aes_gcm() -> None:
     assert ok_rev is False and msg_rev == "UNPINNED_OR_REVOKED_KEY"
 
 
-def test_security_ssrf_dlp_pii_fs_zip_rugpull() -> None:
+def test_security_ssrf_dlp_pii_fs_zip_rugpull(tmp_path: Path) -> None:
     # IMDSv6, NAT64, octal IPv4, CGNAT all blocked
     for forbidden in ("fd00:ec2::254", "64:ff9b::169.254.169.254", "0177.0.0.1", "100.64.0.1", "0x7f000001"):
         bad, _ = is_forbidden_ip(forbidden)
@@ -240,7 +240,7 @@ def test_security_ssrf_dlp_pii_fs_zip_rugpull() -> None:
     assert fc.redacted_text == "[REDACTED_PII_GATEWAY_FAIL_CLOSED]"
 
     # Path containment + streaming ZIP bomb
-    tmp_root = Path("/tmp/meowcore-test-fs")
+    tmp_root = tmp_path / "meowcore-test-fs"
     tmp_root.mkdir(parents=True, exist_ok=True)
     assert resolve_contained_path(tmp_root, "src/app.py").is_relative_to(tmp_root.resolve())
     with pytest.raises(SandboxSecurityError):

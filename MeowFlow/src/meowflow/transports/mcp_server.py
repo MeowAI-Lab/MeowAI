@@ -7,23 +7,63 @@ from typing import Any
 
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from meowcore.http_ops import get_mcp_principal
 
+from meowflow.domain.errors import PolicyDeniedError
 from meowflow.domain.models import Principal
 from meowflow.transports.service import MeowFlowService
+
+
+def _resolve_mcp_principal(
+    *,
+    allow_stdio_default: bool,
+    fallback: Principal,
+) -> Principal:
+    raw = get_mcp_principal()
+    if raw is None:
+        if allow_stdio_default:
+            return fallback
+        raise PolicyDeniedError(
+            "Verified MCP Bearer principal missing from request context (fail-closed).",
+            rule_id="MCP_PRINCIPAL_MISSING",
+        )
+    if isinstance(raw, Principal):
+        return raw
+    tenant_id = getattr(raw, "tenant_id", None)
+    user_id = getattr(raw, "user_id", None)
+    if not tenant_id or not user_id:
+        raise PolicyDeniedError("Invalid MCP principal.", rule_id="MCP_PRINCIPAL_INVALID")
+    roles = tuple(getattr(raw, "roles", ("viewer",)) or ("viewer",))
+    scopes = tuple(getattr(raw, "scopes", ("read",)) or ("read",))
+    return Principal(tenant_id=str(tenant_id), user_id=str(user_id), roles=roles, scopes=scopes)
 
 
 def build_mcp_server(
     service: MeowFlowService,
     *,
     default_principal: Principal | None = None,
+    allow_stdio_default: bool = False,
 ) -> FastMCP:
     """Build a thin FastMCP server delegating 100% of logic to shared MeowFlowService."""
-    principal = default_principal or Principal(
+    stdio_principal = default_principal or Principal(
         tenant_id="tenant_default",
         user_id="mcp_client",
         roles=("sales",),
         scopes=("read", "write"),
     )
+
+    def _caller(required_scope: str) -> Principal:
+        p = _resolve_mcp_principal(
+            allow_stdio_default=allow_stdio_default or default_principal is not None,
+            fallback=stdio_principal,
+        )
+        if required_scope not in p.scopes and "admin" not in p.scopes and "admin" not in p.roles:
+            raise PolicyDeniedError(
+                f"MCP caller lacks required scope '{required_scope}'.",
+                rule_id="OAUTH_INSUFFICIENT_SCOPE",
+            )
+        return p
+
     mcp = FastMCP(
         name="meowflow",
         instructions=(
@@ -39,7 +79,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
     )
     async def flow_list_sessions() -> str:
-        sessions = service.list_sessions(principal=principal)
+        sessions = service.list_sessions(principal=_caller("read"))
         return json.dumps([s.model_dump(mode="json") for s in sessions], ensure_ascii=False)
 
     @mcp.tool(
@@ -48,9 +88,10 @@ def build_mcp_server(
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
     )
     async def flow_get_run_status(run_id: str, after_seq: int = 0) -> str:
-        rec = service.get_run(principal=principal, run_id=run_id)
+        caller = _caller("read")
+        rec = service.get_run(principal=caller, run_id=run_id)
         events = service.get_events_after(
-            principal=principal, run_id=run_id, last_event_id=after_seq
+            principal=caller, run_id=run_id, last_event_id=after_seq
         )
         payload: dict[str, Any] = {
             "run": rec.model_dump(mode="json"),
@@ -65,7 +106,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
     )
     async def flow_start_run(query: str, session_id: str | None = None) -> str:
-        rec = await service.astart_run(principal=principal, query=query, session_id=session_id)
+        rec = await service.astart_run(principal=_caller("write"), query=query, session_id=session_id)
         return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
 
     @mcp.resource("flow://status")

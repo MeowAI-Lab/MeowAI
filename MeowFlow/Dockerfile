@@ -7,9 +7,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
     UV_NO_DEV=1 \
+    MEOWFLOW_SQLITE_PATH=/data/meowflow.db \
     PATH="/workspace/MeowFlow/.venv/bin:$PATH"
 
-RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow && pip install --no-cache-dir uv
+RUN groupadd -g 10001 meowflow && useradd -u 10001 -g 10001 -m meowflow \
+    && mkdir -p /data && chown 10001:10001 /data \
+    && pip install --no-cache-dir uv
 
 WORKDIR /workspace/MeowFlow
 COPY MeowCore /workspace/MeowCore

@@ -16,8 +16,8 @@ from meowrag.transports.container import ServiceContainer
 
 
 def _run_serve(
-    host: str = "127.0.0.1",
-    port: int = 8000,
+    host: str | None = None,
+    port: int | None = None,
     *,
     wiki_url: str | None = None,
     sqlite_path: str | None = None,
@@ -25,23 +25,34 @@ def _run_serve(
     import os
 
     import uvicorn
-    from meowcore.config_base import assert_single_worker_for_sqlite
+    from meowcore.config_base import (
+        assert_single_worker_for_sqlite,
+        is_dev_environment,
+        resolve_strict_environment,
+    )
 
     from meowrag.config import RAGSettings
     from meowrag.transports.app import create_app
 
     cfg = RAGSettings()
+    resolved_env = resolve_strict_environment("MEOWRAG", explicit=cfg.environment)
+    resolved_host = host or cfg.host
+    resolved_port = port if port is not None else cfg.port
     resolved_wiki = wiki_url or cfg.meowwiki_url
+    resolved_jwt_secret = cfg.jwt_secret or (
+        cfg.hmac_secret if not is_dev_environment(resolved_env) else None
+    )
+
     if cfg.database_url and not sqlite_path:
-        container = asyncio.run(
-            ServiceContainer.create_from_settings(
-                cfg.model_copy(update={"meowwiki_url": resolved_wiki}),
-                ensure_pg_schema=True,
-            )
+        # Defer async PG16/Redis8 pool opening into FastAPI lifespan on Uvicorn's active event loop!
+        container = ServiceContainer.create_deferred_from_settings(
+            cfg.model_copy(update={"meowwiki_url": resolved_wiki}),
+            ensure_pg_schema=True,
         )
     else:
         resolved_db = sqlite_path or cfg.sqlite_path or os.environ.get("MEOWRAG_SQLITE_PATH") or ".meowrag_state.db"
-        assert_single_worker_for_sqlite(database_url=cfg.database_url, sqlite_path=resolved_db)
+        # Pass database_url=None so the SQLite single-worker guard is ALWAYS enforced on the SQLite branch!
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=resolved_db)
         container = asyncio.run(
             ServiceContainer.create_local_offline(
                 storage_mode="sqlite",
@@ -53,8 +64,14 @@ def _run_serve(
     from meowcore.http_ops import configure_runtime_logging
 
     configure_runtime_logging("MeowRAG", level=logging.INFO, stream=sys.stderr)
-    app = create_app(container)
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    app = create_app(
+        container,
+        environment=resolved_env,
+        jwt_secret=resolved_jwt_secret,
+        allowed_origins=cfg.cors_allowed_origins,
+        cors_allow_credentials=cfg.cors_allow_credentials,
+    )
+    uvicorn.run(app, host=resolved_host, port=resolved_port, log_level="info")
 
 
 def _run_mcp_stdio(*, wiki_url: str | None = None, sqlite_path: str | None = None) -> None:
@@ -121,8 +138,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"meowrag {__version__}")
         return
     if ns.command == "serve":
-        host = ns.host or ns.pos_host or "127.0.0.1"
-        port = ns.port if ns.port is not None else (ns.pos_port if ns.pos_port is not None else 8000)
+        host = ns.host or ns.pos_host
+        port = ns.port if ns.port is not None else ns.pos_port
         _run_serve(host, port, wiki_url=ns.wiki_url, sqlite_path=ns.sqlite_path)
         return
     if ns.command == "mcp-stdio":

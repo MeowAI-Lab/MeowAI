@@ -93,7 +93,7 @@ DEFAULT_PRICE_CARDS: dict[str, ModelPriceCard] = {
         input_per_1m_usd=Fraction(42, 1000),  # $0.042 / 1M input
         cache_read_per_1m_usd=Fraction(1, 100),
         cache_write_per_1m_usd=Fraction(42, 1000),
-        output_per_1m_usd=Fraction(0, 1),  # Non-autoregressive $0 output
+        output_per_1m_usd=Fraction(15, 100),  # Non-zero output pricing ($0.15 / 1M)
     ),
     "fast-mini": ModelPriceCard(
         model_id="fast-mini",
@@ -116,6 +116,70 @@ DEFAULT_PRICE_CARDS: dict[str, ModelPriceCard] = {
         cache_write_per_1m_usd=Fraction(625, 100),
         output_per_1m_usd=Fraction(25, 1),
     ),
+    # Real production provider model price cards
+    "gpt-4o-mini": ModelPriceCard(
+        model_id="gpt-4o-mini",
+        input_per_1m_usd=Fraction(15, 100),
+        cache_read_per_1m_usd=Fraction(75, 1000),
+        cache_write_per_1m_usd=Fraction(15, 100),
+        output_per_1m_usd=Fraction(60, 100),
+    ),
+    "gpt-4o": ModelPriceCard(
+        model_id="gpt-4o",
+        input_per_1m_usd=Fraction(250, 100),
+        cache_read_per_1m_usd=Fraction(125, 100),
+        cache_write_per_1m_usd=Fraction(250, 100),
+        output_per_1m_usd=Fraction(10, 1),
+    ),
+    "gpt-4.1-mini": ModelPriceCard(
+        model_id="gpt-4.1-mini",
+        input_per_1m_usd=Fraction(40, 100),
+        cache_read_per_1m_usd=Fraction(10, 100),
+        cache_write_per_1m_usd=Fraction(40, 100),
+        output_per_1m_usd=Fraction(160, 100),
+    ),
+    "gpt-4.1": ModelPriceCard(
+        model_id="gpt-4.1",
+        input_per_1m_usd=Fraction(2, 1),
+        cache_read_per_1m_usd=Fraction(50, 100),
+        cache_write_per_1m_usd=Fraction(2, 1),
+        output_per_1m_usd=Fraction(8, 1),
+    ),
+    "o3-mini": ModelPriceCard(
+        model_id="o3-mini",
+        input_per_1m_usd=Fraction(110, 100),
+        cache_read_per_1m_usd=Fraction(55, 100),
+        cache_write_per_1m_usd=Fraction(110, 100),
+        output_per_1m_usd=Fraction(440, 100),
+    ),
+    "claude-3-5-haiku-latest": ModelPriceCard(
+        model_id="claude-3-5-haiku-latest",
+        input_per_1m_usd=Fraction(80, 100),
+        cache_read_per_1m_usd=Fraction(8, 100),
+        cache_write_per_1m_usd=Fraction(1, 1),
+        output_per_1m_usd=Fraction(4, 1),
+    ),
+    "claude-3-5-sonnet-latest": ModelPriceCard(
+        model_id="claude-3-5-sonnet-latest",
+        input_per_1m_usd=Fraction(3, 1),
+        cache_read_per_1m_usd=Fraction(30, 100),
+        cache_write_per_1m_usd=Fraction(375, 100),
+        output_per_1m_usd=Fraction(15, 1),
+    ),
+    "gemini-2.5-flash": ModelPriceCard(
+        model_id="gemini-2.5-flash",
+        input_per_1m_usd=Fraction(15, 100),
+        cache_read_per_1m_usd=Fraction(375, 10000),
+        cache_write_per_1m_usd=Fraction(15, 100),
+        output_per_1m_usd=Fraction(60, 100),
+    ),
+    "gemini-2.5-pro": ModelPriceCard(
+        model_id="gemini-2.5-pro",
+        input_per_1m_usd=Fraction(125, 100),
+        cache_read_per_1m_usd=Fraction(3125, 10000),
+        cache_write_per_1m_usd=Fraction(125, 100),
+        output_per_1m_usd=Fraction(10, 1),
+    ),
 }
 
 
@@ -125,11 +189,16 @@ class _Reservation:
     model_id: str
     tier: ServiceTier
     amount_usd: Fraction
+    tenant_id: str = "default"
+    run_id: str = "default"
+    batch_id: str = "default"
+    created_mono: float = 0.0
+    uncertain_until_mono: float | None = None
     settled: bool = False
 
 
 class FiveWindowFractionBudget:
-    """Exact Fraction 5-window hard budget with Fail-Closed unknown pricing & uncertainty hold-lock."""
+    """Exact Fraction 5-window hard budget scoped per (tenant_id, run_id) + calendar day/month with TTL holds."""
 
     def __init__(
         self,
@@ -140,6 +209,8 @@ class FiveWindowFractionBudget:
         tenant_day_cap_usd: Fraction = Fraction(50, 1),
         tenant_month_cap_usd: Fraction = Fraction(500, 1),
         global_cap_usd: Fraction = Fraction(5000, 1),
+        uncertainty_hold_ttl_seconds: float = 300.0,
+        clock: ClockPort | None = None,
     ) -> None:
         self._prices = dict(DEFAULT_PRICE_CARDS if price_cards is None else price_cards)
         self._caps: dict[str, Fraction] = {
@@ -149,10 +220,48 @@ class FiveWindowFractionBudget:
             "tenant_month": tenant_month_cap_usd,
             "global": global_cap_usd,
         }
-        self._spent: dict[str, Fraction] = {k: Fraction(0) for k in self._caps}
+        self._clock = clock or SystemClock()
+        self._uncertainty_ttl = max(1.0, uncertainty_hold_ttl_seconds)
+        self._spent_run: dict[tuple[str, str], Fraction] = {}
+        self._spent_batch: dict[tuple[str, str], Fraction] = {}
+        self._spent_tenant_day: dict[tuple[str, str], Fraction] = {}
+        self._spent_tenant_month: dict[tuple[str, str], Fraction] = {}
+        self._spent_global: Fraction = Fraction(0)
         self._pending: dict[str, _Reservation] = {}
+        self._blocked_until: dict[tuple[str, str], float] = {}
         self._seq = 0
-        self.blocked = False
+
+    def _day_bucket(self) -> str:
+        return self._clock.now_utc().strftime("%Y-%m-%d")
+
+    def _month_bucket(self) -> str:
+        return self._clock.now_utc().strftime("%Y-%m")
+
+    def _prune_expired(self) -> None:
+        now = self._clock.monotonic_seconds()
+        expired_blocks = [k for k, until in self._blocked_until.items() if now >= until]
+        for k in expired_blocks:
+            del self._blocked_until[k]
+        expired_res = [
+            rid
+            for rid, r in self._pending.items()
+            if r.uncertain_until_mono is not None and now >= r.uncertain_until_mono
+        ]
+        for rid in expired_res:
+            # Expired uncertainty hold converts conservatively into settled spend so cap stays sound
+            res = self._pending.pop(rid)
+            self._record_spend(res.tenant_id, res.run_id, res.batch_id, res.amount_usd)
+
+    def _record_spend(self, tenant_id: str, run_id: str, batch_id: str, amount: Fraction) -> None:
+        rk = (tenant_id, run_id)
+        bk = (tenant_id, batch_id)
+        dk = (tenant_id, self._day_bucket())
+        mk = (tenant_id, self._month_bucket())
+        self._spent_run[rk] = self._spent_run.get(rk, Fraction(0)) + amount
+        self._spent_batch[bk] = self._spent_batch.get(bk, Fraction(0)) + amount
+        self._spent_tenant_day[dk] = self._spent_tenant_day.get(dk, Fraction(0)) + amount
+        self._spent_tenant_month[mk] = self._spent_tenant_month.get(mk, Fraction(0)) + amount
+        self._spent_global += amount
 
     def price_card(self, model_id: str) -> ModelPriceCard:
         card = self._prices.get(model_id)
@@ -161,12 +270,38 @@ class FiveWindowFractionBudget:
         return card
 
     @property
+    def blocked(self) -> bool:
+        """Backward-compatible check: True if the default scope is currently in uncertainty hold."""
+        return self.is_blocked(tenant_id="default", run_id="default")
+
+    def is_blocked(self, *, tenant_id: str = "default", run_id: str = "default") -> bool:
+        self._prune_expired()
+        until = self._blocked_until.get((tenant_id, run_id))
+        return until is not None and self._clock.monotonic_seconds() < until
+
+    @property
     def reserved_usd(self) -> Fraction:
+        self._prune_expired()
         return sum((r.amount_usd for r in self._pending.values()), Fraction(0))
+
+    def _scope_reserved_usd(self, *, tenant_id: str, run_id: str | None = None, batch_id: str | None = None) -> Fraction:
+        total = Fraction(0)
+        for r in self._pending.values():
+            if r.tenant_id != tenant_id:
+                continue
+            if run_id is not None and r.run_id != run_id:
+                continue
+            if batch_id is not None and r.batch_id != batch_id:
+                continue
+            total += r.amount_usd
+        return total
 
     @property
     def settled_run_usd(self) -> Fraction:
-        return self._spent["run"]
+        return self._spent_run.get(("default", "default"), Fraction(0))
+
+    def get_settled_run_usd(self, *, tenant_id: str = "default", run_id: str = "default") -> Fraction:
+        return self._spent_run.get((tenant_id, run_id), Fraction(0))
 
     def reserve(
         self,
@@ -175,40 +310,80 @@ class FiveWindowFractionBudget:
         input_tokens: int,
         max_output_tokens: int,
         tier: ServiceTier = ServiceTier.STANDARD,
+        tenant_id: str = "default",
+        run_id: str = "default",
+        batch_id: str = "default",
     ) -> str:
-        if self.blocked:
-            raise BudgetExceededError("Budget controller permanently blocked after Fail-Closed fault.", window="blocked")
+        self._prune_expired()
+        if self.is_blocked(tenant_id=tenant_id, run_id=run_id):
+            raise BudgetExceededError(
+                f"Budget scope ({tenant_id}, {run_id}) temporarily held after Fail-Closed uncertainty fault.",
+                window="blocked",
+            )
         card = self.price_card(model_id)
         worst = card.worst_case_usd(input_tokens=input_tokens, max_output_tokens=max_output_tokens, tier=tier)
-        held = self.reserved_usd
-        for win, cap in self._caps.items():
-            if self._spent[win] + held + worst > cap:
+        checks = (
+            ("run", self._spent_run.get((tenant_id, run_id), Fraction(0)) + self._scope_reserved_usd(tenant_id=tenant_id, run_id=run_id)),
+            ("batch", self._spent_batch.get((tenant_id, batch_id), Fraction(0)) + self._scope_reserved_usd(tenant_id=tenant_id, batch_id=batch_id)),
+            ("tenant_day", self._spent_tenant_day.get((tenant_id, self._day_bucket()), Fraction(0)) + self._scope_reserved_usd(tenant_id=tenant_id)),
+            ("tenant_month", self._spent_tenant_month.get((tenant_id, self._month_bucket()), Fraction(0)) + self._scope_reserved_usd(tenant_id=tenant_id)),
+            ("global", self._spent_global + self.reserved_usd),
+        )
+        for win, current in checks:
+            cap = self._caps[win]
+            if current + worst > cap:
                 raise BudgetExceededError(
                     f"Pre-call worst-case reservation ({worst}) exceeds '{win}' cap ({cap}).",
                     window=win,
                 )
         self._seq += 1
         rid = f"res_{self._seq:06d}"
-        self._pending[rid] = _Reservation(reservation_id=rid, model_id=model_id, tier=tier, amount_usd=worst)
+        self._pending[rid] = _Reservation(
+            reservation_id=rid,
+            model_id=model_id,
+            tier=tier,
+            amount_usd=worst,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            batch_id=batch_id,
+            created_mono=self._clock.monotonic_seconds(),
+        )
         return rid
 
-    def settle(self, reservation_id: str, *, usage: NormalizedUsage, completed: bool = True) -> Fraction:
+    def release_unused(self, reservation_id: str) -> None:
+        """Release a reservation that never reached upstream dispatch (e.g. local 429)."""
+        self._pending.pop(reservation_id, None)
+
+    def settle(
+        self,
+        reservation_id: str,
+        *,
+        usage: NormalizedUsage,
+        completed: bool = True,
+        billed_model_id: str | None = None,
+    ) -> Fraction:
         res = self._pending.get(reservation_id)
         if res is None:
             raise TerminalBusinessError(f"Unknown reservation_id '{reservation_id}'", error_code="UNKNOWN_RESERVATION")
         if not completed:
-            # FAIL-CLOSED INVARIANT: Do NOT release pending reservation on timeout/crash!
-            self.blocked = True
+            # FAIL-CLOSED INVARIANT: Hold pending reservation with TTL on this (tenant_id, run_id) scope only!
+            until = self._clock.monotonic_seconds() + self._uncertainty_ttl
+            res.uncertain_until_mono = until
+            self._blocked_until[(res.tenant_id, res.run_id)] = until
             return res.amount_usd
-        card = self.price_card(res.model_id)
-        actual = card.exact_usage_usd(usage, tier=res.tier)
+        req_card = self.price_card(res.model_id)
+        actual = req_card.exact_usage_usd(usage, tier=res.tier)
+        if billed_model_id and billed_model_id != res.model_id:
+            # Fail closed if actual billed model is unpriced; take max(requested, billed) to never under-bill!
+            billed_card = self.price_card(billed_model_id)
+            billed_actual = billed_card.exact_usage_usd(usage, tier=res.tier)
+            actual = max(actual, billed_actual)
         del self._pending[reservation_id]
-        for win in self._spent:
-            self._spent[win] += actual
+        self._record_spend(res.tenant_id, res.run_id, res.batch_id, actual)
         return actual
 
-    def block_on_uncertainty(self) -> None:
-        self.blocked = True
+    def block_on_uncertainty(self, *, tenant_id: str = "default", run_id: str = "default") -> None:
+        self._blocked_until[(tenant_id, run_id)] = self._clock.monotonic_seconds() + self._uncertainty_ttl
 
 
 class DualBucketRateLimiter:
@@ -394,6 +569,7 @@ class ResilientSystem1Gateway:
         request_logprobs: bool = False,
         tool_free: bool = True,
         tenant_id: str = "default",
+        run_id: str = "default",
         prompt_version: str = "v1",
         use_l1_cache: bool = True,
     ) -> RawModelResponse:
@@ -434,15 +610,33 @@ class ResilientSystem1Gateway:
                     break
 
                 est_in = max(1, (len(system_prompt) + len(user_prompt)) // 3)
-                res_id = self.budget.reserve(
-                    model_id=target.model,
-                    input_tokens=est_in,
-                    max_output_tokens=max_tokens,
-                    tier=service_tier,
-                )
-                reserved_tok = await self.rate_limiter.acquire(estimated_tokens=est_in + max_tokens)
-                actual_tok = 0
+                # Acquire rate-limit permit BEFORE budget reservation so local 429 / cancel never leaks budget!
                 try:
+                    reserved_tok = await self.rate_limiter.acquire(estimated_tokens=est_in + max_tokens)
+                except TransientInfraError as exc:
+                    last_exc = exc
+                    attempts += 1
+                    if attempts > self.max_retries:
+                        break
+                    delay = min(exc.retry_after_seconds or 0.05, 5.0)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+
+                res_id: str | None = None
+                actual_tok = 0
+                dispatched = False
+                need_refusal_fallback: tuple[FallbackTarget, RawModelResponse] | None = None
+                try:
+                    res_id = self.budget.reserve(
+                        model_id=target.model,
+                        input_tokens=est_in,
+                        max_output_tokens=max_tokens,
+                        tier=service_tier,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                    )
+                    dispatched = True
                     resp = await asyncio.wait_for(
                         self.transport.invoke(
                             provider=target.provider,
@@ -469,44 +663,37 @@ class ResilientSystem1Gateway:
                             "discarded_retry_output_tokens": discarded_out,
                         }
                     )
-                    self.budget.settle(res_id, usage=merged_usage, completed=True)
+                    self.budget.settle(
+                        res_id,
+                        usage=merged_usage,
+                        completed=True,
+                        billed_model_id=resp.model,
+                    )
+                    res_id = None
                     self.breaker.record_success(target_key)
 
-                    # Optional Bidirectional Classifier Fallback on HTTP 200 Refusal
+                    # Optional Bidirectional Classifier Fallback on HTTP 200 Refusal:
+                    # defer recursive invoke until AFTER finally releases rate_limiter semaphore!
                     if (
                         resp.stop_reason in (StopReason.REFUSAL, StopReason.CONTENT_FILTER)
                         and self.refusal_fallback is not None
                         and target != self.refusal_fallback
                     ):
-                        fb = self.refusal_fallback
-                        fb_res = await self.invoke(
-                            provider=fb.provider,
-                            model=fb.model,
-                            system_prompt=system_prompt,
-                            user_prompt=user_prompt,
-                            json_schema=json_schema,
-                            schema_name=schema_name,
-                            strict_schema=strict_schema,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            reasoning_effort=reasoning_effort,
-                            service_tier=service_tier,
-                            provider_options=clean_options_for_fallback(provider_options),
-                            request_logprobs=request_logprobs,
-                            tool_free=tool_free,
-                            tenant_id=tenant_id,
-                            prompt_version=prompt_version,
-                            use_l1_cache=False,
+                        need_refusal_fallback = (self.refusal_fallback, resp)
+                    else:
+                        final_resp = resp.model_copy(update={"usage": merged_usage})
+                        self.prompt_cache.audit_turn(
+                            system_prefix=system_prompt,
+                            usage=merged_usage,
+                            scope_key=f"{tenant_id}:{target_key}",
                         )
-                        return fb_res.model_copy(update={"iterations": resp.iterations + fb_res.iterations})
-
-                    final_resp = resp.model_copy(update={"usage": merged_usage})
-                    self.prompt_cache.audit_turn(system_prefix=system_prompt, usage=merged_usage)
-                    if use_l1_cache and final_resp.stop_reason == StopReason.COMPLETED:
-                        self.l1_cache.set(cache_key, final_resp)
-                    return final_resp
+                        if use_l1_cache and final_resp.stop_reason == StopReason.COMPLETED:
+                            self.l1_cache.set(cache_key, final_resp)
+                        return final_resp
                 except TimeoutError as exc:
-                    self.budget.settle(res_id, usage=NormalizedUsage(), completed=False)
+                    if res_id is not None:
+                        self.budget.settle(res_id, usage=NormalizedUsage(), completed=False)
+                        res_id = None
                     self.breaker.record_failure(target_key)
                     raise TransientInfraError(
                         f"Gateway deadline ({self.timeouts.total_deadline_seconds}s) exceeded for {target_key}",
@@ -514,10 +701,18 @@ class ResilientSystem1Gateway:
                         error_code="GATEWAY_TIMEOUT",
                     ) from exc
                 except TransientInfraError as exc:
-                    # Release reservation ONLY when we know request failed with 429/529 before completion; track discarded tokens!
-                    self.budget.settle(res_id, usage=NormalizedUsage(input_uncached_tokens=0), completed=True)
-                    discarded_in += 0
-                    discarded_out += 0
+                    if res_id is not None:
+                        # Release reservation on pre-completion 429/529; track worst-case input on 502/503 mid-stream
+                        if exc.status_code in (429, 529):
+                            self.budget.release_unused(res_id)
+                        else:
+                            discarded_in += est_in
+                            self.budget.settle(
+                                res_id,
+                                usage=NormalizedUsage(input_uncached_tokens=est_in),
+                                completed=True,
+                            )
+                        res_id = None
                     self.breaker.record_failure(target_key)
                     last_exc = exc
                     attempts += 1
@@ -532,15 +727,59 @@ class ResilientSystem1Gateway:
                     if delay > 0:
                         await asyncio.sleep(delay)
                     continue
-                except (TerminalBusinessError, PolicyDeniedError, ModelRefusalError):
-                    # NEVER retry or fallback on 400/401/403/404/422 or business terminal errors!
-                    self.budget.settle(res_id, usage=NormalizedUsage(), completed=True)
+                except ModelRefusalError:
+                    # Upstream billed input tokens on refusal -> settle est_in instead of $0!
+                    if res_id is not None:
+                        self.budget.settle(
+                            res_id,
+                            usage=NormalizedUsage(input_uncached_tokens=est_in),
+                            completed=True,
+                        )
+                        res_id = None
+                    raise
+                except (TerminalBusinessError, PolicyDeniedError, BudgetExceededError, UnpricedModelError):
+                    if res_id is not None:
+                        self.budget.release_unused(res_id)
+                        res_id = None
+                    raise
+                except BaseException:
+                    # Catch CancelledError / unexpected transport errors post-dispatch -> fail-closed hold!
+                    if res_id is not None:
+                        if dispatched:
+                            self.budget.settle(res_id, usage=NormalizedUsage(), completed=False)
+                        else:
+                            self.budget.release_unused(res_id)
+                        res_id = None
                     raise
                 finally:
                     self.rate_limiter.release_and_reconcile(
                         reserved_tokens=reserved_tok,
                         actual_tokens=actual_tok,
                     )
+
+                if need_refusal_fallback is not None:
+                    fb, orig_resp = need_refusal_fallback
+                    fb_res = await self.invoke(
+                        provider=fb.provider,
+                        model=fb.model,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        json_schema=json_schema,
+                        schema_name=schema_name,
+                        strict_schema=strict_schema,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        reasoning_effort=reasoning_effort,
+                        service_tier=service_tier,
+                        provider_options=clean_options_for_fallback(provider_options),
+                        request_logprobs=request_logprobs,
+                        tool_free=tool_free,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                        prompt_version=prompt_version,
+                        use_l1_cache=False,
+                    )
+                    return fb_res.model_copy(update={"iterations": orig_resp.iterations + fb_res.iterations})
 
         assert last_exc is not None
         raise last_exc

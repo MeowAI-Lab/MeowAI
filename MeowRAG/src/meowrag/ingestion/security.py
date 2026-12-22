@@ -149,40 +149,93 @@ def safe_extract_zip_bytes(
 
 
 _SENSITIVE_PDF_META_RE = re.compile(
-    rb"/(Author|Creator|Producer|Title|Subject|Keywords)\s*\([^)]*\)",
+    rb"/(Author|Creator|Producer|Title|Subject|Keywords)\s*(?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>)",
     re.IGNORECASE,
 )
+_XMP_PACKET_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.IGNORECASE | re.DOTALL)
 
 
 def strip_document_metadata(raw_bytes: bytes, *, filename: str) -> tuple[bytes, dict[str, bool]]:
-    """Strip sensitive author/EXIF/comment metadata BEFORE sending files to external VLM/OCR."""
+    """Strip sensitive author/EXIF/XMP/docProps metadata BEFORE sending files to external VLM/OCR."""
     lower = filename.lower()
     stripped_info = {"stripped": False}
 
     if lower.endswith(".pdf"):
-        cleaned = _SENSITIVE_PDF_META_RE.sub(rb"/\1 ()", raw_bytes)
-        stripped_info["stripped"] = cleaned != raw_bytes
+        cleaned = raw_bytes
+        try:
+            import fitz  # type: ignore[import-not-found]
+
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            try:
+                if doc.metadata or doc.get_xml_metadata():
+                    doc.set_metadata({})
+                    if hasattr(doc, "del_xml_metadata"):
+                        doc.del_xml_metadata()
+                    cleaned = bytes(doc.tobytes())
+                    stripped_info["stripped"] = True
+            finally:
+                doc.close()
+        except Exception:
+            cleaned = _SENSITIVE_PDF_META_RE.sub(rb"/\1 ()", raw_bytes)
+            cleaned = _XMP_PACKET_RE.sub(b"", cleaned)
+            stripped_info["stripped"] = cleaned != raw_bytes
         return cleaned, stripped_info
 
+    if lower.endswith(".docx"):
+        try:
+            buf_in = io.BytesIO(raw_bytes)
+            buf_out = io.BytesIO()
+            removed_any = False
+            with zipfile.ZipFile(buf_in, "r") as zin, zipfile.ZipFile(buf_out, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    norm_name = info.filename.replace("\\", "/").lower()
+                    if norm_name.startswith("docprops/") and norm_name.endswith(".xml"):
+                        removed_any = True
+                        continue
+                    zout.writestr(info, zin.read(info.filename))
+            if removed_any:
+                stripped_info["stripped"] = True
+                return buf_out.getvalue(), stripped_info
+        except zipfile.BadZipFile:
+            pass
+        return raw_bytes, stripped_info
+
     if lower.endswith((".jpg", ".jpeg")) and raw_bytes.startswith(b"\xff\xd8"):
-        # Strip APP1 (EXIF / XMP: 0xFFE1) & COM (0xFFFE) JPEG segments safely
+        # Strip APP1 (EXIF / XMP: 0xFFE1) & COM (0xFFFE) JPEG segments safely, handling 0xFF fill bytes
         out = bytearray(b"\xff\xd8")
         idx = 2
         n = len(raw_bytes)
-        while idx + 4 <= n and raw_bytes[idx] == 0xFF:
-            marker = raw_bytes[idx + 1]
+        while idx < n:
+            if raw_bytes[idx] != 0xFF:
+                out.extend(raw_bytes[idx:])
+                break
+            marker_start = idx
+            while idx < n and raw_bytes[idx] == 0xFF:
+                idx += 1
+            if idx >= n:
+                out.extend(raw_bytes[marker_start:])
+                break
+            marker = raw_bytes[idx]
+            idx += 1
             if marker == 0xDA:  # Start of Scan (image payload)
-                out.extend(raw_bytes[idx:])
+                out.extend(raw_bytes[marker_start:])
                 break
-            seg_len = int.from_bytes(raw_bytes[idx + 2 : idx + 4], "big")
-            if seg_len < 2 or idx + 2 + seg_len > n:
-                out.extend(raw_bytes[idx:])
+            if marker == 0xD9 or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+                out.extend(raw_bytes[marker_start:idx])
+                continue
+            if idx + 2 > n:
+                out.extend(raw_bytes[marker_start:])
                 break
+            seg_len = int.from_bytes(raw_bytes[idx : idx + 2], "big")
+            if seg_len < 2 or idx + seg_len > n:
+                out.extend(raw_bytes[marker_start:])
+                break
+            seg_end = idx + seg_len
             if marker in (0xE1, 0xFE):  # EXIF/XMP or Comment
                 stripped_info["stripped"] = True
             else:
-                out.extend(raw_bytes[idx : idx + 2 + seg_len])
-            idx += 2 + seg_len
+                out.extend(b"\xff" + bytes([marker]) + raw_bytes[idx:seg_end])
+            idx = seg_end
         return bytes(out), stripped_info
 
     if lower.endswith((".md", ".txt")):

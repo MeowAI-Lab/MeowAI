@@ -224,10 +224,19 @@ async def test_w1_03_meowflow_rest_drives_real_stategraph_and_hitl_resume() -> N
         assert d2["pending_interrupt"] is not None
         ticket_id = d2["pending_interrupt"]["ticket_id"]
 
+        # Self-approval / non-approver must be blocked (SoD + RBAC); distinct admin/approver succeeds!
+        r_self = await client.post(
+            f"/v1/runs/{d2['run_id']}/resume",
+            json={"ticket_id": ticket_id, "decision": "approved", "reason": "self"},
+            headers=headers,
+        )
+        assert r_self.status_code == 403
+
+        admin_headers = {"Authorization": "Bearer dev-admin-token"}
         r3 = await client.post(
             f"/v1/runs/{d2['run_id']}/resume",
             json={"ticket_id": ticket_id, "decision": "approved", "reason": "LGTM"},
-            headers=headers,
+            headers=admin_headers,
         )
         assert r3.status_code == 200
         d3 = r3.json()

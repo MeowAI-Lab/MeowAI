@@ -48,6 +48,9 @@ class PageIndexTreeRetriever:
         self._llm_branch_selector = llm_branch_selector
         self._roots: dict[tuple[str, str], TreeNode] = {}
 
+    async def remove_document(self, tenant_id: str, doc_id: str) -> None:
+        self._roots.pop((tenant_id, doc_id), None)
+
     async def index_document(
         self,
         ctx: RequestContext,
@@ -95,6 +98,9 @@ class PageIndexTreeRetriever:
                     )
                     node_index[key] = existing
                     parent.children.append(existing)
+                else:
+                    # Union intermediate section ACL roles across child chunks (leaves enforce their own ACL)
+                    existing.acl_roles = existing.acl_roles | ch.acl_roles
                 parent = existing
 
             leaf = TreeNode(

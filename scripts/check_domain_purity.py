@@ -116,15 +116,24 @@ CHECK_EXTS = {
     ".ts",
     ".tsx",
     ".mjs",
+    ".js",
     ".json",
     ".jsonl",
     ".yaml",
     ".yml",
+    ".toml",
+    ".conf",
+    ".html",
+    ".css",
     ".md",
     ".sql",
     ".sh",
     ".txt",
     ".example",
+}
+CHECK_EXACT_NAMES = {
+    "Dockerfile",
+    "Makefile",
 }
 
 
@@ -141,21 +150,41 @@ _IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.MU
 
 
 def check_single_repo_isolation() -> list[str]:
-    """Ensure no Python template repo directly imports another sibling template (only itself + meowcore)."""
+    """Ensure no Python template repo (src, tests, or pyproject.toml) or MeowCore imports/depends on a sibling."""
     iso_violations: list[str] = []
     all_pkgs = set(SIBLING_PACKAGES.values())
-    for repo_name, own_pkg in SIBLING_PACKAGES.items():
-        src_dir = ROOT / repo_name / "src"
-        if not src_dir.exists():
+    repos_to_check: list[tuple[str, str | None]] = [
+        ("MeowCore", None),
+        *((repo_name, own_pkg) for repo_name, own_pkg in SIBLING_PACKAGES.items()),
+    ]
+    for repo_name, own_pkg in repos_to_check:
+        repo_dir = ROOT / repo_name
+        if not repo_dir.exists():
             continue
-        forbidden_pkgs = all_pkgs - {own_pkg}
-        for py_file in sorted(src_dir.rglob("*.py")):
-            text = py_file.read_text(encoding="utf-8", errors="ignore")
-            for m in _IMPORT_RE.finditer(text):
-                top_mod = m.group(1)
-                if top_mod in forbidden_pkgs:
+        forbidden_pkgs = all_pkgs - ({own_pkg} if own_pkg else set())
+
+        # Check both src/ and tests/ Python files
+        for sub in ("src", "tests"):
+            sub_dir = repo_dir / sub
+            if not sub_dir.exists():
+                continue
+            for py_file in sorted(sub_dir.rglob("*.py")):
+                text = py_file.read_text(encoding="utf-8", errors="ignore")
+                for m in _IMPORT_RE.finditer(text):
+                    top_mod = m.group(1)
+                    if top_mod in forbidden_pkgs:
+                        iso_violations.append(
+                            f"[CROSS_REPO_IMPORT:{top_mod}] {py_file.relative_to(ROOT)} illegally imports sibling '{top_mod}'"
+                        )
+
+        # Check pyproject.toml for illegal sibling package dependencies
+        pyproject = repo_dir / "pyproject.toml"
+        if pyproject.exists():
+            pyp_text = pyproject.read_text(encoding="utf-8", errors="ignore").lower()
+            for pkg in sorted(forbidden_pkgs):
+                if re.search(rf'["\']{re.escape(pkg)}(?:[><=!~\s"\'\[]|$)', pyp_text):
                     iso_violations.append(
-                        f"[CROSS_REPO_IMPORT:{top_mod}] {py_file.relative_to(ROOT)} illegally imports sibling '{top_mod}'"
+                        f"[CROSS_REPO_DEP:{pkg}] {pyproject.relative_to(ROOT)} illegally references sibling '{pkg}'"
                     )
     return iso_violations
 
@@ -186,7 +215,7 @@ def main() -> int:
                 violations.append(f"[FORBIDDEN_DATASET] {p.relative_to(ROOT)}")
 
             # Lexical checks
-            if p.suffix not in CHECK_EXTS and not fn.startswith(".env"):
+            if p.suffix not in CHECK_EXTS and fn not in CHECK_EXACT_NAMES and not fn.startswith(".env"):
                 continue
             text = p.read_text(encoding="utf-8", errors="ignore")
             for idx, line in enumerate(text.splitlines(), 1):

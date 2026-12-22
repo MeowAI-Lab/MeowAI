@@ -11,6 +11,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from meowgate.domain.errors import (
+    BudgetExceededError,
+    ModelRefusalError,
+    PolicyDeniedError,
+    UnpricedModelError,
+)
 from meowgate.domain.models import (
     JudgeCriterionVerdict,
     JudgeVerdict,
@@ -52,7 +58,7 @@ def recompute_host_score(
     total_w = sum(max(0.0, c.weight) for c in criteria)
     if total_w <= 0.0:
         return 0.0, False
-    raw = sum((c.weight if c.passed else 0.0) for c in criteria) / total_w
+    raw = sum((max(0.0, c.weight) if c.passed else 0.0) for c in criteria) / total_w
     # Hard invariant: failing any mandatory blocker criterion caps score <= 0.40 and passed=False!
     blocker_failed = any((c.criterion_id in blocker_ids and not c.passed) for c in criteria)
     if blocker_failed:
@@ -168,8 +174,12 @@ class CalibratedCheapJudge:
     provider: ProviderName = ProviderName.ANTHROPIC
     judge_model: str = "fast-mini"
     stop_hook_block_cap: int = 3
-    stop_blocks_used: int = 0
+    _stop_blocks_by_scope: dict[tuple[str, str], int] = field(default_factory=dict)
     _bg_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    @property
+    def stop_blocks_used(self) -> int:
+        return self._stop_blocks_by_scope.get(("default", "default"), 0)
 
     async def judge(
         self,
@@ -180,6 +190,7 @@ class CalibratedCheapJudge:
         deterministic_checks: Sequence[tuple[str, Callable[[str], bool], float]] = (),
         blocker_ids: frozenset[str] = frozenset(),
         trailing_cache_prefix: str | None = None,
+        tenant_id: str = "default",
     ) -> JudgeVerdict:
         # Path 0: Zero-cost deterministic code assertions ALWAYS run first!
         if deterministic_checks:
@@ -227,6 +238,8 @@ class CalibratedCheapJudge:
                 assert isinstance(res.parsed, _RawJudgeOutput)
                 raw_out = res.parsed
                 path_used = "cache_first"
+            except (BudgetExceededError, PolicyDeniedError, ModelRefusalError, UnpricedModelError):
+                raise
             except Exception:  # noqa: BLE001
                 raw_out = None
 
@@ -273,16 +286,21 @@ class CalibratedCheapJudge:
         rubric: str,
         candidate_output: str,
         trailing_cache_prefix: str | None = None,
+        tenant_id: str = "default",
+        run_id: str = "default",
     ) -> JudgeVerdict:
-        """Stop-hook judge enforcing Goose's `stop_hook_block_cap` to prevent infinite reject loops."""
+        """Stop-hook judge enforcing Goose's `stop_hook_block_cap` scoped per (tenant_id, run_id)."""
         verdict = await self.judge(
             rubric=rubric,
             candidate_output=candidate_output,
             trailing_cache_prefix=trailing_cache_prefix,
+            tenant_id=tenant_id,
         )
         if not verdict.passed:
-            self.stop_blocks_used += 1
-            if self.stop_blocks_used >= self.stop_hook_block_cap:
+            key = (tenant_id, run_id)
+            used = self._stop_blocks_by_scope.get(key, 0) + 1
+            self._stop_blocks_by_scope[key] = used
+            if used >= self.stop_hook_block_cap:
                 return verdict.model_copy(update={"stop_block_cap_reached": True})
         return verdict
 

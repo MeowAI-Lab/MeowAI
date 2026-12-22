@@ -41,8 +41,14 @@ async def test_w2_02_meowflow_sqlite_wal_survives_restart_and_resumes_hitl(tmp_p
         events_before = svc2.get_events_after(principal=principal, run_id=run1.run_id, last_event_id=0)
         assert any(e.event_type == "interrupt_required" for e in events_before)
 
+        approver = Principal(
+            tenant_id="tenant_persist",
+            user_id="approver_bob",
+            roles=("approver",),
+            scopes=("read", "write"),
+        )
         resumed = await svc2.aresume_run(
-            principal=principal,
+            principal=approver,
             run_id=run1.run_id,
             ticket_id=ticket_id,
             decision="approved",

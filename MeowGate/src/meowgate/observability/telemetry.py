@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
@@ -73,14 +74,23 @@ class TailBasedSampler:
 class MeowGateTelemetry:
     """100% metrics aggregation + single-side SERVER cost accounting + W3C traceparent child-span propagation."""
 
-    env: DeterministicEnv = field(default_factory=DeterministicEnv.deterministic)
+    env: DeterministicEnv = field(default_factory=DeterministicEnv.production)
     sampler: TailBasedSampler = field(default_factory=TailBasedSampler)
     content_mode: Literal["metadata_only", "scrubbed"] = "metadata_only"
     allowed_models: frozenset[str] = frozenset(
-        {"system1-fast", "fast-mini", "balanced-sonnet", "frontier-strong", "deterministic", "zero_llm_fts5"}
+        {
+            "system1-fast",
+            "fast-mini",
+            "balanced-sonnet",
+            "frontier-strong",
+            "deterministic",
+            "zero_llm_fts5",
+            "encoder_prototype",
+            "zero_llm_meowwiki_probe",
+        }
     )
-    _buffer: list[GenAISpanRecord] = field(default_factory=list)
-    exported_spans: list[GenAISpanRecord] = field(default_factory=list)
+    _buffer: deque[GenAISpanRecord] = field(default_factory=lambda: deque(maxlen=4096))
+    exported_spans: deque[GenAISpanRecord] = field(default_factory=lambda: deque(maxlen=4096))
     # 100% aggregated metrics (NEVER sampled!)
     total_requests: int = 0
     zero_llm_requests: int = 0
@@ -132,7 +142,7 @@ class MeowGateTelemetry:
         # Single-side cost accounting (SERVER-only): prevents 2x CLIENT+SERVER double billing!
         if span_kind == "SERVER":
             self.total_requests += 1
-            if safe_model in ("deterministic", "zero_llm_fts5"):
+            if safe_model in ("deterministic", "zero_llm_fts5", "encoder_prototype", "zero_llm_meowwiki_probe"):
                 self.zero_llm_requests += 1
             if status == "ERROR":
                 self.error_count += 1

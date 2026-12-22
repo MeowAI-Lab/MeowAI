@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: meowwiki
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: meowwiki
@@ -21,9 +21,39 @@ spec:
           image: meowwiki:0.1.0
           ports:
             - containerPort: 8020
-          readinessProbe:
+          env:
+            - name: MEOWWIKI_ENVIRONMENT
+              value: "production"
+            - name: MEOWWIKI_SQLITE_PATH
+              value: "/data/meowwiki.db"
+            - name: MEOWWIKI_ALLOWED_HOSTS
+              value: "meowwiki,meowwiki-api,meowwiki.default.svc.cluster.local"
+            - name: MEOWWIKI_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowwiki-secrets
+                  key: jwt-secret
+            - name: MEOW_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowwiki-secrets
+                  key: hmac-secret
+            - name: MEOW_METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowwiki-secrets
+                  key: metrics-bearer-token
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          livenessProbe:
             httpGet:
               path: /healthz
+              port: 8020
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
               port: 8020
             periodSeconds: 10
           resources:
@@ -33,3 +63,6 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
+      volumes:
+        - name: data
+          emptyDir: {}

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
+import httpx
+
 from meowhub.billing import (
     AtomicBoundedRateLimiter,
     DrfFairScheduler,
@@ -135,6 +137,46 @@ class MeowHubRuntime:
         self._sessions: dict[str, HostedSessionRecord] = {}
         self._seed_default_org()
 
+    async def _sync_proxy_register(self, binding_id: str, real_secret: str, allowed_host: str, allowed_path_prefix: str) -> None:
+        if not self.settings.egress_proxy_url:
+            return
+        url = f"{self.settings.egress_proxy_url.rstrip('/')}/proxy/bindings"
+        try:
+            async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+                await client.post(
+                    url,
+                    json={
+                        "binding_id": binding_id,
+                        "real_secret": real_secret,
+                        "allowed_host": allowed_host,
+                        "allowed_path_prefix": allowed_path_prefix,
+                    },
+                    headers={"Authorization": f"Bearer {self.settings.proxy_control_token}"},
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_proxy_revoke_bg(self, binding_id: str) -> None:
+        if not self.settings.egress_proxy_url:
+            return
+        import asyncio
+
+        url = f"{self.settings.egress_proxy_url.rstrip('/')}/proxy/bindings/{binding_id}"
+        headers = {"Authorization": f"Bearer {self.settings.proxy_control_token}"}
+
+        async def _do_revoke() -> None:
+            try:
+                async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+                    await client.delete(url, headers=headers)
+            except Exception:  # noqa: BLE001
+                pass
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_do_revoke())
+        except RuntimeError:
+            pass
+
     def _seed_default_org(self) -> None:
         """Seed neutral default org teams, principals, and monthly USD caps for local runtime bootstrap."""
         self.finops.set_team_budget(
@@ -231,19 +273,21 @@ class MeowHubRuntime:
         # 3. Mint per-session Ed25519 bridge keypair (ONLY public key enters sandbox!)
         bridge_kp = create_bridge_auth_keypair(sid)
 
-        # 4. Register zero-credential placeholders on :8041 egress broker
+        # 4. Register zero-credential placeholders on :8041 egress broker (synthetic non-secret-prefix placeholders)
         b_gh = self.broker.register_binding(
             binding_id=f"gh_{sid}",
-            real_secret=f"ghp_RealEnterpriseScopedToken_{sid}",
+            real_secret=f"meow_dev_gh_demo_placeholder_{sid}",
             allowed_host="api.github.com",
-            allowed_path_prefix="/repos/org-default/",
+            allowed_path_prefix=f"/repos/{org_id}/",
         )
         b_llm = self.broker.register_binding(
             binding_id=f"llm_{sid}",
-            real_secret=f"sk-ant-RealEnterpriseUpstreamKey_{sid}",
+            real_secret=f"meow_dev_llm_demo_placeholder_{sid}",
             allowed_host="api.anthropic.com",
             allowed_path_prefix="/v1/",
         )
+        await self._sync_proxy_register(b_gh.binding_id, b_gh.real_secret, b_gh.allowed_host, b_gh.allowed_path_prefix)
+        await self._sync_proxy_register(b_llm.binding_id, b_llm.real_secret, b_llm.allowed_host, b_llm.allowed_path_prefix)
         self.dlp.register_secret(b_gh.real_secret)
         self.dlp.register_secret(b_llm.real_secret)
         placeholders = {
@@ -252,7 +296,7 @@ class MeowHubRuntime:
         }
 
         # 5. Provision zero-credential sandbox & narrow to `.restricted()` for harness!
-        proxy_url = f"http://{self.settings.egress_proxy_host}:{self.settings.egress_proxy_port}"
+        proxy_url = self.settings.egress_proxy_url or f"http://{self.settings.egress_proxy_host}:{self.settings.egress_proxy_port}"
         sbx, sbx_env = create_local_isolated_sandbox(
             session_id=sid,
             egress_proxy_url=proxy_url,
@@ -277,6 +321,10 @@ class MeowHubRuntime:
             )
         except Exception:
             self.reaper.kill_for_session(sid)
+            self.broker.revoke_binding(b_gh.binding_id)
+            self.broker.revoke_binding(b_llm.binding_id)
+            self._sync_proxy_revoke_bg(b_gh.binding_id)
+            self._sync_proxy_revoke_bg(b_llm.binding_id)
             self.drf.release_sandbox(tenant_key, vcpus=2.0, ram_gb=4.0)
             raise
 
@@ -318,6 +366,9 @@ class MeowHubRuntime:
             trace_snapshot=trace_snap,
             binding_ids=[b_gh.binding_id, b_llm.binding_id],
         )
+        if len(self._sessions) >= 5_000:
+            oldest_sid = next(iter(self._sessions))
+            self._sessions.pop(oldest_sid, None)
         self._sessions[sid] = rec
         return rec
 
@@ -329,6 +380,8 @@ class MeowHubRuntime:
         trigger_prod_release_approval: bool = False,
     ) -> dict[str, Any]:
         rec = self._require_session(session_id)
+        if rec.status in ("killed", "closed"):
+            raise PermissionError(f"SESSION_TERMINAL_STATE:{rec.status}")
         if not self.kill_switch.state.allow_any_execution():
             raise RuntimeError("KILL_SWITCH_GLOBAL_ACTIVE")
 
@@ -340,27 +393,34 @@ class MeowHubRuntime:
         )
         effective_model = downgrade_model if (soft_warn and downgrade_model) else rec.attribution.model_id
 
-        # 2. Route via UnifiedModelRouter (Prompt Cache key + ZDR/geo)
-        routed = self.router.prepare_request(
-            org_id=rec.attribution.org_id,
-            target_provider="anthropic" if "claude" in effective_model else "openai",
-            model_id=effective_model,
-            system_prefix="MeowHub-Enterprise-System-Prefix",
-            frozen_tools=["read", "write", "edit", "bash", "grep", "glob"],
-        )
+        try:
+            # 2. Route via UnifiedModelRouter (Prompt Cache key + ZDR/geo)
+            routed = self.router.prepare_request(
+                org_id=rec.attribution.org_id,
+                target_provider="anthropic" if "claude" in effective_model else "openai",
+                model_id=effective_model,
+                system_prefix="MeowHub-Enterprise-System-Prefix",
+                frozen_tools=["read", "write", "edit", "bash", "grep", "glob"],
+            )
 
-        # 3. Query shared enterprise knowledge via MCP gateway (pre-filtered by org ACL)
-        kb_hits = self.mcp_gateway.query_enterprise_knowledge(
-            tenant_id=rec.attribution.org_id, question=prompt
-        )
+            # 3. Query shared enterprise knowledge via MCP gateway (pre-filtered by org ACL)
+            kb_hits = self.mcp_gateway.query_enterprise_knowledge(
+                tenant_id=rec.attribution.org_id, question=prompt
+            )
 
-        # 4. Run HarnessV1 turn
-        adapter = ADAPTER_REGISTRY[rec.harness_kind]
-        frames = await adapter.do_prompt_turn(rec.handle, prompt=prompt)
+            # 4. Run HarnessV1 turn
+            adapter = ADAPTER_REGISTRY[rec.harness_kind]
+            frames = await adapter.do_prompt_turn(rec.handle, prompt=prompt)
+        except Exception:
+            self.finops.lock_reservation_fail_closed(reservation.reservation_id)
+            raise
 
         # 5. Evaluate OPA & create cryptographic HITL ticket if prod release / approval needed
         pending_ticket_dict: dict[str, Any] | None = None
         if trigger_prod_release_approval or "发布" in prompt or "prod" in prompt.lower():
+            if not self.kill_switch.state.allow_high_risk_writes():
+                self.finops.lock_reservation_fail_closed(reservation.reservation_id)
+                raise PermissionError("KILL_SWITCH_HIGH_RISK_WRITES_DISABLED")
             opa_res = self.opa.evaluate_tool_call(
                 response_turn_id=f"turn_{rec.handle._seq}",
                 tool_name="deploy_prod_release",
@@ -375,25 +435,33 @@ class MeowHubRuntime:
                     args={"release": "service-v1.0.0", "target": "prod-cluster"},
                 )
                 rec.status = "awaiting_approval"
+                # NEVER broadcast raw `hmac_signature` in SSE or requester response!
                 rec.handle.emit(
                     "tool_approval_request",
                     {
                         "ticket_id": ticket.ticket_id,
+                        "tool_call_id": ticket.tool_call_id,
                         "tool_name": ticket.tool_name,
+                        "input_digest": ticket.input_digest,
                         "plan_hash": ticket.plan_hash,
                         "action_digest": ticket.action_digest,
-                        "hmac_signature": ticket.hmac_signature,
+                        "assignment_version": ticket.assignment_version,
                         "args": ticket.args,
                     },
                 )
                 pending_ticket_dict = {
                     "ticket_id": ticket.ticket_id,
+                    "tool_call_id": ticket.tool_call_id,
                     "tool_name": ticket.tool_name,
+                    "input_digest": ticket.input_digest,
                     "plan_hash": ticket.plan_hash,
                     "action_digest": ticket.action_digest,
-                    "hmac_signature": ticket.hmac_signature,
+                    "assignment_version": ticket.assignment_version,
                     "args": ticket.args,
                 }
+        if pending_ticket_dict is None:
+            # Emit turn completion so MeowConsole SSE never errors STREAM_INTERRUPTED_PREMATURELY!
+            rec.handle.emit("durable", {"event": "run_completed", "reason": "turn_completed"})
 
         # 6. Phase-2 Commit exact Fraction USD usage (SERVER span + reasoning <= output) + Sandbox TCO
         actual_llm = self.finops.commit_llm_usage(
@@ -444,17 +512,29 @@ class MeowHubRuntime:
         decision: str,
         hmac_signature: str,
         presented_args: dict[str, Any] | None = None,
+        approver_id: str | None = None,
     ) -> dict[str, Any]:
         rec = self._require_session(session_id)
+        if rec.status in ("killed", "closed"):
+            return {"ok": False, "code": f"SESSION_TERMINAL_STATE:{rec.status}"}
+        if rec.status != "awaiting_approval":
+            return {"ok": False, "code": f"SESSION_NOT_AWAITING_APPROVAL:{rec.status}"}
+        if not self.kill_switch.state.allow_any_execution():
+            return {"ok": False, "code": "KILL_SWITCH_GLOBAL_ACTIVE"}
+        if decision == "approved" and not self.kill_switch.state.allow_high_risk_writes():
+            return {"ok": False, "code": "KILL_SWITCH_HIGH_RISK_WRITES_DISABLED"}
+        if approver_id is not None and approver_id == rec.principal_id:
+            return {"ok": False, "code": "SOD_SELF_APPROVAL_DENIED"}
         ok, code, ticket = self.hitl.claim_and_settle_approval(
             ticket_id=ticket_id,
             decision=decision,
             hmac_signature=hmac_signature,
             presented_args=presented_args,
+            expected_session_id=session_id,
         )
         self.audit.append_policy_mutation(
             org_id=rec.attribution.org_id,
-            principal_id=rec.principal_id,
+            principal_id=approver_id or rec.principal_id,
             action="sessions:approve",
             outcome="allow" if ok else "deny",
             detail=f"ticket={ticket_id} code={code}",
@@ -472,6 +552,7 @@ class MeowHubRuntime:
                 "agent_receipt_hash": ticket.agent_receipt.receipt_hash if ticket.agent_receipt else None,
             },
         )
+        rec.handle.emit("durable", {"event": "run_completed", "reason": f"approval_{decision}"})
         return {
             "ok": True,
             "code": code,
@@ -483,25 +564,32 @@ class MeowHubRuntime:
 
     def scim_offboard_user(self, principal_id: str) -> dict[str, object]:
         """Instant SCIM 2.0 offboarding: tombstone + cascade revoke keys/bindings + kill sandboxes."""
+        principal_rec = self.identity._principals.get(principal_id)
+        target_org = principal_rec.org_id if principal_rec is not None else "org-default"
 
         def _kill_sandboxes(pid: str) -> list[str]:
             killed: list[str] = []
             for rec in self._sessions.values():
-                if rec.principal_id == pid and rec.status != "killed":
+                if rec.principal_id == pid and rec.status not in ("killed", "closed"):
                     killed.extend(self.reaper.kill_for_session(rec.session_id))
                     for bid in rec.binding_ids:
                         self.broker.revoke_binding(bid)
+                        self._sync_proxy_revoke_bg(bid)
                     rec.status = "killed"
                     self.drf.release_sandbox(f"{rec.attribution.org_id}/{rec.attribution.team_id}")
             return killed
 
+        def _revoke_both(bid: str) -> None:
+            self.broker.revoke_binding(bid)
+            self._sync_proxy_revoke_bg(bid)
+
         res = self.identity.scim_offboard_user_instant_kill(
             principal_id,
-            on_revoke_vault_binding=self.broker.revoke_binding,
+            on_revoke_vault_binding=_revoke_both,
             on_kill_user_sandboxes=_kill_sandboxes,
         )
         self.audit.append_policy_mutation(
-            org_id="org-default",
+            org_id=target_org,
             principal_id="scim-idp",
             action="scim:offboard_instant_kill",
             outcome="executed",
@@ -511,9 +599,12 @@ class MeowHubRuntime:
 
     def close_session(self, session_id: str) -> SessionSummary:
         rec = self._require_session(session_id)
+        if rec.status in ("closed", "killed"):
+            return self.summarize_session(session_id)
         self.reaper.kill_for_session(session_id)
         for bid in rec.binding_ids:
             self.broker.revoke_binding(bid)
+            self._sync_proxy_revoke_bg(bid)
         self.drf.release_sandbox(f"{rec.attribution.org_id}/{rec.attribution.team_id}")
         rec.status = "closed"
         rec.handle.emit("durable", {"event": "run_completed", "reason": "closed"})

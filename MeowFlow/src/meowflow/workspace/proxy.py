@@ -186,6 +186,10 @@ class ZeroCredentialEgressProxy:
         self._active_tunnels: dict[str, ReversedTunnelSession] = {}
 
     def open_tunnel(self, job_id: str, *, uds_dir: str = "/tmp/meowflow_uds") -> ReversedTunnelSession:
+        import re as _re
+
+        if not isinstance(job_id, str) or not _re.match(r"^[A-Za-z0-9._-]{1,128}$", job_id) or ".." in job_id:
+            raise PolicyDeniedError(f"Invalid job_id '{job_id}' for tunnel.", rule_id="TUNNEL_INVALID_JOB_ID")
         session = ReversedTunnelSession(
             job_id=job_id,
             uds_path=f"{uds_dir}/{job_id}/proxy.sock",
@@ -212,8 +216,20 @@ class ZeroCredentialEgressProxy:
                 rule_id="TUNNEL_AUTH_DENY",
             )
         pinned = self.ssrf_guard.validate_and_pin(url)
-        merged = dict(caller_headers or {})
         injected = self._host_credentials.get(pinned.host)
+        if injected and pinned.scheme.lower() != "https":
+            raise PolicyDeniedError(
+                "Refusing to inject host credentials over plaintext non-HTTPS URL.",
+                rule_id="CREDENTIAL_PLAINTEXT_DENY",
+            )
+        # Deduplicate caller headers case-insensitively and let injected credentials overwrite!
+        injected_lower = {k.lower() for k in (injected or {})}
+        merged: dict[str, str] = {}
+        for k, v in (caller_headers or {}).items():
+            kl = k.lower()
+            if kl in injected_lower or kl in ("authorization", "host"):
+                continue
+            merged[k] = v
         if injected:
             merged.update(injected)
         return pinned, merged
@@ -228,6 +244,23 @@ class SafeArchiveGuard:
     max_expansion_ratio: float = 50.0
     _seen_links: set[str] = field(default_factory=set)
 
+    @staticmethod
+    def _validate_member_path(name: str, *, rule_prefix: str) -> None:
+        from meowflow.harness.capabilities.policy_and_authz import is_protected_path
+
+        norm = name.replace("\\", "/")
+        if norm.startswith("/") or ".." in norm.split("/"):
+            label = "Zip-Slip" if rule_prefix == "ZIP_SLIP" else rule_prefix
+            raise PolicyDeniedError(
+                f"{label} path traversal blocked: '{name}'",
+                rule_id=f"{rule_prefix}_TRAVERSAL_DENY",
+            )
+        if is_protected_path(norm):
+            raise PolicyDeniedError(
+                f"{rule_prefix} protected path blocked: '{name}'",
+                rule_id=f"{rule_prefix}_PROTECTED_PATH_DENY",
+            )
+
     def validate_zip_bytes(self, raw_zip: bytes) -> list[str]:
         compressed_size = max(1, len(raw_zip))
         total_uncompressed = 0
@@ -240,11 +273,7 @@ class SafeArchiveGuard:
                     rule_id="ZIP_ENTRY_CAP",
                 )
             for info in infos:
-                if info.filename.startswith("/") or ".." in info.filename.split("/"):
-                    raise PolicyDeniedError(
-                        f"Zip-Slip traversal blocked: '{info.filename}'",
-                        rule_id="ZIP_SLIP_DENY",
-                    )
+                self._validate_member_path(info.filename, rule_prefix="ZIP_SLIP")
                 # Detect POSIX symlink bit (0o120000) stored in external_attr
                 mode = info.external_attr >> 16
                 if (mode & 0o170000) == 0o120000:
@@ -252,46 +281,58 @@ class SafeArchiveGuard:
                         f"ZIP symlink blocked: '{info.filename}'",
                         rule_id="ZIP_SYMLINK_DENY",
                     )
-                total_uncompressed += info.file_size
-                if total_uncompressed > self.max_uncompressed_bytes:
-                    raise PolicyDeniedError(
-                        "ZIP uncompressed byte limit exceeded (Zip Bomb blocked).",
-                        rule_id="ZIP_BOMB_BYTES",
-                    )
-                if (total_uncompressed / compressed_size) > self.max_expansion_ratio:
-                    raise PolicyDeniedError(
-                        "ZIP expansion ratio exceeded (Zip Bomb blocked).",
-                        rule_id="ZIP_BOMB_RATIO",
-                    )
+                # Stream-read actual decompressed bytes instead of trusting spoofable header file_size!
+                with zf.open(info, "r") as member_fp:
+                    while True:
+                        chunk = member_fp.read(65_536)
+                        if not chunk:
+                            break
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > self.max_uncompressed_bytes:
+                            raise PolicyDeniedError(
+                                "ZIP uncompressed byte limit exceeded (Zip Bomb blocked).",
+                                rule_id="ZIP_BOMB_BYTES",
+                            )
+                        if (total_uncompressed / compressed_size) > self.max_expansion_ratio:
+                            raise PolicyDeniedError(
+                                "ZIP expansion ratio exceeded (Zip Bomb blocked).",
+                                rule_id="ZIP_BOMB_RATIO",
+                            )
                 names.append(info.filename)
         return names
 
     def validate_tar_bytes(self, raw_tar: bytes) -> list[str]:
+        compressed_size = max(1, len(raw_tar))
         total_bytes = 0
         names: list[str] = []
         with tarfile.open(fileobj=BytesIO(raw_tar), mode="r:*") as tf:
-            members = tf.getmembers()
-            if len(members) > self.max_entries:
-                raise PolicyDeniedError(
-                    f"TAR entry count {len(members)} exceeds max_entries={self.max_entries}",
-                    rule_id="TAR_ENTRY_CAP",
-                )
-            for m in members:
-                if m.name.startswith("/") or ".." in m.name.split("/"):
+            for m in tf:
+                if len(names) + 1 > self.max_entries:
                     raise PolicyDeniedError(
-                        f"TAR path traversal blocked: '{m.name}'",
-                        rule_id="TAR_TRAVERSAL_DENY",
+                        f"TAR entry count exceeds max_entries={self.max_entries}",
+                        rule_id="TAR_ENTRY_CAP",
                     )
+                self._validate_member_path(m.name, rule_prefix="TAR")
                 if m.issym() or m.islnk():
                     raise PolicyDeniedError(
                         f"TAR symlink/hardlink credential smuggling blocked: '{m.name}'",
                         rule_id="TAR_LINK_SMUGGLE_DENY",
                     )
-                total_bytes += m.size
+                if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                    raise PolicyDeniedError(
+                        f"TAR device/FIFO special file blocked: '{m.name}'",
+                        rule_id="TAR_SPECIAL_FILE_DENY",
+                    )
+                total_bytes += max(0, m.size)
                 if total_bytes > self.max_uncompressed_bytes:
                     raise PolicyDeniedError(
                         "TAR uncompressed byte cap exceeded.",
                         rule_id="TAR_BOMB_BYTES",
+                    )
+                if (total_bytes / compressed_size) > self.max_expansion_ratio:
+                    raise PolicyDeniedError(
+                        "TAR expansion ratio exceeded (Tar Bomb blocked).",
+                        rule_id="TAR_BOMB_RATIO",
                     )
                 names.append(m.name)
         return names

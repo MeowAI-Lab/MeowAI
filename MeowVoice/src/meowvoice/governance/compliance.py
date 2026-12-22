@@ -141,6 +141,7 @@ def build_ai_transparency_metadata(
     session_id: str,
     disclosure_enabled: bool = True,
     watermark_enabled: bool = True,
+    watermark_label: str = "AI生成语音/MeowVoice",
     inference_geo: str = "cn-shanghai",
     zero_data_retention: bool = True,
 ) -> dict[str, object]:
@@ -148,7 +149,7 @@ def build_ai_transparency_metadata(
     return {
         "session_id": session_id,
         "eu_ai_act_ai_voice_disclosed": disclosure_enabled,
-        "explicit_watermark_label": "AI生成语音/MeowVoice" if watermark_enabled else None,
+        "explicit_watermark_label": watermark_label if watermark_enabled else None,
         "implicit_watermark_payload": (
             hashlib.sha256(f"meowvoice-wm:{session_id}".encode()).hexdigest()[:16]
             if watermark_enabled

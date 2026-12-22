@@ -26,6 +26,15 @@ interface SafeMarkdownProps {
   readonly onSelectWikilink?: (slug: string) => void;
 }
 
+function isHttpsImageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function ExternalImageGuard({
   alt,
   src,
@@ -38,8 +47,9 @@ function ExternalImageGuard({
   readonly reason: string;
 }) {
   const [consented, setConsented] = useState(false);
+  const canConsent = isHttpsImageUrl(src);
 
-  if (consented) {
+  if (consented && canConsent) {
     return (
       <span className="my-2 inline-flex flex-col gap-1 rounded-lg border border-amber-500/40 bg-amber-950/30 p-2 text-xs">
         <span className="text-amber-300">已由用户手动放行外链图片 ({host})</span>
@@ -59,13 +69,15 @@ function ExternalImageGuard({
         <strong>外链图片已拦截（防数据外泄）</strong> · Host: <code>{host}</code>
       </span>
       <span className="text-rose-300/80">({reason})</span>
-      <button
-        type="button"
-        onClick={() => setConsented(true)}
-        className="rounded border border-rose-400/50 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-900/50"
-      >
-        信任并加载
-      </button>
+      {canConsent && (
+        <button
+          type="button"
+          onClick={() => setConsented(true)}
+          className="rounded border border-rose-400/50 px-2 py-0.5 text-[11px] font-medium text-rose-100 hover:bg-rose-900/50"
+        >
+          信任并加载
+        </button>
+      )}
     </span>
   );
 }

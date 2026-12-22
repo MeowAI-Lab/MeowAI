@@ -65,6 +65,8 @@ class SkillCatalog:
         if not self._root.exists():
             return []
         for md in sorted(self._root.glob("*/SKILL.md")):
+            if md.is_symlink() or md.parent.is_symlink():
+                continue
             meta, body = _parse_safe_frontmatter(md.read_text(encoding="utf-8"))
             name = str(meta.get("name") or md.parent.name)
             desc = str(meta.get("description") or "").strip()
@@ -109,6 +111,8 @@ class RulesMatcher:
         if not self._root.exists():
             return 0
         for md in sorted(self._root.glob("*.md")):
+            if md.is_symlink():
+                continue
             meta, body = _parse_safe_frontmatter(md.read_text(encoding="utf-8"))
             globs = tuple(str(p) for p in (meta.get("paths") or ["*"]))
             self._rules.append((md.stem, globs, body))
@@ -213,10 +217,13 @@ class ModelContextHandleRegistry:
         self._by_id[item.evidence_id] = h
         return h
 
-    def resolve(self, handle: str) -> EvidenceItem:
+    def resolve(self, handle: str, *, tenant_id: str | None = None) -> EvidenceItem:
         if handle not in self._by_handle:
             raise PolicyDeniedError(f"Unknown handle '{handle}'", rule_id="UNKNOWN_HANDLE")
-        return self._by_handle[handle]
+        item = self._by_handle[handle]
+        if tenant_id is not None and item.tenant_id != tenant_id:
+            raise PolicyDeniedError("Cross-tenant evidence handle access denied.", rule_id="HANDLE_TENANT_DENY")
+        return item
 
     def verify_citations(self, text: str, *, required_quotes: Sequence[str] = ()) -> tuple[str, list[str]]:
         violations: list[str] = []
@@ -396,6 +403,8 @@ class DualTimelineMemoryStore:
             if (old.tenant_id, old.user_id) != scope:
                 raise TerminalBusinessError("Cross-tenant memory write denied.", error_code="MEMORY_IDOR")
             if old.human_locked and not by_human:
+                if len(self.conflicts) >= 1000:
+                    del self.conflicts[: len(self.conflicts) - 999]
                 self.conflicts.append(f"human_locked:{memory_id}")
                 return old
             if not by_human and len(old.content) > 20 and len(content) < int(len(old.content) * 0.70):

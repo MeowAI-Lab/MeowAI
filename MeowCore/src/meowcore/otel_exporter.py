@@ -155,7 +155,7 @@ class OtlpHttpSpanExporter:
             transport=self._transport,
         ) as client:
             resp = await client.post(url, headers=req_headers, json=payload)
-        if resp.status_code >= 400:
+        if not (200 <= resp.status_code < 300):
             raise RuntimeError(f"OTLP_EXPORT_FAILED: HTTP {resp.status_code} ({resp.text[:200]})")
         return {"exported": len(spans), "status_code": resp.status_code, "endpoint": url}
 

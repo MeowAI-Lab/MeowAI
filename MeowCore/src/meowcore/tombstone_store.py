@@ -57,8 +57,9 @@ class SqliteTombstoneRecordStore:
         self._path_str = path_str
         if path_str != ":memory:":
             Path(path_str).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path_str, check_same_thread=False)
+        self._conn = sqlite3.connect(path_str, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
         if path_str != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.executescript(
@@ -116,60 +117,79 @@ class SqliteTombstoneRecordStore:
 
     def put_record(self, row: StoredRecordRow) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO scoped_records (
-                    record_id, tenant_id, owner_id, kind, content, content_hash,
-                    valid_at_iso, invalid_at_iso, observed_at_iso, human_locked,
-                    confidence, epoch_id, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(record_id) DO UPDATE SET
-                    tenant_id = excluded.tenant_id,
-                    owner_id = excluded.owner_id,
-                    kind = excluded.kind,
-                    content = excluded.content,
-                    content_hash = excluded.content_hash,
-                    valid_at_iso = excluded.valid_at_iso,
-                    invalid_at_iso = excluded.invalid_at_iso,
-                    observed_at_iso = excluded.observed_at_iso,
-                    human_locked = excluded.human_locked,
-                    confidence = excluded.confidence,
-                    epoch_id = excluded.epoch_id,
-                    metadata_json = excluded.metadata_json
-                """,
-                (
-                    row.record_id,
-                    row.tenant_id,
-                    row.owner_id,
-                    row.kind,
-                    row.content,
-                    row.content_hash,
-                    row.valid_at_iso,
-                    row.invalid_at_iso,
-                    row.observed_at_iso,
-                    1 if row.human_locked else 0,
-                    row.confidence,
-                    row.epoch_id,
-                    json.dumps(row.metadata, ensure_ascii=False),
-                ),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT tenant_id, owner_id FROM scoped_records WHERE record_id = ?",
+                    (row.record_id,),
+                ).fetchone()
+                if existing is not None and (
+                    str(existing["tenant_id"]) != row.tenant_id or str(existing["owner_id"]) != row.owner_id
+                ):
+                    raise PermissionError(
+                        f"CROSS_TENANT_RECORD_OVERWRITE_FORBIDDEN:{row.record_id}"
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO scoped_records (
+                        record_id, tenant_id, owner_id, kind, content, content_hash,
+                        valid_at_iso, invalid_at_iso, observed_at_iso, human_locked,
+                        confidence, epoch_id, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(record_id) DO UPDATE SET
+                        kind = excluded.kind,
+                        content = excluded.content,
+                        content_hash = excluded.content_hash,
+                        valid_at_iso = excluded.valid_at_iso,
+                        invalid_at_iso = excluded.invalid_at_iso,
+                        observed_at_iso = excluded.observed_at_iso,
+                        human_locked = excluded.human_locked,
+                        confidence = excluded.confidence,
+                        epoch_id = excluded.epoch_id,
+                        metadata_json = excluded.metadata_json
+                    """,
+                    (
+                        row.record_id,
+                        row.tenant_id,
+                        row.owner_id,
+                        row.kind,
+                        row.content,
+                        row.content_hash,
+                        row.valid_at_iso,
+                        row.invalid_at_iso,
+                        row.observed_at_iso,
+                        1 if row.human_locked else 0,
+                        row.confidence,
+                        row.epoch_id,
+                        json.dumps(row.metadata, ensure_ascii=False),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def delete_and_tombstone(self, *, tenant_id: str, owner_id: str, record_id: str) -> bool:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT tenant_id, owner_id, content_hash FROM scoped_records WHERE record_id = ?",
-                (record_id,),
-            ).fetchone()
-            if row is None or str(row["tenant_id"]) != tenant_id or str(row["owner_id"]) != owner_id:
-                return False
-            self._conn.execute(
-                "INSERT OR IGNORE INTO record_tombstones (tenant_id, owner_id, content_hash) VALUES (?, ?, ?)",
-                (tenant_id, owner_id, str(row["content_hash"])),
-            )
-            self._conn.execute("DELETE FROM scoped_records WHERE record_id = ?", (record_id,))
-            self._conn.commit()
-            return True
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT tenant_id, owner_id, content_hash FROM scoped_records WHERE record_id = ?",
+                    (record_id,),
+                ).fetchone()
+                if row is None or str(row["tenant_id"]) != tenant_id or str(row["owner_id"]) != owner_id:
+                    self._conn.execute("COMMIT")
+                    return False
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO record_tombstones (tenant_id, owner_id, content_hash) VALUES (?, ?, ?)",
+                    (tenant_id, owner_id, str(row["content_hash"])),
+                )
+                self._conn.execute("DELETE FROM scoped_records WHERE record_id = ?", (record_id,))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def is_tombstoned(self, *, tenant_id: str, owner_id: str, content_hash: str) -> bool:
         with self._lock:
@@ -190,12 +210,17 @@ class SqliteTombstoneRecordStore:
     def mark_dedup_once(self, *, namespace: str, marker_id: str) -> bool:
         """Atomically record a dedup marker; returns True if newly inserted, False if already seen."""
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT OR IGNORE INTO dedup_markers (namespace, marker_id) VALUES (?, ?)",
-                (namespace, marker_id),
-            )
-            self._conn.commit()
-            return bool(cur.rowcount)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO dedup_markers (namespace, marker_id) VALUES (?, ?)",
+                    (namespace, marker_id),
+                )
+                self._conn.execute("COMMIT")
+                return bool(cur.rowcount)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def has_dedup_marker(self, *, namespace: str, marker_id: str) -> bool:
         with self._lock:

@@ -1,8 +1,9 @@
 /**
- * Singleton Stateless-Ready BFF ConsoleRuntime (Pure Zero-Example Template).
+ * Singleton Stateless-Ready BFF ConsoleRuntime (Pure Zero-Example Template, Tenant-Isolated).
  *
  * Starts with clean empty state (0 pre-seeded sessions, tickets, conflicts, memories, or wiki pages).
- * All runtime state is populated exclusively by live user sessions and connected sibling backends.
+ * Every runtime store (runs, event metadata, sessions, approvals, receipts, conflicts, memories,
+ * spill blobs, MCP Apps, wiki snapshots, spend caps & quotas) is strictly isolated by `tenantId`.
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -21,18 +22,20 @@ import {
   PinnedKeyRegistry,
   type OpsControlSnapshot,
 } from "@/server/crypto/receipts";
-import { DurableEventLog } from "@/server/streaming/event-log";
+import { DurableEventLog, type RunOwnershipMetadata } from "@/server/streaming/event-log";
 import { TelemetryRecorder } from "@/server/telemetry/otel";
 
 interface ActiveRunEntry {
   readonly runId: string;
   readonly sessionId: string;
   readonly tenantId: string;
+  readonly ownerId: string;
   readonly backend: BackendKind;
   readonly controller: AbortController;
   revision: number;
   readonly steerQueue: string[];
   remoteRunId?: string;
+  lastRemoteEventId?: string;
 }
 
 interface StoredSession extends SessionSummary {
@@ -45,7 +48,29 @@ export interface RegisteredMcpApp {
   readonly html: string;
   readonly sha256Fingerprint: string;
   readonly allowedTools: string[];
+  readonly tenantId: string;
+  readonly ownerId: string;
 }
+
+interface TenantScopedConflict {
+  readonly tenantId: string;
+  readonly ownerId: string;
+  readonly record: ConflictRecord;
+}
+
+interface TenantScopedMemory {
+  readonly tenantId: string;
+  readonly ownerId: string;
+  readonly item: MemoryItem;
+}
+
+interface TenantScopedSpillBlob {
+  readonly tenantId: string;
+  readonly ownerId: string;
+  readonly content: string;
+}
+
+const DEFAULT_SPEND_CAP_MICRO_USD = 5_000_000n; // $5.00 default cap per tenant
 
 const EMPTY_WIKI_WORKBENCH: WikiWorkbenchSnapshot = {
   lintHealthScore: 100,
@@ -64,6 +89,10 @@ const EMPTY_WIKI_WORKBENCH: WikiWorkbenchSnapshot = {
   },
 };
 
+function tenantKey(tenantId: string, id: string): string {
+  return `${tenantId}\u0000${id}`;
+}
+
 export class ConsoleRuntime {
   public readonly eventLog: DurableEventLog;
   public readonly approvals: ApprovalControlPlane;
@@ -71,11 +100,11 @@ export class ConsoleRuntime {
 
   private readonly sessions = new Map<string, StoredSession>();
   private readonly activeRuns = new Map<string, ActiveRunEntry>();
-  private readonly conflicts = new Map<string, ConflictRecord>();
-  private readonly memories = new Map<string, MemoryItem>();
-  private readonly spillBlobs = new Map<string, string>();
+  private readonly conflicts = new Map<string, TenantScopedConflict>();
+  private readonly memories = new Map<string, TenantScopedMemory>();
+  private readonly spillBlobs = new Map<string, TenantScopedSpillBlob>();
   private readonly mcpApps = new Map<string, RegisteredMcpApp>();
-  private wikiWorkbench: WikiWorkbenchSnapshot = EMPTY_WIKI_WORKBENCH;
+  private readonly wikiWorkbenches = new Map<string, WikiWorkbenchSnapshot>();
 
   // 3-Level Ops Emergency Switches
   private killSwitchLevel: KillSwitchLevel = "normal";
@@ -83,32 +112,34 @@ export class ConsoleRuntime {
   private readonly sheddedTools = new Set<string>();
   private activePolicyVersion = "policy-2026.12-v1";
 
-  // Managed Live Spend Cap & Tenant Quota (BigInt micro-USD)
-  private spendCapMicroUsd = 5_000_000n; // $5.00 default cap
-  private quotaHardExceeded = false;
+  // Tenant-Scoped Live Spend Caps & Hard Quotas (BigInt micro-USD)
+  private readonly spendCapByTenant = new Map<string, bigint>();
+  private readonly quotaHardExceededByTenant = new Map<string, boolean>();
 
   constructor(sqlitePath = ":memory:") {
     this.eventLog = new DurableEventLog(sqlitePath);
     this.approvals = new ApprovalControlPlane(
       PinnedKeyRegistry.createDefaultDevRegistry(),
-      getHmacSecret(),
+      () => getHmacSecret(),
     );
     this.telemetry = new TelemetryRecorder();
   }
 
-  // --- Ops 3-Level Emergency Switches & Quota ---
-  getOpsSnapshot(): OpsControlSnapshot & {
+  // --- Ops 3-Level Emergency Switches & Tenant-Scoped Quota ---
+  getOpsSnapshot(tenantId = "tenant_default"): OpsControlSnapshot & {
     readonly killSwitchReason: string;
     readonly spendCapMicroUsd: string;
     readonly quotaHardExceeded: boolean;
   } {
+    const cap = this.spendCapByTenant.get(tenantId) ?? DEFAULT_SPEND_CAP_MICRO_USD;
+    const quotaExceeded = this.quotaHardExceededByTenant.get(tenantId) ?? false;
     return {
       killSwitchLevel: this.killSwitchLevel,
       killSwitchReason: this.killSwitchReason,
       sheddedTools: new Set(this.sheddedTools),
       activePolicyVersion: this.activePolicyVersion,
-      spendCapMicroUsd: this.spendCapMicroUsd.toString(),
-      quotaHardExceeded: this.quotaHardExceeded,
+      spendCapMicroUsd: cap.toString(),
+      quotaHardExceeded: quotaExceeded,
     };
   }
 
@@ -131,34 +162,78 @@ export class ConsoleRuntime {
     }
   }
 
-  setQuotaHardExceeded(exceeded: boolean): void {
-    this.quotaHardExceeded = exceeded;
+  setQuotaHardExceeded(exceeded: boolean, tenantId?: string): void {
+    if (tenantId) {
+      this.quotaHardExceededByTenant.set(tenantId, exceeded);
+      return;
+    }
+    if (!exceeded) {
+      this.quotaHardExceededByTenant.clear();
+    } else {
+      this.quotaHardExceededByTenant.set("tenant_default", true);
+    }
   }
 
   updateSpendCap(tenantId: string, newCapMicroUsd: bigint) {
     const spent = this.telemetry.getTotalServerCostMicroUsd(tenantId);
     const check = validateSpendCapUpdate(spent, newCapMicroUsd);
     if (check.ok) {
-      this.spendCapMicroUsd = check.newCapMicroUsd;
+      this.spendCapByTenant.set(tenantId, check.newCapMicroUsd);
     }
     return check;
   }
 
-  // --- Active Runs (Hard Abort + Mid-Flight Steer + Monotonic Revision) ---
+  // --- Active Runs (Hard Abort + Mid-Flight Steer + Monotonic Revision + Tenant/Owner Isolation) ---
   registerActiveRun(params: {
     readonly runId: string;
     readonly sessionId: string;
     readonly tenantId: string;
+    readonly ownerId?: string;
     readonly backend: BackendKind;
   }): ActiveRunEntry {
+    const ownerId = params.ownerId ?? "system";
     const entry: ActiveRunEntry = {
       ...params,
+      ownerId,
       controller: new AbortController(),
       revision: 1,
       steerQueue: [],
     };
     this.activeRuns.set(params.runId, entry);
+    this.eventLog.registerRunMetadata({
+      runId: params.runId,
+      tenantId: params.tenantId,
+      ownerId,
+      sessionId: params.sessionId,
+      backend: params.backend,
+    });
     return entry;
+  }
+
+  setActiveRunRemoteId(runId: string, remoteRunId: string): void {
+    const r = this.activeRuns.get(runId);
+    if (r) {
+      r.remoteRunId = remoteRunId;
+      this.eventLog.registerRunMetadata({
+        runId: r.runId,
+        tenantId: r.tenantId,
+        ownerId: r.ownerId,
+        sessionId: r.sessionId,
+        backend: r.backend,
+        remoteRunId,
+      });
+    }
+  }
+
+  setActiveRunLastRemoteEventId(runId: string, lastEventId: string): void {
+    const r = this.activeRuns.get(runId);
+    if (r && lastEventId.trim()) {
+      r.lastRemoteEventId = lastEventId.trim();
+    }
+  }
+
+  finishActiveRun(runId: string): void {
+    this.activeRuns.delete(runId);
   }
 
   getActiveRun(runId: string, tenantId: string): ActiveRunEntry | null {
@@ -167,11 +242,58 @@ export class ConsoleRuntime {
     return r;
   }
 
+  getRunMetadata(runId: string, tenantId: string): RunOwnershipMetadata | null {
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      if (active.tenantId !== tenantId) return null;
+      return {
+        runId: active.runId,
+        tenantId: active.tenantId,
+        ownerId: active.ownerId,
+        sessionId: active.sessionId,
+        backend: active.backend,
+        remoteRunId: active.remoteRunId,
+      };
+    }
+    const meta = this.eventLog.getRunMetadata(runId);
+    if (!meta || meta.tenantId !== tenantId) return null;
+    return meta;
+  }
+
+  canAccessRun(principal: SessionPrincipal, runId: string): boolean {
+    const meta = this.getRunMetadata(runId, principal.tenantId);
+    if (!meta) return false;
+    if (meta.tenantId !== principal.tenantId) return false;
+    if (meta.ownerId === "system") return true;
+    return (
+      meta.ownerId === principal.userId ||
+      principal.roles.includes("admin") ||
+      principal.roles.includes("approver")
+    );
+  }
+
   abortRun(runId: string, tenantId: string): boolean {
     const r = this.activeRuns.get(runId);
     if (!r || r.tenantId !== tenantId) return false;
     r.revision += 1;
+    if (!this.eventLog.isTerminal(runId)) {
+      this.eventLog.append({
+        runId: r.runId,
+        sessionId: r.sessionId,
+        backend: r.backend,
+        type: "run_aborted",
+        payload: {
+          finishReason: "user-stop",
+          reason: "user_abort",
+          revision: r.revision,
+        },
+        revision: r.revision,
+        tenantId: r.tenantId,
+        ownerId: r.ownerId,
+      });
+    }
     r.controller.abort();
+    this.activeRuns.delete(runId);
     return true;
   }
 
@@ -187,6 +309,8 @@ export class ConsoleRuntime {
       type: "steer_accepted",
       payload: { instruction, revision: r.revision },
       revision: r.revision,
+      tenantId: r.tenantId,
+      ownerId: r.ownerId,
     });
     return { ok: true, revision: r.revision, queued: r.steerQueue.length };
   }
@@ -256,6 +380,19 @@ export class ConsoleRuntime {
     s.updatedAt = new Date().toISOString();
   }
 
+  /**
+   * Append a resumed assistant message into an existing tenant session without hijacking
+   * ownership (used when an independent approver resumes another user's paused HITL run).
+   */
+  appendRunAssistantMessage(tenantId: string, sessionId: string, msg: UIMessage): boolean {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.tenantId !== tenantId || s.deleted) return false;
+    s.messages.push(msg);
+    s.messageCount = s.messages.length;
+    s.updatedAt = new Date().toISOString();
+    return true;
+  }
+
   renameOrTagSession(
     principal: SessionPrincipal,
     sessionId: string,
@@ -319,103 +456,177 @@ export class ConsoleRuntime {
     return summary;
   }
 
-  // --- Conflicts (Durable Human Adjudication) ---
-  registerConflict(record: ConflictRecord): void {
-    this.conflicts.set(record.conflictId, record);
+  private canAccessOwnedItem(
+    entryTenantId: string,
+    entryOwnerId: string,
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): boolean {
+    if (entryTenantId !== tenantId) return false;
+    if (!principal) return true;
+    if (principal.roles.includes("admin")) return true;
+    if (entryOwnerId === "system") return true;
+    return entryOwnerId === principal.userId;
   }
 
-  listConflicts(): ConflictRecord[] {
-    return Array.from(this.conflicts.values());
+  // --- Conflicts (Durable Human Adjudication, Tenant + Owner Isolated) ---
+  registerConflict(tenantId: string, record: ConflictRecord, ownerId = "system"): void {
+    this.conflicts.set(tenantKey(tenantId, record.conflictId), { tenantId, ownerId, record });
+  }
+
+  listConflicts(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): ConflictRecord[] {
+    const out: ConflictRecord[] = [];
+    for (const entry of this.conflicts.values()) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
+        out.push(entry.record);
+      }
+    }
+    return out;
   }
 
   resolveConflict(
+    tenantId: string,
     conflictId: string,
     resolution: "resolved_a" | "resolved_b" | "marked_obsolete",
     resolvedBy: string,
     note: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
   ): ConflictRecord | null {
-    const existing = this.conflicts.get(conflictId);
-    if (!existing) return null;
+    const key = tenantKey(tenantId, conflictId);
+    const existing = this.conflicts.get(key);
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return null;
+    }
     const updated: ConflictRecord = {
-      ...existing,
+      ...existing.record,
       status: resolution,
       resolvedBy,
       resolutionNote: note,
     };
-    this.conflicts.set(conflictId, updated);
+    this.conflicts.set(key, { ...existing, record: updated });
     return updated;
   }
 
-  // --- User Memory Privacy Panel (RTBF Physical Erase) ---
-  upsertMemory(item: MemoryItem): void {
-    this.memories.set(item.memoryId, item);
+  // --- User Memory Privacy Panel (RTBF Physical Erase, Tenant + Owner Isolated) ---
+  upsertMemory(tenantId: string, item: MemoryItem, ownerId = "system"): void {
+    this.memories.set(tenantKey(tenantId, item.memoryId), { tenantId, ownerId, item });
   }
 
-  listMemories(): MemoryItem[] {
-    return Array.from(this.memories.values());
+  listMemories(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): MemoryItem[] {
+    const out: MemoryItem[] = [];
+    for (const entry of this.memories.values()) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
+        out.push(entry.item);
+      }
+    }
+    return out;
   }
 
-  updateMemory(memoryId: string, content: string): MemoryItem | null {
-    const existing = this.memories.get(memoryId);
-    if (!existing) return null;
+  updateMemory(
+    tenantId: string,
+    memoryId: string,
+    content: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): MemoryItem | null {
+    const key = tenantKey(tenantId, memoryId);
+    const existing = this.memories.get(key);
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return null;
+    }
     const next: MemoryItem = {
-      ...existing,
+      ...existing.item,
       content,
       updatedAt: new Date().toISOString(),
     };
-    this.memories.set(memoryId, next);
+    this.memories.set(key, { ...existing, item: next });
     return next;
   }
 
-  forgetMemory(memoryId: string): { deleted: boolean; receiptId: string } {
-    const deleted = this.memories.delete(memoryId);
+  forgetMemory(
+    tenantId: string,
+    memoryId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): { deleted: boolean; receiptId: string } {
+    const key = tenantKey(tenantId, memoryId);
+    const existing = this.memories.get(key);
+    if (!existing || !this.canAccessOwnedItem(existing.tenantId, existing.ownerId, tenantId, principal)) {
+      return { deleted: false, receiptId: `rtbf_${randomUUID().slice(0, 10)}` };
+    }
+    const deleted = this.memories.delete(key);
     return { deleted, receiptId: `rtbf_${randomUUID().slice(0, 10)}` };
   }
 
-  forgetAllMemories(): { deletedCount: number; receiptId: string } {
-    const count = this.memories.size;
-    this.memories.clear();
-    return { deletedCount: count, receiptId: `rtbf_all_${randomUUID().slice(0, 10)}` };
+  forgetAllMemories(
+    tenantId: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): { deletedCount: number; receiptId: string } {
+    let deletedCount = 0;
+    for (const [key, entry] of this.memories.entries()) {
+      if (this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
+        this.memories.delete(key);
+        deletedCount += 1;
+      }
+    }
+    return { deletedCount, receiptId: `rtbf_all_${randomUUID().slice(0, 10)}` };
   }
 
-  // --- Spill-URI Blob Store (for >30KB tool outputs) ---
-  putSpillBlob(uri: string, content: string): void {
-    this.spillBlobs.set(uri, content);
+  // --- Spill-URI Blob Store (for >30KB tool outputs, Tenant + Owner Isolated) ---
+  putSpillBlob(tenantId: string, uri: string, content: string, ownerId = "system"): void {
+    this.spillBlobs.set(tenantKey(tenantId, uri), { tenantId, ownerId, content });
   }
 
-  getSpillBlob(uri: string): string {
-    return (
-      this.spillBlobs.get(uri) ??
-      JSON.stringify({ spillUri: uri, status: "not_found", previewLines: [] }, null, 2)
-    );
+  getSpillBlob(
+    tenantId: string,
+    uri: string,
+    principal?: Pick<SessionPrincipal, "userId" | "roles">,
+  ): string {
+    const entry = this.spillBlobs.get(tenantKey(tenantId, uri));
+    if (!entry || !this.canAccessOwnedItem(entry.tenantId, entry.ownerId, tenantId, principal)) {
+      return JSON.stringify({ spillUri: uri, status: "not_found", previewLines: [] }, null, 2);
+    }
+    return entry.content;
   }
 
-  // --- MCP Apps (SEP-1865) Dynamic Registration Store ---
-  registerMcpApp(app: Omit<RegisteredMcpApp, "sha256Fingerprint">): RegisteredMcpApp {
+  // --- MCP Apps (SEP-1865) Dynamic Registration Store (Tenant-Isolated) ---
+  registerMcpApp(
+    tenantId: string,
+    app: Omit<RegisteredMcpApp, "sha256Fingerprint" | "tenantId" | "ownerId">,
+    ownerId = "system",
+  ): RegisteredMcpApp {
     const entry: RegisteredMcpApp = {
       ...app,
+      tenantId,
+      ownerId,
       sha256Fingerprint: createHash("sha256").update(app.html, "utf8").digest("hex"),
     };
-    this.mcpApps.set(entry.resourceUri, entry);
+    this.mcpApps.set(tenantKey(tenantId, entry.resourceUri), entry);
     return entry;
   }
 
-  getMcpApp(resourceUri: string): RegisteredMcpApp | null {
-    return this.mcpApps.get(resourceUri) ?? null;
+  getMcpApp(tenantId: string, resourceUri: string): RegisteredMcpApp | null {
+    const entry = this.mcpApps.get(tenantKey(tenantId, resourceUri));
+    if (!entry || entry.tenantId !== tenantId) return null;
+    return entry;
   }
 
-  isMcpAppToolAllowed(resourceUri: string, toolName: string): boolean {
-    const app = this.mcpApps.get(resourceUri);
-    return app !== undefined && app.allowedTools.includes(toolName);
+  isMcpAppToolAllowed(tenantId: string, resourceUri: string, toolName: string): boolean {
+    const app = this.getMcpApp(tenantId, resourceUri);
+    return app !== null && app.allowedTools.includes(toolName);
   }
 
-  // --- Wiki Workbench Snapshot ---
-  setWikiWorkbench(snapshot: WikiWorkbenchSnapshot): void {
-    this.wikiWorkbench = snapshot;
+  // --- Wiki Workbench Snapshot (Tenant-Isolated) ---
+  setWikiWorkbench(tenantId: string, snapshot: WikiWorkbenchSnapshot): void {
+    this.wikiWorkbenches.set(tenantId, snapshot);
   }
 
-  getWikiWorkbench(): WikiWorkbenchSnapshot {
-    return this.wikiWorkbench;
+  getWikiWorkbench(tenantId: string): WikiWorkbenchSnapshot {
+    return this.wikiWorkbenches.get(tenantId) ?? EMPTY_WIKI_WORKBENCH;
   }
 }
 
@@ -424,7 +635,8 @@ const globalForRuntime = globalThis as unknown as { __meowConsoleRuntime?: Conso
 
 export function getConsoleRuntime(): ConsoleRuntime {
   if (!globalForRuntime.__meowConsoleRuntime) {
-    globalForRuntime.__meowConsoleRuntime = new ConsoleRuntime(":memory:");
+    const sqlitePath = (process.env.MEOWCONSOLE_SQLITE_PATH ?? "").trim() || ":memory:";
+    globalForRuntime.__meowConsoleRuntime = new ConsoleRuntime(sqlitePath);
   }
   return globalForRuntime.__meowConsoleRuntime;
 }

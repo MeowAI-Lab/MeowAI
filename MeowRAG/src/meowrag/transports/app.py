@@ -11,7 +11,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from meowcore.config_base import resolve_allowed_hosts, resolve_strict_environment
 from meowcore.http_ops import install_standard_http_governance
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -33,11 +35,45 @@ from meowrag.security.approval import ReceiptVerificationError
 from meowrag.transports.auth import (
     DEFAULT_RESOURCE_AUD,
     BearerAuthVerifier,
-    DNSRebindingGuardMiddleware,
 )
 from meowrag.transports.container import ServiceContainer
 from meowrag.transports.mcp.server import build_mcp_server
 from meowrag.transports.rest.router import build_rest_router
+
+
+class _OriginAllowlistMiddleware:
+    """Pure-ASGI Origin allowlist guard blocking cross-origin DNS-rebinding/CSRF requests."""
+
+    def __init__(self, app: Any, *, allowed_origins: list[str]) -> None:
+        self.app = app
+        self._allowed = frozenset(o.strip().lower().rstrip("/") for o in allowed_origins if o and o.strip())
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or "*" in self._allowed:
+            await self.app(scope, receive, send)
+            return
+        origin = ""
+        for k, v in scope.get("headers") or ():
+            if isinstance(k, bytes) and isinstance(v, bytes) and k.lower() == b"origin":
+                origin = v.decode("latin1").strip().lower().rstrip("/")
+                break
+        if origin and origin not in self._allowed:
+            import json as _json
+
+            body = _json.dumps({"error": "ORIGIN_BLOCKED", "message": "Disallowed Origin header."}).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
 
 
 class MCPBearerBindingMiddleware(BaseHTTPMiddleware):
@@ -103,18 +139,46 @@ def create_app(
     *,
     auth_verifier: BearerAuthVerifier | None = None,
     resource_url: str = DEFAULT_RESOURCE_AUD,
-    allowed_hosts: set[str] | None = None,
-    allowed_origins: set[str] | None = None,
+    allowed_hosts: set[str] | frozenset[str] | None = None,
+    allowed_origins: set[str] | list[str] | None = None,
     require_mcp_auth: bool = True,
     stateless_mcp_http: bool = True,
     rate_limit_rpm: int | None = None,
+    environment: str | None = None,
+    jwt_secret: str | None = None,
+    cors_allow_credentials: bool = True,
 ) -> FastAPI:
     """Create unified FastAPI + FastMCP ASGI app for pure Enterprise Agentic RAG.
 
     Note: Standalone Enterprise LLM Wiki now lives in the decoupled `MeowWiki` service
     (`:8020`) and connects to MeowRAG via `RemoteWikiHotBrainClient` when configured.
     """
-    verifier = auth_verifier or BearerAuthVerifier(expected_audience=resource_url)
+    resolved_env = resolve_strict_environment("MEOWRAG", explicit=environment)
+    verifier = auth_verifier or BearerAuthVerifier(
+        secret=jwt_secret,
+        expected_audience=resource_url,
+        environment=resolved_env,
+    )
+    effective_hosts = (
+        frozenset(allowed_hosts)
+        if allowed_hosts is not None
+        else resolve_allowed_hosts("meowrag", extra_hosts=("meowrag-api",))
+    )
+    cors_origins = (
+        sorted(allowed_origins)
+        if allowed_origins is not None
+        else [
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+            "http://meowconsole:3000",
+            "http://localhost:8000",
+            "http://meowrag:8000",
+            "https://meowrag.local",
+        ]
+    )
+    if cors_allow_credentials and "*" in cors_origins:
+        raise ValueError("FAIL_CLOSED_CORS_VIOLATION: wildcard '*' cannot be combined with allow_credentials=True")
+
     mcp_server = build_mcp_server(container)
     mcp_http_app = mcp_server.http_app(
         path="/",
@@ -124,11 +188,14 @@ def create_app(
 
     @asynccontextmanager
     async def unified_lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with AsyncExitStack() as stack:
-            if hasattr(mcp_http_app, "lifespan") and mcp_http_app.lifespan is not None:
-                await stack.enter_async_context(mcp_http_app.lifespan(mcp_http_app))
-            yield
-        await container.shutdown()
+        await container.startup()
+        try:
+            async with AsyncExitStack() as stack:
+                if hasattr(mcp_http_app, "lifespan") and mcp_http_app.lifespan is not None:
+                    await stack.enter_async_context(mcp_http_app.lifespan(mcp_http_app))
+                yield
+        finally:
+            await container.shutdown()
 
     app = FastAPI(
         title="MeowRAG Enterprise Knowledge Retrieval & Agentic RAG",
@@ -140,16 +207,22 @@ def create_app(
     app.state.container = container
     app.state.mcp_server = mcp_server
 
-    # Middleware order: DNS-Rebinding guard -> MCP Bearer context binder
+    # Middleware order (Starlette LIFO): MCP Bearer -> CORS -> RateLimit -> DnsRebindingGuard (outermost)
     app.add_middleware(
         MCPBearerBindingMiddleware,
         auth_verifier=verifier,
         require_auth=require_mcp_auth,
     )
     app.add_middleware(
-        DNSRebindingGuardMiddleware,
-        allowed_hosts=allowed_hosts,
-        allowed_origins=allowed_origins,
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=cors_allow_credentials,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Last-Event-ID", "X-Request-Id", "X-Idempotency-Key"],
+    )
+    app.add_middleware(
+        _OriginAllowlistMiddleware,
+        allowed_origins=cors_origins,
     )
 
     # Sanitized global domain error handler (NEVER leaks internal tracebacks or __context__)
@@ -171,6 +244,20 @@ def create_app(
         app,
         service_name="MeowRAG",
         max_requests_per_minute=rate_limit_rpm,
-        kill_switch_provider=lambda: "global_kill" if container.control_plane.kill_switch_active else "normal",
+        kill_switch_provider=lambda: (
+            "global_kill"
+            if container.control_plane.kill_switch_active
+            else ("tool_shedding" if container.control_plane.shedded_tools else "normal")
+        ),
+        extra_gauges_provider=lambda: (
+            (
+                "meowrag_inflight_sse_connections",
+                "Current number of active in-flight SSE streaming connections.",
+                {"service": "MeowRAG"},
+                float(container.inflight_sse_connections),
+            ),
+        ),
+        environment=resolved_env,
+        allowed_hosts=effective_hosts,
     )
     return app

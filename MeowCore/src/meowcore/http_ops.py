@@ -12,8 +12,9 @@ Provides cross-template operational foundations (ADR-001 compliant — zero busi
 
 from __future__ import annotations
 
-import hashlib
 import importlib
+import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -22,9 +23,16 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from typing import Any
 
 from meowcore.billing import AtomicBoundedRateLimiter, RateLimitVerdict
+from meowcore.config_base import (
+    is_dev_environment,
+    resolve_strict_environment,
+    validate_production_secret,
+)
 from meowcore.crypto import utc_now_iso
 from meowcore.security import (
     EightEncodingStreamRedactor,
@@ -33,7 +41,141 @@ from meowcore.security import (
 )
 from meowcore.tombstone_store import contains_plaintext_credential
 
+_LOGGER = logging.getLogger(__name__)
+
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+
+MCP_PRINCIPAL_CTX: ContextVar[Any] = ContextVar("meowcore_mcp_principal", default=None)
+
+
+def get_mcp_principal() -> Any:
+    """Return the verified MCP principal bound by `MCPBearerAuthMiddleware` for the active request."""
+    return MCP_PRINCIPAL_CTX.get()
+
+
+DEFAULT_HOST_GUARD_EXEMPT_PATHS: frozenset[str] = frozenset(
+    {
+        "/healthz",
+        "/readyz",
+        "/v1/health",
+    }
+)
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_http_host_header(raw_host: str | None) -> str | None:
+    """Strict RFC 3986 `host[:port]` parser for HTTP `Host` headers.
+
+    Handles bracketed IPv6 (`[::1]:8000`), rejects `[localhost]evil.com`, `localhost:80@evil.com`,
+    non-numeric ports, empty host (`:443`), and control/whitespace characters.
+    """
+    if raw_host is None:
+        return None
+    s = raw_host.strip()
+    if not s or any(ch.isspace() or ord(ch) < 32 or ch in "@/?#\\" for ch in s):
+        return None
+    if s.startswith("["):
+        end_idx = s.find("]")
+        if end_idx <= 1:
+            return None
+        ipv6_str = s[1:end_idx]
+        rest = s[end_idx + 1 :]
+        try:
+            ipaddress.IPv6Address(ipv6_str)
+        except ValueError:
+            return None
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_str = rest[1:]
+            if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                return None
+        return ipv6_str.lower()
+    if "[" in s or "]" in s:
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) != 2:
+            return None
+        host_part, port_str = parts
+        if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            return None
+    else:
+        host_part = s
+    host_part = host_part.lower().rstrip(".")
+    if not host_part:
+        return None
+    # Allow IPv4 literal or valid DNS labels
+    try:
+        ipaddress.IPv4Address(host_part)
+        return host_part
+    except ValueError:
+        pass
+    labels = host_part.split(".")
+    if any(not _HOSTNAME_LABEL_RE.match(lbl) for lbl in labels):
+        return None
+    return host_part
+
+
+class DnsRebindingGuardMiddleware:
+    """Pure-ASGI DNS-rebinding `Host` allowlist guard (exempts K8s `/healthz` & `/readyz`, fails closed)."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        allowed_hosts: Iterable[str],
+        exempt_paths: frozenset[str] = DEFAULT_HOST_GUARD_EXEMPT_PATHS,
+    ) -> None:
+        self.app = app
+        self._allowed_hosts: frozenset[str] = frozenset(
+            h.strip().lower().rstrip(".") for h in allowed_hosts if h and h.strip()
+        )
+        self._exempt_paths = exempt_paths
+
+    @staticmethod
+    def _extract_host_header(scope: Mapping[str, Any]) -> str | None:
+        for k, v in scope.get("headers") or ():
+            if isinstance(k, bytes) and isinstance(v, bytes) and k.lower() == b"host":
+                return v.decode("latin1")
+        return None
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "/")
+        if path in self._exempt_paths:
+            await self.app(scope, receive, send)
+            return
+
+        parsed_host = parse_http_host_header(self._extract_host_header(scope))
+        if not self._allowed_hosts or parsed_host is None or parsed_host not in self._allowed_hosts:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 4403, "reason": "DNS_REBINDING_BLOCKED"})
+                return
+            body = json.dumps(
+                {
+                    "error": "DNS_REBINDING_BLOCKED",
+                    "message": "Forbidden or malformed Host header.",
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        await self.app(scope, receive, send)
 
 DEFAULT_EXEMPT_OPS_PATHS: frozenset[str] = frozenset(
     {
@@ -104,8 +246,9 @@ def _format_prom_labels(labels: Mapping[str, str]) -> str:
 class MeowMetricsRegistry:
     """Zero-dependency thread-safe Prometheus text-format (0.0.4) counter and gauge registry."""
 
-    def __init__(self, *, service_name: str = "meow-service") -> None:
+    def __init__(self, *, service_name: str = "meow-service", max_series: int = 2000) -> None:
         self.service_name = service_name
+        self._max_series = max(32, int(max_series))
         self._lock = threading.Lock()
         self._types: dict[str, str] = {
             "meow_http_requests_total": "counter",
@@ -141,6 +284,8 @@ class MeowMetricsRegistry:
             if help_text:
                 self._help.setdefault(name, help_text)
             key = (name, lbl_items)
+            if key not in self._values and len(self._values) >= self._max_series:
+                key = (name, (("overflow", "true"), ("service", self.service_name)))
             self._values[key] = self._values.get(key, 0.0) + float(amount)
 
     def set_gauge(
@@ -156,7 +301,10 @@ class MeowMetricsRegistry:
             self._types[name] = "gauge"
             if help_text:
                 self._help.setdefault(name, help_text)
-            self._values[(name, lbl_items)] = float(value)
+            key = (name, lbl_items)
+            if key not in self._values and len(self._values) >= self._max_series:
+                return
+            self._values[key] = float(value)
 
     def snapshot(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
@@ -394,16 +542,35 @@ class TenantRateLimiter:
         )
         self._key_prefix = key_prefix
         self._redis_client: Any | None = redis_client
+        self._owns_redis_client: bool = False
         if self._redis_client is None and redis_url:
             try:
                 redis_asyncio = importlib.import_module("redis.asyncio")
                 self._redis_client = redis_asyncio.from_url(redis_url, decode_responses=True)
-            except Exception:
+                self._owns_redis_client = True
+            except Exception as exc:
+                _LOGGER.warning(
+                    "REDIS_RATE_LIMITER_UNAVAILABLE: redis_url configured but redis.asyncio failed to initialize (%s); "
+                    "falling back to local bounded AtomicBoundedRateLimiter.",
+                    exc,
+                )
                 self._redis_client = None
 
     @property
     def uses_redis(self) -> bool:
         return self._redis_client is not None
+
+    async def aclose(self) -> None:
+        """Close the async Redis client pool if owned by this rate limiter."""
+        client = self._redis_client
+        if client is not None and self._owns_redis_client:
+            close_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+        self._redis_client = None
+        self._owns_redis_client = False
 
     async def check(
         self,
@@ -445,16 +612,9 @@ class TenantRateLimiter:
 
 
 def extract_rate_limit_tenant(headers: Mapping[str, str], client_host: str | None = None) -> str:
-    """Resolve stable rate-limit tenant key without trusting unverified claims across tenants."""
-    lower = {k.lower(): v for k, v in headers.items()}
-    explicit = (lower.get("x-tenant-id") or lower.get("x-org-id") or "").strip()
-    if explicit:
-        return explicit[:128]
-    auth = (lower.get("authorization") or "").strip()
-    if auth:
-        digest = hashlib.sha256(auth.encode("utf-8")).hexdigest()[:16]
-        return f"bearer:{digest}"
-    return f"ip:{(client_host or 'local').strip()}"
+    """Resolve pre-auth rate-limit key strictly by peer IP (never trusting unverified client headers)."""
+    del headers
+    return f"ip:{(client_host or 'local').strip() or 'local'}"
 
 
 def make_tenant_rate_limit_dependency(
@@ -540,6 +700,19 @@ class TenantRateLimitAndMetricsMiddleware:
                 out[k.decode("latin1").lower()] = v.decode("latin1")
         return out
 
+    @staticmethod
+    def _preauth_rate_bucket(path: str) -> str:
+        """Coarse pre-auth bucket preventing 404-path fuzzing from bypassing RPM or saturating the table."""
+        raw = (path or "/").split("?", 1)[0].strip()
+        if raw == "/mcp" or raw.startswith("/mcp/"):
+            return "/mcp"
+        parts = [p.lower() for p in raw.split("/") if p]
+        if not parts:
+            return "/"
+        if parts[0] == "v1" and len(parts) >= 2:
+            return f"/v1/{parts[1]}"
+        return f"/{parts[0]}"
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
         if scope_type not in ("http", "websocket"):
@@ -547,20 +720,19 @@ class TenantRateLimitAndMetricsMiddleware:
             return
 
         path = str(scope.get("path") or "/")
-        route_bucket = normalize_route_bucket(path)
-        headers = self._headers_from_scope(scope)
+        preauth_bucket = self._preauth_rate_bucket(path)
         client = scope.get("client")
         client_host = str(client[0]) if isinstance(client, (tuple, list)) and client else "local"
-        tenant_id = extract_rate_limit_tenant(headers, client_host=client_host)
+        peer_key = f"ip:{client_host.strip() or 'local'}"
 
         if scope_type == "websocket":
-            verdict = await self.limiter.check(tenant_id, route_bucket, "WS")
+            verdict = await self.limiter.check(peer_key, preauth_bucket, "WS")
             if not verdict.allowed:
                 self.metrics.inc(
                     "meow_rate_limit_rejected_total",
                     labels={
                         "service": self.service_name,
-                        "route": route_bucket,
+                        "route": preauth_bucket,
                         "reason": verdict.reason,
                     },
                 )
@@ -572,13 +744,13 @@ class TenantRateLimitAndMetricsMiddleware:
         method = str(scope.get("method") or "GET").upper()
         remaining_hdr: str | None = None
         if path not in self.exempt_paths:
-            verdict = await self.limiter.check(tenant_id, route_bucket, method)
+            verdict = await self.limiter.check(peer_key, preauth_bucket, method)
             if not verdict.allowed:
                 self.metrics.inc(
                     "meow_rate_limit_rejected_total",
                     labels={
                         "service": self.service_name,
-                        "route": route_bucket,
+                        "route": preauth_bucket,
                         "reason": verdict.reason,
                     },
                 )
@@ -587,7 +759,7 @@ class TenantRateLimitAndMetricsMiddleware:
                     labels={
                         "service": self.service_name,
                         "method": method,
-                        "route": route_bucket,
+                        "route": preauth_bucket,
                         "status": "429",
                     },
                 )
@@ -596,7 +768,7 @@ class TenantRateLimitAndMetricsMiddleware:
                     labels={
                         "service": self.service_name,
                         "method": method,
-                        "route": route_bucket,
+                        "route": preauth_bucket,
                         "status": "429",
                     },
                 )
@@ -604,7 +776,7 @@ class TenantRateLimitAndMetricsMiddleware:
                 body = json.dumps(
                     {
                         "code": "RATE_LIMIT_EXCEEDED",
-                        "message": "Tenant rate limit exceeded; retry after cooldown.",
+                        "message": "Rate limit exceeded; retry after cooldown.",
                         "reason": verdict.reason,
                         "retry_after_seconds": verdict.retry_after_seconds,
                     }
@@ -641,12 +813,22 @@ class TenantRateLimitAndMetricsMiddleware:
             await self.app(scope, receive, _send_wrapper)
         finally:
             status_str = str(captured_status)
+            route_obj = scope.get("route")
+            matched_path = getattr(route_obj, "path", None)
+            if isinstance(matched_path, str) and matched_path:
+                metric_route = matched_path
+            elif path == "/mcp" or path.startswith("/mcp/"):
+                metric_route = "/mcp"
+            elif captured_status == 404:
+                metric_route = "__unmatched__"
+            else:
+                metric_route = normalize_route_bucket(path)
             self.metrics.inc(
                 "meow_http_requests_total",
                 labels={
                     "service": self.service_name,
                     "method": method,
-                    "route": route_bucket,
+                    "route": metric_route,
                     "status": status_str,
                 },
             )
@@ -656,7 +838,7 @@ class TenantRateLimitAndMetricsMiddleware:
                     labels={
                         "service": self.service_name,
                         "method": method,
-                        "route": route_bucket,
+                        "route": metric_route,
                         "status": status_str,
                     },
                 )
@@ -673,12 +855,14 @@ class MCPBearerAuthMiddleware:
         require_auth: bool = True,
         mcp_prefix: str = "/mcp",
         resource_metadata_path: str = "/.well-known/oauth-protected-resource",
+        context_binder: Callable[[Any], AbstractContextManager[Any]] | None = None,
     ) -> None:
         self.app = app
         self._verifier = verifier
         self._require_auth = require_auth
         self._prefix = mcp_prefix.rstrip("/") or "/mcp"
         self._resource_metadata = resource_metadata_path
+        self._context_binder = context_binder
 
     @staticmethod
     def _extract_auth_header(scope: Mapping[str, Any]) -> str | None:
@@ -723,7 +907,11 @@ class MCPBearerAuthMiddleware:
             return
 
         try:
-            self._verifier(auth_header)
+            verified = self._verifier(auth_header)
+            if inspect.isawaitable(verified):
+                principal = await verified
+            else:
+                principal = verified
         except Exception as exc:
             err_code = str(getattr(exc, "code", None) or getattr(exc, "error_code", None) or "AUTH_INVALID")
             status = int(getattr(exc, "status_code", 403 if "AUD_MISMATCH" in err_code else 401))
@@ -748,7 +936,17 @@ class MCPBearerAuthMiddleware:
             await send({"type": "http.response.body", "body": body})
             return
 
-        await self.app(scope, receive, send)
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["mcp_principal"] = principal
+
+        ctx_token = MCP_PRINCIPAL_CTX.set(principal)
+        cm = self._context_binder(principal) if self._context_binder is not None else nullcontext()
+        try:
+            with cm:
+                await self.app(scope, receive, send)
+        finally:
+            MCP_PRINCIPAL_CTX.reset(ctx_token)
 
 
 def mount_metrics_route(
@@ -759,8 +957,12 @@ def mount_metrics_route(
     kill_switch_provider: Callable[[], str] | None = None,
     extra_gauges_provider: Callable[[], Iterable[tuple[str, str, Mapping[str, str], float]]] | None = None,
     metrics_bearer_token: str | None = None,
+    environment: str | None = None,
 ) -> MeowMetricsRegistry:
-    """Mount standardized `GET /metrics` (`text/plain; version=0.0.4`) on a FastAPI app."""
+    """Mount standardized `GET /metrics` (`text/plain; version=0.0.4`) on a FastAPI app.
+
+    Fail-closed outside dev: rejects requests with HTTP 503 if `MEOW_METRICS_BEARER_TOKEN` is unset or weak.
+    """
     import hmac as _hmac
 
     from fastapi import Header, HTTPException, Response
@@ -787,9 +989,30 @@ def mount_metrics_route(
         if metrics_bearer_token is not None
         else os.environ.get("MEOW_METRICS_BEARER_TOKEN", "").strip()
     )
+    resolved_env = resolve_strict_environment(explicit=environment)
+    non_dev = not is_dev_environment(resolved_env)
+    token_misconfigured = False
+    if non_dev:
+        if not expected_token:
+            token_misconfigured = True
+        else:
+            try:
+                validate_production_secret(
+                    expected_token,
+                    field_name="MEOW_METRICS_BEARER_TOKEN",
+                    environment=resolved_env,
+                    min_length=24,
+                )
+            except ValueError:
+                token_misconfigured = True
 
     async def _meowcore_metrics(authorization: str | None = Header(default=None)) -> Response:
-        if expected_token:
+        if non_dev and token_misconfigured:
+            raise HTTPException(
+                status_code=503,
+                detail="METRICS_BEARER_TOKEN_NOT_CONFIGURED_FAIL_CLOSED",
+            )
+        if expected_token or non_dev:
             if not authorization or not authorization.startswith("Bearer "):
                 raise HTTPException(status_code=401, detail="METRICS_BEARER_TOKEN_REQUIRED")
             provided = authorization.removeprefix("Bearer ").strip()
@@ -817,8 +1040,10 @@ def install_standard_http_governance(
     metrics_bearer_token: str | None = None,
     mount_metrics: bool = True,
     exempt_paths: frozenset[str] = DEFAULT_EXEMPT_OPS_PATHS,
+    environment: str | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> tuple[TenantRateLimiter, MeowMetricsRegistry]:
-    """One-call governance bootstrapper installing tenant rate limiting + `/metrics` on any FastAPI app."""
+    """One-call governance bootstrapper installing rate limiting, optional DNS-rebinding guard, and `/metrics`."""
     if max_requests_per_minute is None:
         raw_rpm = os.environ.get("MEOW_RATE_LIMIT_RPM", "").strip()
         resolved_rpm = int(raw_rpm) if raw_rpm.isdigit() and int(raw_rpm) > 0 else 300
@@ -844,6 +1069,12 @@ def install_standard_http_governance(
         metrics=registry,
         exempt_paths=exempt_paths,
     )
+    if allowed_hosts is not None:
+        # Registered LAST so Starlette LIFO executes DnsRebindingGuardMiddleware OUTERMOST.
+        app.add_middleware(
+            DnsRebindingGuardMiddleware,
+            allowed_hosts=allowed_hosts,
+        )
     if mount_metrics:
         mount_metrics_route(
             app,
@@ -852,5 +1083,6 @@ def install_standard_http_governance(
             kill_switch_provider=kill_switch_provider,
             extra_gauges_provider=extra_gauges_provider,
             metrics_bearer_token=metrics_bearer_token,
+            environment=environment,
         )
     return limiter, registry

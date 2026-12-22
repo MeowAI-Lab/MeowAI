@@ -15,12 +15,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from meowcore.http_ops import parse_http_host_header
 
 from meowvoice.models import AudioCodec, AudioFormat
 
@@ -30,13 +32,13 @@ class TelephonySecurityError(PermissionError):
 
 
 def validate_host_header(host_header: str, allowed_hosts: list[str]) -> str:
-    """Strictly validate Host / X-Forwarded-Host header (rejects `@` userinfo spoofing)."""
+    """Strictly validate RFC 3986 Host / X-Forwarded-Host header (supports IPv6, blocks XML/userinfo injection)."""
     cleaned = host_header.strip()
-    if not cleaned or "@" in cleaned or "/" in cleaned or "\\" in cleaned or " " in cleaned:
+    parsed_host = parse_http_host_header(cleaned)
+    if parsed_host is None:
         raise TelephonySecurityError(f"Invalid or spoofed Host header: {host_header!r}")
-    hostname = cleaned.split(":")[0].lower()
-    if hostname not in {h.lower() for h in allowed_hosts}:
-        raise TelephonySecurityError(f"Host {hostname!r} not in allowed_hosts")
+    if parsed_host not in {h.strip().lower().rstrip(".") for h in allowed_hosts}:
+        raise TelephonySecurityError(f"Host {parsed_host!r} not in allowed_hosts")
     return cleaned
 
 
@@ -80,16 +82,22 @@ def verify_twilio_signature(
 
 
 def build_twiml_stream_response(*, wss_url: str, session_id: str, stream_token: str) -> str:
-    """Emit TwiML passing auth token inside `<Parameter>` (Twilio strips WS query strings!)."""
+    """Emit XML-escaped TwiML passing auth token inside `<Parameter>` (Twilio strips WS query strings!)."""
+    esc_url = html.escape(wss_url, quote=True)
+    esc_sid = html.escape(session_id, quote=True)
+    esc_tok = html.escape(stream_token, quote=True)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
-        f'<Stream url="{wss_url}">'
-        f'<Parameter name="session_id" value="{session_id}" />'
-        f'<Parameter name="stream_token" value="{stream_token}" />'
+        f'<Stream url="{esc_url}">'
+        f'<Parameter name="session_id" value="{esc_sid}" />'
+        f'<Parameter name="stream_token" value="{esc_tok}" />'
         "</Stream>"
         "</Connect></Response>"
     )
+
+
+_PLIVO_SEEN_NONCES: dict[str, float] = {}
 
 
 def verify_plivo_v3_signature(
@@ -100,20 +108,43 @@ def verify_plivo_v3_signature(
     nonce: str,
     signature_header: str,
     params: dict[str, str] | None = None,
+    replay_window_seconds: int = 300,
+    now_ts: float | None = None,
+    check_replay: bool = True,
 ) -> bool:
-    """Verify Plivo V3 HMAC-SHA256 signature."""
+    """Verify Plivo V3 HMAC-SHA256 signature with reverse-proxy port normalization & nonce replay cache."""
     if not signature_header or not nonce:
         return False
-    base_url = url.split("?")[0]
+    now = time.time() if now_ts is None else now_ts
+    # Prune expired nonces
+    expired = [k for k, exp in _PLIVO_SEEN_NONCES.items() if exp <= now]
+    for k in expired:
+        _PLIVO_SEEN_NONCES.pop(k, None)
+
+    sig_clean = signature_header.strip()
+    replay_key = hashlib.sha256(f"{nonce}:{sig_clean}".encode()).hexdigest()
+    if check_replay and replay_key in _PLIVO_SEEN_NONCES:
+        return False
+
     sorted_params = "".join(f"{k}{v}" for k, v in sorted((params or {}).items()))
-    payload = f"{method.upper()}{base_url}{sorted_params}.{nonce}"
-    digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
-    expected = base64.b64encode(digest).decode("ascii")
-    return hmac.compare_digest(expected, signature_header.strip())
+    matched = False
+    for candidate_url in _url_port_variants(url):
+        base_url = candidate_url.split("?")[0]
+        payload = f"{method.upper()}{base_url}{sorted_params}.{nonce}"
+        digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+        expected = base64.b64encode(digest).decode("ascii")
+        if hmac.compare_digest(expected, sig_clean):
+            matched = True
+            break
+    if matched and check_replay:
+        if len(_PLIVO_SEEN_NONCES) >= 50_000:
+            _PLIVO_SEEN_NONCES.pop(next(iter(_PLIVO_SEEN_NONCES)), None)
+        _PLIVO_SEEN_NONCES[replay_key] = now + replay_window_seconds
+    return matched
 
 
 class ReplayProtectedTelnyxVerifier:
-    """Telnyx Ed25519 webhook verifier with 5-minute timestamp window + replay cache."""
+    """Telnyx Ed25519 webhook verifier with canonical base64 validation & 2x-skew-proof replay cache."""
 
     def __init__(self, replay_window_seconds: int = 300) -> None:
         self.replay_window_seconds = replay_window_seconds
@@ -137,19 +168,29 @@ class ReplayProtectedTelnyxVerifier:
         if abs(now - ts) > self.replay_window_seconds:
             return False
 
-        replay_key = f"{timestamp_header}:{signature_b64}"
+        # Strictly validate canonical Base64 and exact 64-byte Ed25519 signature BEFORE replay check
+        try:
+            sig_bytes = base64.b64decode(signature_b64, validate=True)
+        except Exception:
+            return False
+        if len(sig_bytes) != 64:
+            return False
+
+        replay_key = f"{ts}:{sig_bytes.hex()}"
         if replay_key in self._seen_signatures:
             return False
 
         signed_payload = f"{timestamp_header}|".encode() + raw_body
         try:
             pub = Ed25519PublicKey.from_public_bytes(public_key_bytes)
-            sig_bytes = base64.b64decode(signature_b64)
             pub.verify(sig_bytes, signed_payload)
         except (ValueError, InvalidSignature):
             return False
 
-        self._seen_signatures[replay_key] = now + self.replay_window_seconds
+        if len(self._seen_signatures) >= 50_000:
+            self._seen_signatures.pop(next(iter(self._seen_signatures)), None)
+        # Retain past max(now, ts) + replay_window_seconds + 1 so future-skewed timestamps cannot replay!
+        self._seen_signatures[replay_key] = max(now, float(ts)) + self.replay_window_seconds + 1.0
         return True
 
     def _prune(self, now: float) -> None:

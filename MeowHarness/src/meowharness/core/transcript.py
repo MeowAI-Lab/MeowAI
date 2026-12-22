@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime
@@ -48,6 +49,7 @@ class EventSourcedTranscriptStore:
         self._db = sqlite3.connect(str(self._dir / "sessions_fts.sqlite3"), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         with self._lock:
+            self._db.execute("PRAGMA busy_timeout=5000;")
             self._db.execute("PRAGMA journal_mode=WAL;")
             self._db.executescript(
                 """
@@ -72,7 +74,12 @@ class EventSourcedTranscriptStore:
             self._db.close()
 
     def _jsonl_path(self, session_id: str) -> Path:
-        return self._dir / f"{session_id}.v1.jsonl"
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", session_id) or ".." in session_id:
+            raise ValueError(f"Invalid session_id '{session_id}': path traversal blocked.")
+        cand = (self._dir / f"{session_id}.v1.jsonl").resolve()
+        if not cand.is_relative_to(self._dir):
+            raise ValueError(f"Session path escapes transcript store: '{session_id}'")
+        return cand
 
     def append(
         self,
@@ -118,26 +125,51 @@ class EventSourcedTranscriptStore:
         return entries
 
     def derive_messages(self, session_id: str) -> list[Message]:
-        """Pure projection deriving live model messages, halting at compact_boundary & repairing orphan tool_calls."""
+        """Pure projection deriving live model messages, honoring compact_boundary & rewind_marker & repairing orphan tool_calls."""
         entries = self.load_entries(session_id)
         if not entries:
             return []
 
-        # Respect latest rewind_marker if present
+        # Respect latest rewind_marker (keep messages up to rewind_target + any entries appended AFTER the rewind_marker)
+        rewind_idx: int | None = None
         rewind_target: str | None = None
-        for ent in reversed(entries):
-            if ent.kind == "rewind_marker":
-                rewind_target = str(ent.metadata.get("up_to_message_id", ""))
+        for idx in range(len(entries) - 1, -1, -1):
+            if entries[idx].kind == "rewind_marker":
+                rewind_idx = idx
+                rewind_target = str(entries[idx].metadata.get("up_to_message_id", ""))
                 break
 
-        raw_msgs: list[Message] = []
-        for ent in entries:
-            if ent.kind == "progress" or ent.kind == "rewind_marker":
-                continue
-            if ent.message is not None:
-                raw_msgs.append(ent.message)
-                if rewind_target and ent.message.message_id == rewind_target:
+        effective_entries: list[TranscriptEntry] = []
+        if rewind_idx is not None and rewind_target:
+            for ent in entries[:rewind_idx]:
+                if ent.kind in ("progress", "rewind_marker"):
+                    continue
+                effective_entries.append(ent)
+                if ent.message is not None and ent.message.message_id == rewind_target:
                     break
+            for ent in entries[rewind_idx + 1 :]:
+                if ent.kind not in ("progress", "rewind_marker"):
+                    effective_entries.append(ent)
+        else:
+            effective_entries = [e for e in entries if e.kind not in ("progress", "rewind_marker")]
+
+        # Honor latest compact_boundary while keeping pinned/system messages before it
+        last_compact_idx = max(
+            (i for i, e in enumerate(effective_entries) if e.kind == "compact_boundary"),
+            default=None,
+        )
+        raw_msgs: list[Message] = []
+        if last_compact_idx is not None:
+            for ent in effective_entries[:last_compact_idx]:
+                if ent.message is not None and (ent.message.role in ("system", "developer") or ent.message.pinned):
+                    raw_msgs.append(ent.message)
+            for ent in effective_entries[last_compact_idx:]:
+                if ent.message is not None:
+                    raw_msgs.append(ent.message)
+        else:
+            for ent in effective_entries:
+                if ent.message is not None:
+                    raw_msgs.append(ent.message)
 
         return repair_orphaned_tool_calls(raw_msgs)
 
@@ -149,19 +181,32 @@ class EventSourcedTranscriptStore:
         tenant_id: str,
         up_to_message_id: str | None = None,
     ) -> list[TranscriptEntry]:
-        """Lossless fork rewriting parent_uuid chain and skipping volatile progress entries."""
+        """Lossless fork rewriting parent_uuid chain and skipping volatile progress entries (validated before write)."""
         src_entries = self.load_entries(source_session_id)
         if not src_entries:
             raise KeyError(f"Source session '{source_session_id}' not found")
 
-        forked: list[TranscriptEntry] = []
-        prev_parent: str | None = None
+        planned: list[TranscriptEntry] = []
         found = up_to_message_id is None
         for ent in src_entries:
             if ent.tenant_id != tenant_id:
                 raise PermissionError("Cross-tenant fork denied")
             if ent.kind == "progress":
                 continue
+            planned.append(ent)
+            if (
+                up_to_message_id is not None
+                and ent.message is not None
+                and ent.message.message_id == up_to_message_id
+            ):
+                found = True
+                break
+        if not found:
+            raise KeyError(f"Message '{up_to_message_id}' not found in '{source_session_id}'")
+
+        forked: list[TranscriptEntry] = []
+        prev_parent: str | None = None
+        for ent in planned:
             cloned_msg = (
                 ent.message.model_copy(
                     deep=True,
@@ -180,15 +225,6 @@ class EventSourcedTranscriptStore:
             )
             prev_parent = new_ent.entry_id
             forked.append(new_ent)
-            if (
-                up_to_message_id is not None
-                and ent.message is not None
-                and ent.message.message_id == up_to_message_id
-            ):
-                found = True
-                break
-        if not found:
-            raise KeyError(f"Message '{up_to_message_id}' not found in '{source_session_id}'")
         return forked
 
     def rewind_session(

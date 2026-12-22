@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import re
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -61,12 +62,18 @@ class MeowSpanRecord:
 class MeowTelemetryCollector:
     """Privacy-safe OTel span recorder supporting lossless `ReattachedTrace` resumes."""
 
-    def __init__(self, privacy_mode: str = "metadata_only", *, attr_prefix: str = "meowcore") -> None:
+    def __init__(
+        self,
+        privacy_mode: str = "metadata_only",
+        *,
+        attr_prefix: str = "meowcore",
+        max_spans: int = 10_000,
+    ) -> None:
         if privacy_mode != "metadata_only":
             raise ValueError("MeowTelemetryCollector requires privacy_mode='metadata_only'")
         self.privacy_mode = privacy_mode
         self.attr_prefix = attr_prefix
-        self._spans: list[MeowSpanRecord] = []
+        self._spans: deque[MeowSpanRecord] = deque(maxlen=max(32, int(max_spans)))
         self._trace_starts_emitted: int = 0
 
     @staticmethod
@@ -145,9 +152,10 @@ class AuditRecord:
 class DualTrackAuditTrail:
     """Hash-chained append-only dual-track audit store supporting SOC2/ISO27001 evidence export."""
 
-    def __init__(self) -> None:
-        self._authz_audit: list[AuditRecord] = []
-        self._authz_decisions: list[AuditRecord] = []
+    def __init__(self, *, max_records_per_track: int = 20_000) -> None:
+        cap = max(32, int(max_records_per_track))
+        self._authz_audit: deque[AuditRecord] = deque(maxlen=cap)
+        self._authz_decisions: deque[AuditRecord] = deque(maxlen=cap)
         self._head_hash: str = "0" * 64
         self._seq: int = 0
 
@@ -214,8 +222,10 @@ class DualTrackAuditTrail:
         return rec
 
     def verify_hash_chain_integrity(self) -> bool:
-        combined = sorted(self._authz_audit + self._authz_decisions, key=lambda r: r.seq)
-        prev = "0" * 64
+        combined = sorted([*self._authz_audit, *self._authz_decisions], key=lambda r: r.seq)
+        if not combined:
+            return True
+        prev = "0" * 64 if combined[0].seq == 1 else combined[0].prev_hash
         for rec in combined:
             if rec.prev_hash != prev:
                 return False

@@ -13,7 +13,7 @@ models:
   # 5 physically isolated capability slots (Ch 20)
   llm:
     provider: mock
-    model_id: mock-lighting-v1  # Production: pin exact snapshot e.g. claude-sonnet-4-20250514
+    model_id: mock-rag-v1  # Production: pin exact snapshot e.g. claude-sonnet-4-20250514
     max_retries: 0  # Mandatory: zero implicit SDK retries
     max_output_tokens: 1024
   embedding:

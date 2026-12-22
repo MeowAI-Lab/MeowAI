@@ -10,8 +10,9 @@ from meowflow.transports.app import create_app
 def test_http_security_negative_host_auth_aud_and_kill_switch() -> None:
     app = create_app()
     with TestClient(app) as client:
-        # 1. Untrusted Host -> 403 DNS Rebinding Guard
-        assert client.get("/healthz", headers={"Host": "evil.attacker.example"}).status_code == 403
+        # 1. Untrusted Host -> 403 DNS Rebinding Guard on API routes (health probes exempt for Kubelet Pod-IP)
+        assert client.get("/.well-known/agent-card.json", headers={"Host": "evil.attacker.example"}).status_code == 403
+        assert client.get("/healthz", headers={"Host": "10.244.0.15:8010"}).status_code == 200
 
         # 2. Anonymous run & wrong RFC 8707 audience -> 401/403
         assert client.post("/v1/runs", json={"query": "hi"}).status_code in (401, 403)

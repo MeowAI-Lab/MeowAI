@@ -30,14 +30,20 @@ from meowhub.sandbox.base import RestrictedSandboxView
 
 
 def validate_acp_install_source(install_mode: str, command: str) -> None:
-    """Block unpinned `curl | bash` installers (Cursor bridge supply-chain defense)."""
+    """Block unpinned shell/pipe installers (`curl|sh`, `wget|bash`, `<(...)`, etc.)."""
     if install_mode not in ("npm-locked", "pinned-oci-digest"):
         raise HarnessCapabilityError(
             f"SUPPLY_CHAIN_BLOCKED: ACP install_mode={install_mode!r} forbidden; use 'npm-locked' or 'pinned-oci-digest'"
         )
+    if any(ch in command for ch in ("|", ";", "&", "`", "$(", "<(", ">(", "\n", "\r")):
+        raise HarnessCapabilityError(
+            "SUPPLY_CHAIN_BLOCKED: shell metacharacters / piped installers forbidden in ACP install command"
+        )
     lower = command.lower()
-    if "curl " in lower and "| bash" in lower:
-        raise HarnessCapabilityError("SUPPLY_CHAIN_BLOCKED: unpinned `curl | bash` forbidden")
+    if any(tok in lower for tok in ("curl ", "wget ", "http://", "https://")):
+        raise HarnessCapabilityError(
+            "SUPPLY_CHAIN_BLOCKED: unpinned remote URL / curl / wget installers forbidden"
+        )
 
 
 def normalize_copilot_session_approval(decision: dict[str, Any]) -> dict[str, Any]:
@@ -111,6 +117,8 @@ class AcpOpenHandsAdapter(BaseHarnessV1Adapter):
         *,
         prompt: str,
     ) -> list[HarnessEventFrame]:
+        if not handle.bridge_hello_received:
+            raise HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello")
         item_id = f"acp_{uuid.uuid4().hex[:10]}"
         return [
             handle.emit("item_started", {"item_id": item_id, "harness": "acp-openhands"}),

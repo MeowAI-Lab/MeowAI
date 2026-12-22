@@ -66,8 +66,16 @@ class DualEndPIIGateway:
             reverse_map = {v: k for k, v in mapping.items()}
             counters: dict[str, int] = {}
             for placeholder in mapping:
-                tag = placeholder.strip("<>").rsplit("_", 1)[0]
-                counters[tag] = max(counters.get(tag, 0), 1)
+                inner = placeholder.strip("<>")
+                if "_" in inner:
+                    tag, idx_str = inner.rsplit("_", 1)
+                    try:
+                        idx_val = int(idx_str)
+                    except ValueError:
+                        idx_val = 1
+                else:
+                    tag, idx_val = inner, 1
+                counters[tag] = max(counters.get(tag, 0), idx_val)
 
             count = 0
             out = strip_invisible_unicode(text)

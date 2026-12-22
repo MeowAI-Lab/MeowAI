@@ -13,6 +13,10 @@ class WikiSettings(MeowBaseSettings):
     service_name: str = "meowwiki"
     host: str = "127.0.0.1"
     port: int = 8020
+    jwt_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWWIKI_JWT_SECRET", "jwt_secret"),
+    )
     sqlite_path: str | None = Field(
         default=None,
         validation_alias=AliasChoices("MEOWWIKI_SQLITE_PATH", "sqlite_path"),

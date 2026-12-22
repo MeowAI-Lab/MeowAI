@@ -6,14 +6,14 @@ set -euo pipefail
 # Usage:
 #   ./scripts/dev_up.sh <kit> [--no-console]
 #
-# Kits:
-#   kb       : MeowRAG (:8000) + MeowWiki (:8020) + MeowConsole (:3000)
-#   sop      : MeowGate (:8095) + MeowFlow (:8010) + MeowRAG (:8000) + MeowWiki (:8020) + MeowConsole (:3000)
-#   gate     : MeowGate (:8095) + MeowConsole (:3000)
-#   harness  : MeowHarness (:8090) + MeowGate (:8095) + MeowWiki (:8020) + MeowConsole (:3000)
-#   voice    : MeowVoice (:8030) + MeowRAG (:8000) + MeowWiki (:8020) + MeowFlow (:8010) + MeowConsole (:3000)
-#   hub      : MeowHub (:8040/:8041) + MeowHarness (:8090) + MeowConsole (:3000)
-#   all      : All 7 Python backends + MeowHub Proxy (:8041) + MeowConsole (:3000)
+# Kits (topologically ordered: wiki -> rag -> gate -> flow -> harness -> voice -> hub-proxy -> hub -> console-sandbox -> console):
+#   kb       : MeowWiki (:8020) + MeowRAG (:8000) + MeowConsole (:3000/:3001)
+#   sop      : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowConsole (:3000/:3001)
+#   gate     : MeowGate (:8095) + MeowConsole (:3000/:3001)
+#   harness  : MeowWiki (:8020) + MeowGate (:8095) + MeowHarness (:8090) + MeowConsole (:3000/:3001)
+#   voice    : MeowWiki (:8020) + MeowRAG (:8000) + MeowGate (:8095) + MeowFlow (:8010) + MeowVoice (:8030) + MeowConsole (:3000/:3001)
+#   hub      : MeowHarness (:8090) + MeowHub Proxy (:8041) + MeowHub (:8040) + MeowConsole (:3000/:3001)
+#   all      : All 7 Python backends + MeowHub Proxy (:8041) + MeowConsole (:3000/:3001)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="${ROOT_DIR}/.meow-runtime"
@@ -73,11 +73,14 @@ start_service() {
 
 start_by_key() {
   case "$1" in
+    meowwiki)
+      start_service "meowwiki" "MeowWiki" 8020 "/healthz" uv run meowwiki serve --host 127.0.0.1 --port 8020
+      ;;
     meowrag)
       start_service "meowrag" "MeowRAG" 8000 "/healthz" uv run meowrag serve 127.0.0.1 8000
       ;;
-    meowwiki)
-      start_service "meowwiki" "MeowWiki" 8020 "/healthz" uv run meowwiki serve --host 127.0.0.1 --port 8020
+    meowgate)
+      start_service "meowgate" "MeowGate" 8095 "/healthz" uv run meowgate serve --host 127.0.0.1 --port 8095
       ;;
     meowflow)
       start_service "meowflow" "MeowFlow" 8010 "/healthz" uv run meowflow serve 127.0.0.1 8010
@@ -85,15 +88,17 @@ start_by_key() {
     meowharness)
       start_service "meowharness" "MeowHarness" 8090 "/healthz" uv run meowharness serve 127.0.0.1 8090
       ;;
-    meowgate)
-      start_service "meowgate" "MeowGate" 8095 "/healthz" uv run meowgate serve --host 127.0.0.1 --port 8095
-      ;;
     meowvoice)
       start_service "meowvoice" "MeowVoice" 8030 "/healthz" uv run meowvoice serve --host 127.0.0.1 --port 8030
       ;;
+    meowhub-proxy)
+      start_service "meowhub-proxy" "MeowHub" 8041 "/healthz" uv run meowhub serve-proxy --host 127.0.0.1 --port 8041
+      ;;
     meowhub)
       start_service "meowhub" "MeowHub" 8040 "/healthz" uv run meowhub serve --host 127.0.0.1 --port 8040
-      start_service "meowhub-proxy" "MeowHub" 8041 "/healthz" uv run meowhub serve-proxy --host 127.0.0.1 --port 8041
+      ;;
+    meowconsole-sandbox)
+      start_service "meowconsole-sandbox" "MeowConsole" 3001 "/healthz" node sandbox-proxy/server.mjs
       ;;
     meowconsole)
       start_service "meowconsole" "MeowConsole" 3000 "/api/ops/health" npm run dev -- -H 127.0.0.1 -p 3000
@@ -107,25 +112,25 @@ start_by_key() {
 
 case "${KIT}" in
   kb)
-    SERVICES=(meowrag meowwiki)
+    SERVICES=(meowwiki meowrag)
     ;;
   sop)
-    SERVICES=(meowgate meowflow meowrag meowwiki)
+    SERVICES=(meowwiki meowrag meowgate meowflow)
     ;;
   gate)
     SERVICES=(meowgate)
     ;;
   harness)
-    SERVICES=(meowharness meowgate meowwiki)
+    SERVICES=(meowwiki meowgate meowharness)
     ;;
   voice)
-    SERVICES=(meowvoice meowrag meowwiki meowflow)
+    SERVICES=(meowwiki meowrag meowgate meowflow meowvoice)
     ;;
   hub)
-    SERVICES=(meowhub meowharness)
+    SERVICES=(meowharness meowhub-proxy meowhub)
     ;;
   all)
-    SERVICES=(meowrag meowwiki meowflow meowharness meowgate meowvoice meowhub)
+    SERVICES=(meowwiki meowrag meowgate meowflow meowharness meowvoice meowhub-proxy meowhub)
     ;;
   *)
     echo "Unknown kit '${KIT}'. Choose from: kb | sop | gate | harness | voice | hub | all" >&2
@@ -138,6 +143,7 @@ for svc in "${SERVICES[@]}"; do
 done
 
 if [[ "${START_CONSOLE}" == "true" ]]; then
+  start_by_key "meowconsole-sandbox"
   start_by_key "meowconsole"
 fi
 

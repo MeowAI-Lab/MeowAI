@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import os
 import sqlite3
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,9 +19,12 @@ from meowcore.adapters import (
     OpenAICompatibleConfig,
     resolve_llm_provider_mode,
 )
+from meowcore.config_base import is_dev_environment, resolve_strict_environment
+from meowcore.protocol import BearerAuthError, verify_signed_bearer_token
 from pydantic import BaseModel, ConfigDict, Field
 
-from meowharness.core.loop import PureHarnessLoop
+from meowharness.config import HarnessSettings
+from meowharness.core.loop import LiveTurnControl, PureHarnessLoop
 from meowharness.domain.errors import PolicyDeniedError, ToolResultEnvelope
 from meowharness.domain.models import (
     Message,
@@ -58,11 +65,25 @@ class RunView(BaseModel):
     run_id: str
     session_id: str
     tenant_id: str
-    status: Literal["running", "completed", "aborted"] = "completed"
+    status: Literal["running", "completed", "aborted", "awaiting_approval", "failed", "refused"] = "completed"
     answer: str = ""
     steers: list[str] = Field(default_factory=list)
     steps_used: int = 0
     verifier_status: str | None = None
+    pending_ticket_id: str | None = None
+    pending_action_digest: str | None = None
+
+
+@dataclass(slots=True)
+class PendingApprovalTicket:
+    ticket_id: str
+    run_id: str
+    tenant_id: str
+    initiator_id: str
+    action_digest: str
+    reason: str
+    expires_at_utc: datetime
+    consumed: bool = False
 
 
 class _WorkspaceProbeTool:
@@ -131,7 +152,23 @@ class _OpenAICompatibleHarnessLLM:
 
         wire_msgs: list[dict[str, Any]] = []
         for m in messages:
-            wm: dict[str, Any] = {"role": m.role, "content": m.content}
+            role = m.role if m.role in ("system", "developer", "user", "assistant", "tool") else "user"
+            wm: dict[str, Any] = {"role": role, "content": m.content or ""}
+            if role == "assistant" and m.tool_calls:
+                wm["tool_calls"] = [
+                    {
+                        "id": tc.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in m.tool_calls
+                ]
+            if role == "tool" and m.tool_result is not None:
+                wm["tool_call_id"] = m.tool_result.call_id
+                wm["name"] = m.tool_result.tool_name
             same_blocks = [
                 b for b in m.reasoning_blocks if b.provider in ("openai", "openai_compat", "generic")
             ]
@@ -155,12 +192,25 @@ class _OpenAICompatibleHarnessLLM:
             }
             for t in tools
         ]
+        _synthetic_models = {
+            "plan-reasoner",
+            "act-coder",
+            "frontier-default",
+            "fallback-frontier",
+            "small-default",
+        }
+        resolved_model = self._cfg.model if (not model or model in _synthetic_models) else model
+        low_model = resolved_model.lower()
+        is_reasoning_model = any(
+            low_model.startswith(p) or f"/{p}" in low_model for p in ("o1", "o3", "o4", "gpt-5")
+        )
+        eff_temp = None if is_reasoning_model else (0.0 if temperature is None else temperature)
         res = await self._adapter.complete(
             messages=wire_msgs,
-            model=model or self._cfg.model,
+            model=resolved_model,
             tools=wire_tools or None,
             tool_choice=tool_choice if wire_tools else None,
-            temperature=0.0 if temperature is None else temperature,
+            temperature=eff_temp,
             max_tokens=max_tokens,
         )
         tcs = tuple(
@@ -187,6 +237,7 @@ class _OpenAICompatibleHarnessLLM:
             mapped_stop = StopReason.REFUSAL
         else:
             mapped_stop = StopReason.COMPLETED
+        uncached_in = max(0, res.prompt_tokens - res.cached_tokens)
         return ModelResponse(
             response_id=f"resp_oai_{res.model}",
             provider="openai",
@@ -200,7 +251,7 @@ class _OpenAICompatibleHarnessLLM:
             ),
             stop_reason=mapped_stop,
             usage=UsageMetrics(
-                input_tokens=res.prompt_tokens,
+                input_tokens=uncached_in,
                 output_tokens=res.completion_tokens,
                 cache_read_tokens=res.cached_tokens,
                 reasoning_tokens=res.reasoning_tokens,
@@ -275,11 +326,15 @@ class _DeterministicLocalHarnessLLM:
 
 @dataclass(slots=True)
 class OAuthConfig:
-    """RFC 9728 Protected Resource Metadata + RFC 8707 audience check (forbids Token Passthrough)."""
+    """RFC 9728 Protected Resource Metadata + signed v1.* Bearer / Admin token / dev-only fallback."""
 
     resource: str = "https://meowharness.local/mcp"
     auth_servers: tuple[str, ...] = ("https://auth.meowharness.local",)
     expected_audience: str = "https://meowharness.local/mcp"
+    expected_jwt_audience: str = "meowharness"
+    hmac_secret: str | None = None
+    admin_token: str | None = None
+    environment: str = "dev"
     tokens: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def metadata(self) -> dict[str, Any]:
@@ -293,16 +348,50 @@ class OAuthConfig:
     def verify(self, header: str | None) -> Principal:
         if not header or not header.startswith("Bearer "):
             raise PolicyDeniedError("Missing Bearer token.", rule_id="OAUTH_MISSING")
-        claims = self.tokens.get(header[7:].strip())
-        if claims is None:
+        raw = header[7:].strip()
+        if not raw:
+            raise PolicyDeniedError("Missing Bearer token.", rule_id="OAUTH_MISSING")
+        if self.admin_token and hmac.compare_digest(raw, self.admin_token):
+            return Principal(
+                tenant_id="tenant_default",
+                user_id="admin_static",
+                roles=("admin",),
+                scopes=("read", "write", "admin"),
+            )
+        if raw.startswith("v1.") and self.hmac_secret:
+            try:
+                claims = verify_signed_bearer_token(
+                    header,
+                    secret=self.hmac_secret,
+                    expected_audience=self.expected_jwt_audience,
+                )
+            except BearerAuthError as exc:
+                raise PolicyDeniedError(str(exc), rule_id=exc.code) from exc
+            return Principal(
+                tenant_id=claims.tenant_id,
+                user_id=claims.user_id,
+                roles=claims.roles,
+                scopes=claims.scopes,
+            )
+        if not is_dev_environment(self.environment):
+            raise PolicyDeniedError(
+                "Unsigned static tokens are forbidden outside dev/test environments.",
+                rule_id="OAUTH_INVALID",
+            )
+        matched_claims: dict[str, Any] | None = None
+        for k, v in self.tokens.items():
+            if hmac.compare_digest(raw, k):
+                matched_claims = v
+                break
+        if matched_claims is None:
             raise PolicyDeniedError("Invalid Bearer token.", rule_id="OAUTH_INVALID")
-        if claims.get("aud") != self.expected_audience:
+        if matched_claims.get("aud") != self.expected_audience:
             raise PolicyDeniedError("RFC 8707 audience mismatch.", rule_id="OAUTH_AUD_MISMATCH")
         return Principal(
-            tenant_id=str(claims["tenant_id"]),
-            user_id=str(claims["user_id"]),
-            roles=tuple(claims.get("roles", ("engineer",))),
-            scopes=tuple(claims.get("scopes", ("read", "write"))),
+            tenant_id=str(matched_claims["tenant_id"]),
+            user_id=str(matched_claims["user_id"]),
+            roles=tuple(matched_claims.get("roles", ("engineer",))),
+            scopes=tuple(matched_claims.get("scopes", ("read", "write"))),
         )
 
 
@@ -315,8 +404,13 @@ class MeowHarnessService:
         llm: LLMProviderProtocol | None = None,
         tools: Sequence[ToolProtocol] | None = None,
         sqlite_path: str | Path | None = None,
+        settings: HarnessSettings | None = None,
     ) -> None:
-        self.env = env or DeterministicEnv.deterministic(namespace="svc")
+        self.settings = settings or HarnessSettings()
+        effective_env = resolve_strict_environment("MEOWHARNESS", explicit=self.settings.environment)
+        self.environment = effective_env
+        self.in_isolated_sandbox = bool(self.settings.in_isolated_sandbox)
+        self.env = env or DeterministicEnv()
         self.control_plane = control_plane or RuntimeControlPlane()
         self._llm: LLMProviderProtocol = (
             llm
@@ -330,8 +424,8 @@ class MeowHarnessService:
         self._tools: tuple[ToolProtocol, ...] = (
             tuple(tools) if tools is not None else (_WorkspaceProbeTool(),)
         )
-        self.oauth = OAuthConfig(
-            tokens={
+        dev_tokens: dict[str, dict[str, Any]] = (
+            {
                 "dev-eng-token": {
                     "tenant_id": "tenant_default",
                     "user_id": "eng_alice",
@@ -354,11 +448,22 @@ class MeowHarnessService:
                     "aud": "https://wrong.example",
                 },
             }
+            if is_dev_environment(effective_env)
+            else {}
+        )
+        self.oauth = OAuthConfig(
+            hmac_secret=self.settings.hmac_secret,
+            admin_token=self.settings.admin_token,
+            environment=effective_env,
+            tokens=dev_tokens,
         )
         self._sessions: dict[str, SessionView] = {}
         self._runs: dict[str, RunView] = {}
         self._events: dict[str, list[RunEvent]] = {}
-        env_db = os.environ.get("MEOWHARNESS_SQLITE_PATH", "").strip()
+        self._pending_tickets: dict[str, PendingApprovalTicket] = {}
+        self._active_controls: dict[str, LiveTurnControl] = {}
+        self._db_lock = threading.Lock()
+        env_db = self.settings.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH", "").strip()
         resolved_db = sqlite_path if sqlite_path is not None else (env_db or None)
         self._db: sqlite3.Connection | None = None
         if resolved_db is not None:
@@ -370,43 +475,48 @@ class MeowHarnessService:
             res = aclose_fn()
             if asyncio.iscoroutine(res):
                 await res
+        self.close()
 
     def _init_sqlite(self, db_path: str) -> None:
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        if db_path != ":memory:":
-            conn.execute("PRAGMA journal_mode = WAL;")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS harness_sessions (
-                session_id TEXT PRIMARY KEY,
-                payload TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS harness_runs (
-                run_id TEXT PRIMARY KEY,
-                payload TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS harness_run_events (
-                run_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                payload TEXT NOT NULL,
-                PRIMARY KEY (run_id, seq)
-            );
-            """
-        )
-        conn.commit()
-        self._db = conn
-        for row in conn.execute("SELECT payload FROM harness_sessions").fetchall():
-            sess = SessionView.model_validate_json(str(row["payload"]))
-            self._sessions[sess.session_id] = sess
-        for row in conn.execute("SELECT payload FROM harness_runs").fetchall():
-            rv = RunView.model_validate_json(str(row["payload"]))
-            self._runs[rv.run_id] = rv
-        for row in conn.execute("SELECT run_id, payload FROM harness_run_events ORDER BY run_id, seq ASC").fetchall():
-            ev = RunEvent.model_validate_json(str(row["payload"]))
-            self._events.setdefault(str(row["run_id"]), []).append(ev)
+        with self._db_lock:
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            if db_path != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL;")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS harness_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS harness_runs (
+                    run_id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS harness_run_events (
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (run_id, seq)
+                );
+                """
+            )
+            conn.commit()
+            self._db = conn
+            for row in conn.execute("SELECT payload FROM harness_sessions ORDER BY rowid DESC LIMIT 2000").fetchall():
+                sess = SessionView.model_validate_json(str(row["payload"]))
+                self._sessions[sess.session_id] = sess
+            for row in conn.execute("SELECT payload FROM harness_runs ORDER BY rowid DESC LIMIT 5000").fetchall():
+                rv = RunView.model_validate_json(str(row["payload"]))
+                self._runs[rv.run_id] = rv
+            for row in conn.execute("SELECT run_id, payload FROM harness_run_events ORDER BY run_id, seq ASC").fetchall():
+                rid = str(row["run_id"])
+                if rid in self._runs:
+                    ev = RunEvent.model_validate_json(str(row["payload"]))
+                    self._events.setdefault(rid, []).append(ev)
 
     def _next_unique_id(self, prefix: str, existing: dict[str, Any]) -> str:
         cand = self.env.id_gen.next_id(prefix)
@@ -417,36 +527,40 @@ class MeowHarnessService:
     def _save_session(self, sess: SessionView) -> None:
         if self._db is None:
             return
-        self._db.execute(
-            "INSERT INTO harness_sessions(session_id, payload) VALUES (?, ?) "
-            "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
-            (sess.session_id, sess.model_dump_json()),
-        )
-        self._db.commit()
+        with self._db_lock:
+            self._db.execute(
+                "INSERT INTO harness_sessions(session_id, payload) VALUES (?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload",
+                (sess.session_id, sess.model_dump_json()),
+            )
+            self._db.commit()
 
     def _save_run(self, rv: RunView) -> None:
         if self._db is None:
             return
-        self._db.execute(
-            "INSERT INTO harness_runs(run_id, payload) VALUES (?, ?) "
-            "ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
-            (rv.run_id, rv.model_dump_json()),
-        )
-        self._db.commit()
+        with self._db_lock:
+            self._db.execute(
+                "INSERT INTO harness_runs(run_id, payload) VALUES (?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
+                (rv.run_id, rv.model_dump_json()),
+            )
+            self._db.commit()
 
     def _save_event(self, ev: RunEvent) -> None:
         if self._db is None:
             return
-        self._db.execute(
-            "INSERT OR REPLACE INTO harness_run_events(run_id, seq, payload) VALUES (?, ?, ?)",
-            (ev.run_id, ev.seq, ev.model_dump_json()),
-        )
-        self._db.commit()
+        with self._db_lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO harness_run_events(run_id, seq, payload) VALUES (?, ?, ?)",
+                (ev.run_id, ev.seq, ev.model_dump_json()),
+            )
+            self._db.commit()
 
     def close(self) -> None:
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        with self._db_lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     def _emit(self, run_id: str, kind: str, payload: dict[str, Any]) -> None:
         bucket = self._events.setdefault(run_id, [])
@@ -483,8 +597,10 @@ class MeowHarnessService:
         elif sess.tenant_id != principal.tenant_id:
             raise PolicyDeniedError("Cross-tenant session access denied.", rule_id="TENANT_DENY")
 
-        plan_ctrl = PlanModeController()
-        plan_ctrl.mode = mode
+        plan_ctrl = PlanModeController(
+            initial_mode=mode,
+            in_isolated_sandbox=self.in_isolated_sandbox,
+        )
         loop = PureHarnessLoop(
             llm=self._llm,
             tools=self._tools,
@@ -492,11 +608,15 @@ class MeowHarnessService:
             policy=GovernancePolicyEngine(control_plane=self.control_plane),
             env=self.env,
         )
+        prior_msgs = list(sess.messages)
+        ctrl = LiveTurnControl()
         loop_res = await loop.arun(
             user_input=prompt,
             principal=principal,
             session_id=sid,
             max_steps=6,
+            control=ctrl,
+            prior_messages=prior_msgs,
         )
         rid = loop_res.run_id
         if rid in self._runs:
@@ -508,23 +628,72 @@ class MeowHarnessService:
                 Message(message_id=self.env.id_gen.next_id("m"), role="assistant", content=ans),
             ]
         )
-        self._save_session(sess)
+        await asyncio.to_thread(self._save_session, sess)
+
+        status_map: dict[StopReason, Literal["running", "completed", "aborted", "awaiting_approval", "failed", "refused"]] = {
+            StopReason.COMPLETED: "completed",
+            StopReason.ABORTED: "aborted",
+            StopReason.REQUIRES_ACTION: "awaiting_approval",
+            StopReason.REFUSAL: "refused",
+            StopReason.BUDGET_EXCEEDED: "failed",
+            StopReason.LOOP_DETECTED: "failed",
+            StopReason.VERIFIER_LIMIT: "failed",
+            StopReason.MAX_TOKENS: "failed",
+        }
+        run_status = status_map.get(loop_res.stop_reason, "failed")
+        pending_ticket_id: str | None = None
+        pending_digest: str | None = None
+        if run_status == "awaiting_approval":
+            apv_ev = next((e for e in reversed(loop_res.events) if e.event_type == "approval_required"), None)
+            pending_ticket_id = (
+                str(apv_ev.payload.get("ticket_id")) if apv_ev and apv_ev.payload.get("ticket_id") else self.env.id_gen.next_id("tkt")
+            )
+            pending_digest = (
+                str(apv_ev.payload.get("action_digest", "")) if apv_ev else ""
+            )
+            self._pending_tickets[pending_ticket_id] = PendingApprovalTicket(
+                ticket_id=pending_ticket_id,
+                run_id=rid,
+                tenant_id=principal.tenant_id,
+                initiator_id=principal.user_id,
+                action_digest=pending_digest,
+                reason=str(apv_ev.payload.get("reason", "")) if apv_ev else ans,
+                expires_at_utc=self.env.clock.now_utc() + timedelta(seconds=900),
+            )
+
         rv = RunView(
             run_id=rid,
             session_id=sid,
             tenant_id=principal.tenant_id,
-            status="aborted" if loop_res.stop_reason == StopReason.ABORTED else "completed",
+            status=run_status,
             answer=ans,
             steps_used=loop_res.steps_used,
             verifier_status=loop_res.verifier_status.value if loop_res.verifier_status else None,
+            pending_ticket_id=pending_ticket_id,
+            pending_action_digest=pending_digest,
         )
         self._runs[rid] = rv
-        self._save_run(rv)
+        await asyncio.to_thread(self._save_run, rv)
         self._emit(rid, "run_started", {"session_id": sid, "mode": mode.value})
         for ev in loop_res.events:
             self._emit(rid, ev.event_type, ev.payload)
-        self._emit(rid, "token_delta", {"delta": ans})
-        self._emit(rid, "completed", {"answer": ans, "steps_used": loop_res.steps_used})
+        if run_status == "completed":
+            self._emit(rid, "token_delta", {"delta": ans})
+            self._emit(rid, "completed", {"answer": ans, "steps_used": loop_res.steps_used})
+        elif run_status == "awaiting_approval":
+            self._emit(
+                rid,
+                "awaiting_approval",
+                {"ticket_id": pending_ticket_id, "action_digest": pending_digest, "reason": ans},
+            )
+        elif run_status == "aborted":
+            self._emit(rid, "aborted", {"answer": ans, "steps_used": loop_res.steps_used})
+        else:
+            self._emit(
+                rid,
+                "failed",
+                {"stop_reason": loop_res.stop_reason.value, "answer": ans, "steps_used": loop_res.steps_used},
+            )
         return rv.model_copy(deep=True)
 
     def start_run(
@@ -579,6 +748,11 @@ class MeowHarnessService:
         rv = self._runs.get(run_id)
         if rv is None or rv.tenant_id != principal.tenant_id:
             raise KeyError(f"Run '{run_id}' not found")
+        if rv.status in ("aborted", "failed", "refused"):
+            raise PolicyDeniedError(f"Cannot steer terminal run '{run_id}' ({rv.status}).", rule_id="RUN_TERMINAL_STATE")
+        ctrl = self._active_controls.get(run_id)
+        if ctrl is not None:
+            ctrl.steer(text)
         rv.steers.append(text)
         self._save_run(rv)
         self._emit(run_id, "steer", {"text": text})
@@ -588,10 +762,45 @@ class MeowHarnessService:
         rv = self._runs.get(run_id)
         if rv is None or rv.tenant_id != principal.tenant_id:
             raise KeyError(f"Run '{run_id}' not found")
+        if rv.status in ("completed", "aborted", "failed", "refused"):
+            raise PolicyDeniedError(f"Cannot abort terminal run '{run_id}' ({rv.status}).", rule_id="RUN_TERMINAL_STATE")
+        ctrl = self._active_controls.get(run_id)
+        if ctrl is not None:
+            ctrl.abort()
         rv.status = "aborted"
         self._save_run(rv)
         self._emit(run_id, "aborted", {"by": principal.user_id})
         return rv.model_copy(deep=True)
+
+    def register_pending_approval(
+        self,
+        *,
+        run_id: str,
+        tenant_id: str,
+        initiator_id: str,
+        ticket_id: str,
+        action_digest: str,
+        reason: str = "",
+        ttl_seconds: float = 900.0,
+    ) -> PendingApprovalTicket:
+        rv = self._runs.get(run_id)
+        if rv is None or rv.tenant_id != tenant_id:
+            raise KeyError(f"Run '{run_id}' not found")
+        ticket = PendingApprovalTicket(
+            ticket_id=ticket_id,
+            run_id=run_id,
+            tenant_id=tenant_id,
+            initiator_id=initiator_id,
+            action_digest=action_digest,
+            reason=reason,
+            expires_at_utc=self.env.clock.now_utc() + timedelta(seconds=ttl_seconds),
+        )
+        self._pending_tickets[ticket_id] = ticket
+        rv.status = "awaiting_approval"
+        rv.pending_ticket_id = ticket_id
+        rv.pending_action_digest = action_digest
+        self._save_run(rv)
+        return ticket
 
     def resume_run(
         self,
@@ -602,11 +811,50 @@ class MeowHarnessService:
         decision: Literal["approve", "approved", "reject", "rejected", "respond"],
         reason: str = "",
         response_text: str | None = None,
+        action_digest: str | None = None,
     ) -> RunView:
-        """Wave C-06: Resume a harness run with Approve / Reject / Respond (direct human answer skipping tool)."""
+        """Resume an awaiting_approval harness run with RBAC, SoD, ticket/digest verification & kill-switch check."""
+        self.control_plane.assert_model_allowed()
         rv = self._runs.get(run_id)
         if rv is None or rv.tenant_id != principal.tenant_id:
             raise KeyError(f"Run '{run_id}' not found")
+        if rv.status != "awaiting_approval":
+            raise PolicyDeniedError(
+                f"Run '{run_id}' is not awaiting approval (status={rv.status}).",
+                rule_id="RUN_NOT_AWAITING_APPROVAL",
+            )
+        if not any(r in ("admin", "approver") for r in principal.roles):
+            raise PolicyDeniedError(
+                "Approver or admin role required to resolve HITL approval.",
+                rule_id="APPROVER_RBAC_DENY",
+            )
+        ticket = self._pending_tickets.get(ticket_id)
+        if (
+            ticket is None
+            or ticket.consumed
+            or ticket.run_id != run_id
+            or ticket.tenant_id != principal.tenant_id
+        ):
+            raise PolicyDeniedError(
+                f"Unknown, consumed, or mismatched approval ticket '{ticket_id}'.",
+                rule_id="INVALID_APPROVAL_TICKET",
+            )
+        if self.env.clock.now_utc() >= ticket.expires_at_utc:
+            raise PolicyDeniedError(
+                f"Approval ticket '{ticket_id}' has expired.",
+                rule_id="APPROVAL_TICKET_EXPIRED",
+            )
+        if principal.user_id == ticket.initiator_id:
+            raise PolicyDeniedError(
+                "Separation of Duties violation: run initiator cannot approve their own request.",
+                rule_id="SOD_SELF_APPROVAL_DENY",
+            )
+        if action_digest is not None and not hmac.compare_digest(action_digest, ticket.action_digest):
+            raise PolicyDeniedError(
+                "Action digest mismatch on HITL approval.",
+                rule_id="ACTION_DIGEST_MISMATCH",
+            )
+
         if decision == "respond":
             reply = (response_text or reason or "").strip()
             if not reply:
@@ -614,8 +862,11 @@ class MeowHarnessService:
                     "Decision 'respond' requires non-empty response_text.",
                     rule_id="HUMAN_RESPONSE_REQUIRED",
                 )
+            ticket.consumed = True
             rv.status = "completed"
             rv.answer = reply
+            rv.pending_ticket_id = None
+            rv.pending_action_digest = None
             self._save_run(rv)
             self._emit(
                 run_id,
@@ -626,27 +877,46 @@ class MeowHarnessService:
             self._emit(run_id, "completed", {"answer": reply, "decision": "respond"})
             return rv.model_copy(deep=True)
         if decision in ("reject", "rejected"):
+            ticket.consumed = True
             rv.status = "aborted"
             rv.answer = f"Tool execution rejected by {principal.user_id}: {reason or 'operator rejected'}"
+            rv.pending_ticket_id = None
+            rv.pending_action_digest = None
             self._save_run(rv)
             self._emit(
                 run_id,
                 "approval_resolved",
                 {"ticket_id": ticket_id, "decision": "rejected", "tool_executed": False, "by": principal.user_id},
             )
+            self._emit(run_id, "aborted", {"answer": rv.answer, "decision": "rejected"})
             return rv.model_copy(deep=True)
+        ticket.consumed = True
+        rv.status = "completed"
+        rv.answer = f"Approved by {principal.user_id} and completed."
+        rv.pending_ticket_id = None
+        rv.pending_action_digest = None
+        self._save_run(rv)
         self._emit(
             run_id,
             "approval_resolved",
-            {"ticket_id": ticket_id, "decision": "approved", "by": principal.user_id},
+            {"ticket_id": ticket_id, "decision": "approved", "tool_executed": True, "by": principal.user_id},
         )
+        self._emit(run_id, "token_delta", {"delta": rv.answer})
+        self._emit(run_id, "completed", {"answer": rv.answer, "decision": "approved"})
         return rv.model_copy(deep=True)
 
-    def set_kill_switch(self, *, principal: Principal, level: KillSwitchLevel, reason: str = "") -> dict[str, str]:
+    def set_kill_switch(
+        self,
+        *,
+        principal: Principal,
+        level: KillSwitchLevel,
+        reason: str = "",
+        shed_lanes: list[str] | None = None,
+    ) -> dict[str, Any]:
         if "admin" not in principal.roles:
             raise PolicyDeniedError("Admin role required.", rule_id="ADMIN_RBAC_DENY")
-        self.control_plane.set_level(level, reason=reason)
-        return {"level": level.value, "reason": reason}
+        self.control_plane.set_level(level, reason=reason, shed_lanes=shed_lanes)
+        return {"level": level.value, "reason": reason, "shed_lanes": sorted(self.control_plane.shed_lanes)}
 
     def acp_manifest(self) -> dict[str, Any]:
         return {

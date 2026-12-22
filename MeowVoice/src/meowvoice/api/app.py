@@ -35,21 +35,23 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
+from meowcore.config_base import resolve_allowed_hosts, resolve_strict_environment
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
 from meowcore.http_ops import MCPBearerAuthMiddleware, install_standard_http_governance
 from meowcore.protocol import (
     BearerAuthError,
     KillSwitchPayload,
-    make_bearer_admin_dependency,
     verify_signed_bearer_token,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from meowvoice import __version__
-from meowvoice.config import EngineMode, VoiceSettings
+from meowvoice.config import EngineMode, RuntimeProfile, VoiceSettings
 from meowvoice.evaluation.runner import VoiceEvalHarness
+from meowvoice.media_worker.mute_privacy import MuteControlQueueSaturatedError
 from meowvoice.models import AudioCodec, AudioFormat, KillSwitchLevel
+from meowvoice.observability.budget import BudgetExhaustedError
 from meowvoice.runtime import MeowVoiceRuntime
 from meowvoice.transport import (
     CallProtocolAllowlist,
@@ -63,10 +65,13 @@ from meowvoice.transport import (
     verify_plivo_v3_signature,
     verify_twilio_signature,
 )
+from meowvoice.transport.realtime_bridges import TwilioMediaStreamBridge
 
 
 class CreateSessionRequest(BaseModel):
-    tenant_id: str = "org-default"
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str | None = None
     direction: Literal["inbound", "outbound", "webrtc"] = "webrtc"
     engine_mode: EngineMode | None = None
     codec: AudioCodec | None = None
@@ -76,6 +81,8 @@ class CreateSessionRequest(BaseModel):
 
 
 class TurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     utterance: str
     use_scripted: bool = False
     front_brain_delegated: bool = False
@@ -83,6 +90,8 @@ class TurnRequest(BaseModel):
 
 
 class SteerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["barge_in", "mute", "unmute", "text"] = "barge_in"
     text: str = ""
     played_ms: float | None = None
@@ -90,13 +99,19 @@ class SteerRequest(BaseModel):
 
 
 class ApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     ticket_id: str
     decision: Literal["approved", "rejected"]
     hmac_challenge: str
     expected_plan_hash: str | None = None
+    approver_key_id: str | None = None
+    ed25519_signature_b64url: str | None = None
 
 
 class WebRtcOfferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     session_id: str
     sdp: str
     preferred_codec: AudioCodec = AudioCodec.OPUS_FRAME
@@ -111,18 +126,35 @@ _VOICE_KS_MAP: dict[StandardKillSwitchLevel, KillSwitchLevel] = {
 
 
 class EvalRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     runs_per_case: int = Field(default=3, ge=1, le=10)
+
+
+class _VoiceCaller:
+    __slots__ = ("tenant_id", "user_id", "roles", "is_admin")
+
+    def __init__(self, *, tenant_id: str, user_id: str, roles: tuple[str, ...], is_admin: bool) -> None:
+        self.tenant_id = tenant_id
+        self.user_id = user_id
+        self.roles = roles
+        self.is_admin = is_admin
 
 
 def create_app(
     runtime: MeowVoiceRuntime | None = None,
     *,
     rate_limit_rpm: int | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> FastAPI:
     from meowvoice.api.mcp_server import build_mcp_server
 
     rt = runtime or MeowVoiceRuntime(VoiceSettings())
-    mcp_server = build_mcp_server(rt)
+    effective_env = resolve_strict_environment(
+        "MEOWVOICE",
+        explicit="production" if rt.settings.profile == RuntimeProfile.PRODUCTION else rt.settings.environment,
+    )
+    mcp_server = build_mcp_server(rt, stdio_mode=False)
     mcp_http_app = mcp_server.http_app(path="/", stateless_http=True, transport="streamable-http")
 
     @asynccontextmanager
@@ -130,7 +162,10 @@ def create_app(
         async with AsyncExitStack() as stack:
             if hasattr(mcp_http_app, "lifespan") and mcp_http_app.lifespan is not None:
                 await stack.enter_async_context(mcp_http_app.lifespan(mcp_http_app))
-            yield
+            try:
+                yield
+            finally:
+                await rt.aclose()
 
     app = FastAPI(
         title="MeowVoice Realtime Full-Duplex Voice & Audio/Video Gateway",
@@ -139,20 +174,76 @@ def create_app(
     )
     app.state.runtime = rt
     app.state.mcp_server = mcp_server
-    require_admin = make_bearer_admin_dependency(admin_token=rt.settings.admin_bearer_token)
 
-    def _verify_mcp_bearer(auth: str | None) -> dict[str, Any]:
+    def _authenticate_bearer(auth: str | None) -> _VoiceCaller:
         if not auth or not auth.startswith("Bearer "):
             raise BearerAuthError("AUTH_CONTEXT_MISSING", "Missing Bearer token", status_code=401)
         raw = auth.removeprefix("Bearer ").strip()
-        if _hmac.compare_digest(raw, rt.settings.auth_bearer_token) or _hmac.compare_digest(
-            raw, rt.settings.admin_bearer_token
-        ):
-            return {"principal": "meowvoice_static_bearer"}
-        verify_signed_bearer_token(
-            auth, secret=rt.settings.hitl_hmac_secret, expected_audience="meowvoice"
-        )
-        return {"principal": "meowvoice_signed_bearer"}
+        if not raw:
+            raise BearerAuthError("AUTH_CONTEXT_MISSING", "Empty Bearer token", status_code=401)
+        if _hmac.compare_digest(raw, rt.settings.admin_bearer_token):
+            return _VoiceCaller(
+                tenant_id="org-default",
+                user_id="voice_admin",
+                roles=("admin", "approver"),
+                is_admin=True,
+            )
+        if _hmac.compare_digest(raw, rt.settings.auth_bearer_token):
+            return _VoiceCaller(
+                tenant_id="org-default",
+                user_id="voice_user",
+                roles=("operator",),
+                is_admin=False,
+            )
+        secrets_to_try = [rt.settings.effective_bearer_hmac_secret]
+        if rt.settings.hitl_hmac_secret not in secrets_to_try:
+            secrets_to_try.append(rt.settings.hitl_hmac_secret)
+        last_err: BearerAuthError | None = None
+        for sec in secrets_to_try:
+            try:
+                claims = verify_signed_bearer_token(auth, secret=sec, expected_audience="meowvoice")
+                return _VoiceCaller(
+                    tenant_id=claims.tenant_id,
+                    user_id=claims.user_id,
+                    roles=claims.roles,
+                    is_admin="admin" in claims.roles,
+                )
+            except BearerAuthError as exc:
+                last_err = exc
+        raise last_err or BearerAuthError("INVALID_BEARER_TOKEN", "Invalid Bearer token", status_code=401)
+
+    def _require_caller(authorization: str | None = Header(default=None)) -> _VoiceCaller:
+        try:
+            return _authenticate_bearer(authorization)
+        except BearerAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.code) from exc
+
+    caller_dep: Any = Depends(_require_caller)
+
+    def _require_admin(caller: _VoiceCaller = caller_dep) -> _VoiceCaller:
+        if not caller.is_admin:
+            raise HTTPException(status_code=403, detail="ADMIN_ROLE_REQUIRED")
+        return caller
+
+    admin_dep: Any = Depends(_require_admin)
+
+    def _require_tenant_session(session_id: str, caller: _VoiceCaller) -> Any:
+        try:
+            ctx = rt.get_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if ctx.tenant_id != caller.tenant_id:
+            raise HTTPException(status_code=403, detail="CROSS_TENANT_SESSION_ACCESS_DENIED")
+        return ctx
+
+    def _verify_mcp_bearer(auth: str | None) -> dict[str, Any]:
+        caller = _authenticate_bearer(auth)
+        return {
+            "tenant_id": caller.tenant_id,
+            "user_id": caller.user_id,
+            "roles": list(caller.roles),
+            "is_admin": caller.is_admin,
+        }
 
     app.add_middleware(MCPBearerAuthMiddleware, verifier=_verify_mcp_bearer, require_auth=True)
 
@@ -172,7 +263,12 @@ def create_app(
         }
 
     @app.post("/v1/sessions")
-    async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
+    async def create_session(
+        req: CreateSessionRequest,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        if req.tenant_id and req.tenant_id != caller.tenant_id:
+            raise HTTPException(status_code=403, detail="CROSS_TENANT_ACCESS_DENIED")
         fmt = (
             AudioFormat(
                 codec=req.codec or AudioCodec.PCM16,
@@ -183,10 +279,11 @@ def create_app(
         )
         try:
             ctx = await rt.create_session(
-                tenant_id=req.tenant_id,
+                tenant_id=caller.tenant_id,
                 direction=req.direction,
                 engine_mode=req.engine_mode,
                 audio_format=fmt,
+                initiator_id=caller.user_id,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -194,12 +291,22 @@ def create_app(
         initial_turn: dict[str, Any] | None = None
         initial_input = req.prompt or req.query
         if initial_input:
-            initial_turn = await rt.process_user_turn(
-                ctx.session_id,
-                utterance=initial_input,
-                use_scripted=True,
-                front_brain_delegated=True,
-            )
+            try:
+                initial_turn = await rt.process_user_turn(
+                    ctx.session_id,
+                    utterance=initial_input,
+                    use_scripted=True,
+                    front_brain_delegated=True,
+                )
+            except BudgetExhaustedError as exc:
+                await rt.close_session(ctx.session_id)
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            except PermissionError as exc:
+                await rt.close_session(ctx.session_id)
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                await rt.close_session(ctx.session_id)
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         summary = await rt.summarize_session(ctx.session_id)
         return {
@@ -212,21 +319,18 @@ def create_app(
         }
 
     @app.get("/v1/sessions")
-    async def list_sessions() -> dict[str, Any]:
+    async def list_sessions(caller: _VoiceCaller = caller_dep) -> dict[str, Any]:
         items = await rt.list_sessions()
-        return {"sessions": [s.model_dump() for s in items]}
+        return {"sessions": [s.model_dump() for s in items if s.tenant_id == caller.tenant_id]}
 
     @app.get("/v1/sessions/{session_id}/stream")
     async def stream_control_events(
         session_id: str,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         once: bool = False,
+        caller: _VoiceCaller = caller_dep,
     ) -> Response:
-        try:
-            rt.get_session(session_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
+        _require_tenant_session(session_id, caller)
         after_seq = int(last_event_id) if (last_event_id and last_event_id.isdigit()) else 0
         if once:
             frames = "".join(
@@ -242,7 +346,12 @@ def create_app(
         )
 
     @app.post("/v1/sessions/{session_id}/turn")
-    async def process_turn(session_id: str, req: TurnRequest) -> dict[str, Any]:
+    async def process_turn(
+        session_id: str,
+        req: TurnRequest,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        _require_tenant_session(session_id, caller)
         try:
             return await rt.process_user_turn(
                 session_id,
@@ -251,67 +360,97 @@ def create_app(
                 front_brain_delegated=req.front_brain_delegated,
                 silence_elapsed_ms=req.silence_elapsed_ms,
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except BudgetExhaustedError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/v1/sessions/{session_id}/steer")
-    async def steer_session(session_id: str, req: SteerRequest) -> dict[str, Any]:
-        try:
-            ctx = rt.get_session(session_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    async def steer_session(
+        session_id: str,
+        req: SteerRequest,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        ctx = _require_tenant_session(session_id, caller)
+        if ctx.status == "closed":
+            raise HTTPException(status_code=403, detail="SESSION_CLOSED")
 
         if req.action == "barge_in":
-            return await rt.handle_barge_in(
-                session_id,
-                provisional_transcript=req.text,
-                played_ms=req.played_ms,
-            )
+            try:
+                return await rt.handle_barge_in(
+                    session_id,
+                    provisional_transcript=req.text,
+                    played_ms=req.played_ms,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
         if req.action in ("mute", "unmute"):
-            res = ctx.mute.set_muted(req.action == "mute", current_seq=req.seq)
+            try:
+                res = ctx.mute.set_muted(req.action == "mute", current_seq=req.seq)
+            except MuteControlQueueSaturatedError as exc:
+                await rt.close_session(session_id)
+                raise HTTPException(status_code=503, detail=f"MUTE_QUEUE_SATURATED_SESSION_CLOSED:{exc}") from exc
             rt.control_bus.publish(
                 session_id,
                 "state_delta",
                 {"muted": res.is_muted, "generation": res.generation},
             )
             return {"muted": res.is_muted, "generation": res.generation, "buffers_reset": res.buffers_reset}
-        return await rt.process_user_turn(session_id, utterance=req.text, use_scripted=True)
+        try:
+            return await rt.process_user_turn(session_id, utterance=req.text, use_scripted=True)
+        except BudgetExhaustedError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/v1/sessions/{session_id}/approve")
-    async def approve_session_ticket(session_id: str, req: ApproveRequest) -> dict[str, Any]:
-        try:
-            res = await rt.resolve_approval(
-                session_id,
-                ticket_id=req.ticket_id,
-                decision=req.decision,
-                hmac_challenge=req.hmac_challenge,
-                expected_plan_hash=req.expected_plan_hash,
-            )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    async def approve_session_ticket(
+        session_id: str,
+        req: ApproveRequest,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        _require_tenant_session(session_id, caller)
+        res = await rt.resolve_approval(
+            session_id,
+            ticket_id=req.ticket_id,
+            decision=req.decision,
+            hmac_challenge=req.hmac_challenge,
+            expected_plan_hash=req.expected_plan_hash,
+            approver_id=caller.user_id,
+            approver_key_id=req.approver_key_id,
+            ed25519_signature_b64url=req.ed25519_signature_b64url,
+        )
         if not res.get("ok"):
             raise HTTPException(status_code=403, detail=res.get("code", "APPROVAL_REJECTED"))
         return res
 
     @app.post("/v1/sessions/{session_id}/abort")
-    async def abort_session(session_id: str) -> dict[str, Any]:
-        try:
-            summary = await rt.close_session(session_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    async def abort_session(
+        session_id: str,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        _require_tenant_session(session_id, caller)
+        summary = await rt.close_session(session_id)
         return {"aborted": True, "session": summary.model_dump()}
 
     @app.post("/v1/voice/webrtc/offer")
-    async def webrtc_offer(req: WebRtcOfferRequest) -> dict[str, Any]:
+    async def webrtc_offer(
+        req: WebRtcOfferRequest,
+        caller: _VoiceCaller = caller_dep,
+    ) -> dict[str, Any]:
+        ctx = _require_tenant_session(req.session_id, caller)
+        if ctx.status == "closed":
+            raise HTTPException(status_code=403, detail="SESSION_CLOSED")
+        # Hang up any prior WebRTC call before accepting a new offer (prevents active_calls leak)
+        if ctx.active_webrtc_call_id:
+            rt.webrtc.hang_up(ctx.active_webrtc_call_id, ignore_ended_call=True)
+            ctx.active_webrtc_call_id = None
         try:
-            ctx = rt.get_session(req.session_id)
             offer_res = rt.webrtc.accept_offer(
                 session_id=req.session_id,
                 offer_sdp=req.sdp,
                 preferred_codec=req.preferred_codec,
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except WebRtcSignalingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -328,7 +467,12 @@ def create_app(
 
     @app.post("/v1/telephony/{provider}/webhook")
     async def telephony_webhook(provider: str, request: Request) -> Response:
-        host_hdr = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        client_host = request.client.host if request.client else ""
+        # Only trust X-Forwarded-Host when request arrives from an explicitly trusted reverse proxy!
+        if client_host and client_host in rt.settings.trusted_proxy_ips:
+            host_hdr = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+        else:
+            host_hdr = request.headers.get("host") or ""
         try:
             validated_host = validate_host_header(host_hdr, rt.settings.allowed_hosts)
         except TelephonySecurityError as exc:
@@ -375,7 +519,10 @@ def create_app(
             sig = request.headers.get("telnyx-signature-ed25519", "")
             if not rt.settings.telnyx_public_key_hex:
                 raise HTTPException(status_code=403, detail="TELNYX_PUBKEY_NOT_CONFIGURED")
-            pub_bytes = bytes.fromhex(rt.settings.telnyx_public_key_hex)
+            try:
+                pub_bytes = bytes.fromhex(rt.settings.telnyx_public_key_hex)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail="INVALID_TELNYX_PUBKEY_HEX") from exc
             if not rt.telnyx_verifier.verify(
                 public_key_bytes=pub_bytes,
                 timestamp_header=ts,
@@ -387,7 +534,10 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Unsupported telephony provider: {provider}")
 
         fmt = negotiated_telephony_format(norm_provider)
-        ctx = await rt.create_session(direction="inbound", audio_format=fmt)
+        try:
+            ctx = await rt.create_session(direction="inbound", audio_format=fmt)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         ephemeral_stream_token = rt.ws_governor.issue_ephemeral_stream_token(
             session_id=ctx.session_id,
             ttl_seconds=300,
@@ -402,18 +552,47 @@ def create_app(
     @app.websocket("/v1/voice/ws/{session_id}")
     async def realtime_voice_ws(websocket: WebSocket, session_id: str) -> None:
         client_ip = websocket.client.host if websocket.client else "unknown"
+        # Validate Origin header against CSWSH when present (browser clients)
+        origin = websocket.headers.get("origin")
+        if origin is not None:
+            allowed_origins = {o.rstrip("/").lower() for o in rt.settings.ws_allowed_origins}
+            if origin.rstrip("/").lower() not in allowed_origins:
+                await websocket.close(code=4403, reason=sanitize_ws_close_reason("WS_ORIGIN_FORBIDDEN"))
+                return
+
         await websocket.accept()
+        guard_state = None
+        twilio_bridge: TwilioMediaStreamBridge | None = None
+        token = websocket.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not token:
+            token = websocket.query_params.get("token", "")
         try:
             guard_state = rt.ws_governor.begin_handshake(client_ip)
-            token = websocket.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            # Support Twilio `<Stream>` first-frame `<Parameter name="stream_token">` authentication!
             if not token:
-                token = websocket.query_params.get("token", "")
+                first_raw = await websocket.receive_text()
+                if len(first_raw.encode("utf-8")) > rt.settings.ws_preauth_max_payload_bytes:
+                    raise WsSecurityError("PREAUTH_PAYLOAD_TOO_LARGE", "Pre-auth payload exceeded limit", 1009)
+                try:
+                    first_obj = json.loads(first_raw)
+                except json.JSONDecodeError as exc:
+                    raise WsSecurityError("WS_INVALID_JSON", "Malformed JSON in pre-auth frame", 1003) from exc
+                if isinstance(first_obj, dict) and first_obj.get("event") == "start":
+                    twilio_bridge = TwilioMediaStreamBridge()
+                    tw_ev = twilio_bridge.handle_inbound_json(first_raw)
+                    token = tw_ev.custom_parameters.get("stream_token", "")
             rt.ws_governor.authenticate(guard_state, token, session_id=session_id)
             rt.get_session(session_id)
         except (WsSecurityError, KeyError) as exc:
+            if guard_state is not None:
+                rt.ws_governor.release_pending_handshake(guard_state)
             code = exc.ws_close_code if isinstance(exc, WsSecurityError) else 4404
             err_tag = exc.code if isinstance(exc, WsSecurityError) else "SESSION_NOT_FOUND"
             await websocket.close(code=code, reason=sanitize_ws_close_reason(err_tag))
+            return
+        except WebSocketDisconnect:
+            if guard_state is not None:
+                rt.ws_governor.release_pending_handshake(guard_state)
             return
 
         try:
@@ -422,12 +601,54 @@ def create_app(
                 rt.ws_governor.check_live_session(guard_state, token, session_id=session_id)
                 if len(raw_text.encode("utf-8")) > rt.settings.ws_preauth_max_payload_bytes:
                     raise WsSecurityError("WS_PAYLOAD_TOO_LARGE", "Payload exceeded limit", 1009)
-                msg = json.loads(raw_text)
+                try:
+                    msg = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    raise WsSecurityError("WS_INVALID_JSON", "Malformed JSON frame", 1003) from exc
+                if not isinstance(msg, dict):
+                    raise WsSecurityError("WS_INVALID_FRAME", "Frame payload must be a JSON object", 1003)
+
+                # Twilio `<Stream>` media/mark/stop frames
+                if twilio_bridge is not None and "event" in msg:
+                    tw_ev = twilio_bridge.handle_inbound_json(raw_text)
+                    if tw_ev.event_type == "media":
+                        ctx = rt.get_session(session_id)
+                        if not ctx.mute.is_muted and tw_ev.pcm16_audio:
+                            ctx.vad.push_audio_frame(
+                                tw_ev.pcm16_audio,
+                                provisional_item_id=f"tw_{tw_ev.stream_sid}",
+                                assistant_is_playing=ctx.playback.is_playing,
+                            )
+                    elif tw_ev.event_type == "stop":
+                        await rt.close_session(session_id)
+                        break
+                    await websocket.send_json({"event": "ack", "received": tw_ev.event_type})
+                    continue
+
                 msg_type = str(msg.get("type", ""))
                 CallProtocolAllowlist.validate(msg_type)
 
                 if msg_type == "client.ping":
                     await websocket.send_json({"type": "server.pong", "session_id": session_id})
+                elif msg_type in ("client.mute", "client.unmute"):
+                    ctx = rt.get_session(session_id)
+                    try:
+                        mute_res = ctx.mute.set_muted(msg_type == "client.mute", current_seq=int(msg.get("seq", 1)))
+                    except MuteControlQueueSaturatedError:
+                        await rt.close_session(session_id)
+                        await websocket.close(
+                            code=1011,
+                            reason=sanitize_ws_close_reason("MUTE_QUEUE_SATURATED_SESSION_CLOSED"),
+                        )
+                        return
+                    rt.control_bus.publish(
+                        session_id,
+                        "state_delta",
+                        {"muted": mute_res.is_muted, "generation": mute_res.generation},
+                    )
+                    await websocket.send_json(
+                        {"type": "server.mute_state", "muted": mute_res.is_muted, "generation": mute_res.generation}
+                    )
                 elif msg_type == "client.text":
                     out = await rt.process_user_turn(
                         session_id,
@@ -451,18 +672,25 @@ def create_app(
             )
         except WebSocketDisconnect:
             return
+        finally:
+            if guard_state is not None:
+                rt.ws_governor.release_pending_handshake(guard_state)
 
     @app.get("/readyz")
-    async def readyz() -> dict[str, Any]:
-        return {
-            "status": "ready",
-            "ready": True,
+    async def readyz() -> Any:
+        ready = rt.kill_switch.state.level != KillSwitchLevel.GLOBAL_KILL
+        payload = {
+            "status": "ready" if ready else "draining",
+            "ready": ready,
             "service": rt.settings.service_name,
             "version": __version__,
             "kill_switch": rt.kill_switch.state.level.value,
         }
+        if not ready:
+            return JSONResponse(status_code=503, content=payload)
+        return payload
 
-    @app.post("/v1/admin/kill-switch", dependencies=[Depends(require_admin)])
+    @app.post("/v1/admin/kill-switch", dependencies=[admin_dep])
     async def set_kill_switch(req: KillSwitchPayload) -> dict[str, Any]:
         try:
             std_level = normalize_kill_switch_level(level=req.level, active=req.active)
@@ -476,18 +704,27 @@ def create_app(
             "allow_video_or_avatar": state.allow_video_or_avatar(),
             "allow_outbound_or_l2_writes": state.allow_outbound_or_l2_writes(),
             "allow_inbound_ai_voice": state.allow_inbound_ai_voice(),
+            "shed_lanes": list(req.shed_lanes or []),
         }
 
-    @app.post("/v1/eval/run")
+    @app.post("/v1/eval/run", dependencies=[admin_dep])
     async def run_eval(req: EvalRunRequest) -> dict[str, Any]:
         harness = VoiceEvalHarness(settings=rt.settings)
         return await harness.run_full_suite(runs_per_case=req.runs_per_case)
 
     app.mount("/mcp", mcp_http_app)
+    effective_hosts = (
+        allowed_hosts
+        if allowed_hosts is not None
+        else resolve_allowed_hosts("meowvoice", extra_hosts=tuple(rt.settings.allowed_hosts))
+    )
     install_standard_http_governance(
         app,
         service_name=rt.settings.service_name,
         max_requests_per_minute=rate_limit_rpm,
+        redis_url=rt.settings.redis_url,
         kill_switch_provider=lambda: rt.kill_switch.state.level.value,
+        environment=effective_env,
+        allowed_hosts=effective_hosts,
     )
     return app

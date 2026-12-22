@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -48,13 +49,13 @@ class HookOutcome(BaseModel):
 HookHandlerFn = Callable[[dict[str, Any]], Awaitable[HookOutcome] | HookOutcome]
 
 
+_HOOK_TAG_RE = re.compile(r"<(/?)\s*hook_context\b([^>]*)>", re.IGNORECASE)
+
+
 def escape_hook_context(raw_text: str) -> str:
-    """Bijectively escape <hook_context> tags to neutralize tag spoofing."""
-    return (
-        raw_text.replace("&", "&amp;")
-        .replace("<hook_context>", "&lt;hook_context&gt;")
-        .replace("</hook_context>", "&lt;/hook_context&gt;")
-    )
+    """Bijectively escape <hook_context> tags (case-insensitive, with attributes) to neutralize tag spoofing."""
+    escaped_amps = raw_text.replace("&", "&amp;")
+    return _HOOK_TAG_RE.sub(lambda m: f"&lt;{m.group(1)}hook_context{m.group(2)}&gt;", escaped_amps)
 
 
 @dataclass(slots=True)
@@ -114,6 +115,12 @@ class HookEngine:
             )
         )
 
+    def reset_for_run(self) -> None:
+        """Reset per-run counters and once-flags so prior runs never poison subsequent runs."""
+        self.stop_blocks_count = 0
+        for hook in self._hooks:
+            hook._fired = False
+
     async def dispatch(
         self,
         event: HookEvent,
@@ -125,15 +132,14 @@ class HookEngine:
             if dedup_call_id in self._post_tool_tombstones:
                 return []
             if self._store is not None:
-                newly_marked = await asyncio.to_thread(
-                    self._store.mark_dedup_once,
+                already_marked = await asyncio.to_thread(
+                    self._store.has_dedup_marker,
                     namespace="post_tool_use",
                     marker_id=dedup_call_id,
-                )
-                if not newly_marked:
+                ) if hasattr(self._store, "has_dedup_marker") else False
+                if already_marked:
                     self._post_tool_tombstones.add(dedup_call_id)
                     return []
-            self._post_tool_tombstones.add(dedup_call_id)
 
         outcomes: list[HookOutcome] = []
         for hook in self._hooks:
@@ -154,12 +160,31 @@ class HookEngine:
                         f"Hook timed out after {hook.timeout_seconds}s (fail-closed).",
                     ) from exc
                 continue
+            except Exception as exc:  # noqa: BLE001
+                if hook.on_failure == "block":
+                    raise HookBlockedError(
+                        hook.hook_id,
+                        f"Hook raised {type(exc).__name__}: {exc}",
+                    ) from exc
+                continue
             hook._fired = True
             if outcome.exit_code == 2:
                 if event == HookEvent.STOP:
                     self.stop_blocks_count += 1
                 raise HookBlockedError(hook.hook_id, outcome.stderr)
             outcomes.append(outcome)
+
+        if event == HookEvent.POST_TOOL_USE and dedup_call_id:
+            if self._store is not None:
+                newly_marked = await asyncio.to_thread(
+                    self._store.mark_dedup_once,
+                    namespace="post_tool_use",
+                    marker_id=dedup_call_id,
+                )
+                if not newly_marked:
+                    self._post_tool_tombstones.add(dedup_call_id)
+                    return []
+            self._post_tool_tombstones.add(dedup_call_id)
         return outcomes
 
 
@@ -178,24 +203,35 @@ class PlanModeController:
         self,
         *,
         mode: PermissionMode = PermissionMode.DEFAULT,
+        initial_mode: PermissionMode | None = None,
         plan_model: str = "plan-reasoner",
         act_model: str = "act-coder",
         in_isolated_sandbox: bool = False,
     ) -> None:
-        if mode == PermissionMode.BYPASS_PERMISSIONS and not in_isolated_sandbox:
-            raise PolicyDeniedError(
-                "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
-                rule_id="BYPASS_OUTSIDE_SANDBOX_DENY",
-            )
-        self.mode = mode
+        effective_mode = initial_mode if initial_mode is not None else mode
+        self.in_isolated_sandbox = in_isolated_sandbox
+        self._mode: PermissionMode = PermissionMode.DEFAULT
+        self.mode = effective_mode
         self.plan_model = plan_model
         self.act_model = act_model
-        self.in_isolated_sandbox = in_isolated_sandbox
         self.current_plan: ApprovedPlanRecord | None = None
         self._revision: int = 0
         self.auto_consecutive_blocks: int = 0
         self.auto_total_blocks: int = 0
-        self.history: list[str] = [mode.value]
+        self.history: list[str] = [self._mode.value]
+
+    @property
+    def mode(self) -> PermissionMode:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: PermissionMode) -> None:
+        if value == PermissionMode.BYPASS_PERMISSIONS and not self.in_isolated_sandbox:
+            raise PolicyDeniedError(
+                "bypassPermissions mode is ONLY permitted inside an L2/L3 isolated sandbox.",
+                rule_id="BYPASS_OUTSIDE_SANDBOX_DENY",
+            )
+        self._mode = value
 
     def active_model(self) -> str:
         """Separate Plan reasoning model vs Act execution model binding."""

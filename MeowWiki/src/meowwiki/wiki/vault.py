@@ -146,16 +146,30 @@ class ObsidianVaultSync:
                 continue
 
             existing = await self._store.get_page(ctx, fm.slug)
-            if existing is not None and existing.body.strip() == body.strip() and existing.frontmatter.title == fm.title:
-                skipped_unchanged += 1
-                continue
+            if existing is not None:
+                efm = existing.frontmatter
+                same_body = existing.body.strip() == body.strip()
+                same_meta = (
+                    efm.title == fm.title
+                    and efm.summary == fm.summary
+                    and efm.status == fm.status
+                    and efm.confidence == fm.confidence
+                    and sorted(efm.tags) == sorted(fm.tags)
+                    and sorted(efm.aliases) == sorted(fm.aliases)
+                    and sorted(efm.acl_roles) == sorted(fm.acl_roles)
+                    and efm.locked_by_human == fm.locked_by_human
+                )
+                if same_body and same_meta:
+                    skipped_unchanged += 1
+                    continue
 
             rec = WikiPageRecord(frontmatter=fm, body=body)
             saved = await self._store.save_page(
                 rec,
                 reason="human_obsidian_vault_import",
                 author_id=ctx.user_id,
-                allow_human_override=True,
+                allow_human_override=bool(ctx.acl_roles & {"admin", "steward", "engineer"}),
+                caller_ctx=ctx,
             )
             imported_slugs.append(saved.frontmatter.slug)
 

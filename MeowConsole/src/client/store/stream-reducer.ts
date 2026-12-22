@@ -84,6 +84,146 @@ function utf8ByteLength(str: string): number {
   return new TextEncoder().encode(str).length;
 }
 
+function formatLineRange(raw: unknown): string | undefined {
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const start = Number(raw[0]);
+    const end = Number(raw[1]);
+    if (Number.isFinite(start) && Number.isFinite(end)) {
+      return `L${start}-L${end}`;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Normalize camelCase or snake_case citation payloads from MeowRAG / MeowWiki / MeowVoice
+ * into canonical `CitationRecord` objects (BOTH for array `payload.citations` AND single-object frames).
+ */
+export function normalizeCitationRecord(
+  rawInput: unknown,
+  fallbackIndex: number,
+): CitationRecord | null {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+    return null;
+  }
+  const raw = rawInput as Record<string, unknown>;
+  const hasCitationFields =
+    typeof raw.handle === "string" ||
+    typeof raw.docId === "string" ||
+    typeof raw.doc_id === "string" ||
+    typeof raw.chunkId === "string" ||
+    typeof raw.chunk_id === "string" ||
+    typeof raw.slug === "string" ||
+    typeof raw.page_slug === "string" ||
+    typeof raw.title === "string" ||
+    typeof raw.verbatimQuote === "string" ||
+    typeof raw.verbatim_quote === "string" ||
+    typeof raw.quote === "string" ||
+    typeof raw.excerpt === "string";
+  if (!hasCitationFields) {
+    return null;
+  }
+
+  const rawChunkId =
+    typeof raw.chunkId === "string" && raw.chunkId.trim()
+      ? raw.chunkId.trim()
+      : typeof raw.chunk_id === "string" && raw.chunk_id.trim()
+        ? raw.chunk_id.trim()
+        : undefined;
+  const rawSlug =
+    typeof raw.slug === "string" && raw.slug.trim()
+      ? raw.slug.trim()
+      : typeof raw.page_slug === "string" && raw.page_slug.trim()
+        ? raw.page_slug.trim()
+        : undefined;
+
+  let handle: string;
+  if (typeof raw.handle === "string" && raw.handle.trim()) {
+    handle = raw.handle.trim();
+  } else if (rawChunkId) {
+    handle = rawChunkId.startsWith("chunk://") ? rawChunkId : `chunk://${rawChunkId}`;
+  } else if (rawSlug) {
+    handle = `chunk://${rawSlug}`;
+  } else {
+    handle = `chunk://${fallbackIndex}`;
+  }
+
+  const docId = String(raw.docId ?? raw.doc_id ?? rawSlug ?? "doc_live");
+  const chunkId = rawChunkId ?? rawSlug ?? handle;
+  const title = String(raw.title ?? raw.doc_title ?? rawSlug ?? raw.doc_id ?? raw.docId ?? "Grounded Evidence");
+  const lineRange = formatLineRange(raw.lineRange ?? raw.line_range);
+  const rawSourceType = raw.sourceType ?? raw.source_type;
+  const sourceType: CitationRecord["sourceType"] =
+    rawSourceType === "wiki_page" ||
+    rawSourceType === "raw_source" ||
+    rawSourceType === "pdf_page" ||
+    rawSourceType === "code_line" ||
+    rawSourceType === "rag_chunk"
+      ? rawSourceType
+      : rawSlug
+        ? "wiki_page"
+        : "rag_chunk";
+
+  const pageNoRaw = raw.pageNo ?? raw.page_no;
+  const pageNo =
+    typeof pageNoRaw === "number" && Number.isInteger(pageNoRaw) && pageNoRaw > 0
+      ? pageNoRaw
+      : undefined;
+
+  return {
+    handle,
+    docId,
+    chunkId,
+    title,
+    sectionPath:
+      typeof raw.sectionPath === "string"
+        ? raw.sectionPath
+        : typeof raw.section_path === "string"
+          ? raw.section_path
+          : undefined,
+    verbatimQuote: String(
+      raw.verbatimQuote ?? raw.verbatim_quote ?? raw.quote ?? raw.excerpt ?? "",
+    ),
+    sourceContent:
+      typeof raw.sourceContent === "string"
+        ? raw.sourceContent
+        : typeof raw.source_content === "string"
+          ? raw.source_content
+          : undefined,
+    sourceUrl:
+      typeof raw.sourceUrl === "string"
+        ? raw.sourceUrl
+        : typeof raw.source_url === "string"
+          ? raw.source_url
+          : undefined,
+    pageNo,
+    lineRange,
+    bboxVisuallyVerified: Boolean(
+      raw.bboxVisuallyVerified ?? raw.bbox_visually_verified ?? false,
+    ),
+    preBoostScore:
+      typeof raw.preBoostScore === "number"
+        ? raw.preBoostScore
+        : typeof raw.pre_boost_score === "number"
+          ? raw.pre_boost_score
+          : undefined,
+    compositeScore:
+      typeof raw.compositeScore === "number"
+        ? raw.compositeScore
+        : typeof raw.composite_score === "number"
+          ? raw.composite_score
+          : undefined,
+    verbatimVerified: Boolean(
+      raw.verbatimVerified ?? raw.verbatim_verified ?? true,
+    ),
+    staleWarning: Boolean(raw.staleWarning ?? raw.stale_warning ?? false),
+    sourceType,
+  };
+}
+
 export function applyCanonicalStreamEvent(
   state: StreamingRunState,
   ev: CanonicalStreamEvent,
@@ -103,7 +243,17 @@ export function applyCanonicalStreamEvent(
     ev.type !== "run_completed" &&
     ev.type !== "steer_accepted"
   ) {
-    return state;
+    // Advance observedTextBytes watermark for intentionally discarded old-revision frames
+    // so subsequent new-revision text_delta frames don't trigger false-positive gapDetected!
+    const nextSeen = new Set(state.seenSeqs);
+    nextSeen.add(ev.seq);
+    return {
+      ...state,
+      lastSeq: Math.max(state.lastSeq, ev.seq),
+      seenSeqs: nextSeen,
+      observedTextBytes:
+        ev.textBytes > state.observedTextBytes ? ev.textBytes : state.observedTextBytes,
+    };
   }
 
   const nextSeen = new Set(state.seenSeqs);
@@ -121,6 +271,7 @@ export function applyCanonicalStreamEvent(
   let refused = state.message.refused;
   let refusalReason = state.message.refusalReason;
   let reasoningOnlyEmptyAnswer = state.message.reasoningOnlyEmptyAnswer;
+  let needsHumanVerification = state.message.needsHumanVerification;
   const degradedBadges = [...state.message.degradedBadges];
 
   const payload = ev.payload;
@@ -239,6 +390,8 @@ export function applyCanonicalStreamEvent(
 
     case "tool_call_start": {
       const toolCallId = String(payload.toolCallId ?? `tc_${ev.seq}`);
+      const initialState: ToolInvocationState =
+        payload.state === "call" ? "call" : "partial-call";
       if (!parts.some((p) => p.type === "tool" && p.tool.toolCallId === toolCallId)) {
         parts.push({
           type: "tool",
@@ -246,7 +399,7 @@ export function applyCanonicalStreamEvent(
             toolCallId,
             toolName: String(payload.toolName ?? "unknown_tool"),
             riskTier: (payload.riskTier as "L0_READ" | "L1_REVERSIBLE_WRITE" | "L2_HIGH_RISK_WRITE" | "L3_CRITICAL_RESTRICTED") ?? "L0_READ",
-            state: "call",
+            state: initialState,
             argsRedacted:
               payload.argsRedacted && typeof payload.argsRedacted === "object"
                 ? (payload.argsRedacted as Record<string, unknown>)
@@ -349,7 +502,26 @@ export function applyCanonicalStreamEvent(
 
     case "citation_ready": {
       if (Array.isArray(payload.citations)) {
-        citations = payload.citations as CitationRecord[];
+        const normalizedList: CitationRecord[] = [];
+        for (let i = 0; i < payload.citations.length; i += 1) {
+          const item = normalizeCitationRecord(payload.citations[i], i + 1);
+          if (item) normalizedList.push(item);
+        }
+        citations = normalizedList;
+      } else {
+        const rawSingle =
+          payload.citation && typeof payload.citation === "object" && !Array.isArray(payload.citation)
+            ? payload.citation
+            : payload;
+        const normalized = normalizeCitationRecord(rawSingle, citations.length + 1);
+        if (normalized) {
+          const existingIdx = citations.findIndex((c) => c.handle === normalized.handle);
+          if (existingIdx !== -1) {
+            citations[existingIdx] = normalized;
+          } else {
+            citations.push(normalized);
+          }
+        }
       }
       break;
     }
@@ -444,9 +616,45 @@ export function applyCanonicalStreamEvent(
 
     case "run_completed": {
       finishReason = (payload.finishReason as FinishReason | undefined) ?? "stop";
-      if (finishReason === "content-filter") {
+      if (finishReason === "content-filter" || payload.refused === true) {
         refused = true;
-        refusalReason = String(payload.reason ?? "Content safety filter triggered.");
+        refusalReason = String(
+          payload.refusalReason ??
+            payload.refusal_reason ??
+            payload.reason ??
+            "Insufficient grounded evidence or safety policy refusal.",
+        );
+        parts.push({
+          type: "notice",
+          severity: "refusal",
+          code: "GROUNDING_REFUSAL",
+          message: refusalReason,
+          recoverable: true,
+        });
+      }
+      if (payload.needsHumanVerification === true || payload.needs_human_verification === true) {
+        needsHumanVerification = true;
+        if (!degradedBadges.includes("NEEDS_HUMAN_VERIFICATION")) {
+          degradedBadges.push("NEEDS_HUMAN_VERIFICATION");
+        }
+      }
+      const rawWarnings = payload.verificationWarnings ?? payload.verification_warnings;
+      if (Array.isArray(rawWarnings)) {
+        for (const w of rawWarnings) {
+          if (typeof w === "string" && w.trim()) {
+            const warningText = w.trim();
+            if (!degradedBadges.includes(`WARN:${warningText}`)) {
+              degradedBadges.push(`WARN:${warningText}`);
+            }
+            parts.push({
+              type: "notice",
+              severity: "warning",
+              code: "VERIFICATION_WARNING",
+              message: warningText,
+              recoverable: true,
+            });
+          }
+        }
       }
       // Check WeKnora orphan handles on final text parts when citations exist
       if (citations.length > 0) {
@@ -531,6 +739,7 @@ export function applyCanonicalStreamEvent(
       refused,
       refusalReason,
       reasoningOnlyEmptyAnswer,
+      needsHumanVerification,
       degradedBadges,
     },
   };

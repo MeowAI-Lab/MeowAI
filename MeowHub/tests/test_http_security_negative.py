@@ -18,7 +18,7 @@ def test_http_security_negative_kill_switch_and_scim() -> None:
                 json={"level": "global_kill"},
                 headers={"Authorization": "Bearer wrong-token"},
             ).status_code
-            == 403
+            in (401, 403)
         )
 
         # 2. Unknown kill-switch level -> fail-closed 422
@@ -31,8 +31,8 @@ def test_http_security_negative_kill_switch_and_scim() -> None:
             == 422
         )
 
-        # 3. Anonymous or wrong SCIM offboard token -> 403
-        assert client.post("/v1/scim/users/usr_1/offboard").status_code == 403
+        # 3. Anonymous or wrong SCIM offboard token -> 401 / 403
+        assert client.post("/v1/scim/users/usr_1/offboard").status_code == 401
         assert (
             client.post(
                 "/v1/scim/users/usr_1/offboard",
@@ -44,10 +44,11 @@ def test_http_security_negative_kill_switch_and_scim() -> None:
 
 def test_wave_b_metrics_and_tenant_rate_limit_429() -> None:
     app = create_control_app(rate_limit_rpm=2)
+    adm = {"Authorization": "Bearer meowhub-dev-admin-token", "X-Tenant-Id": "rl-h1"}
     with TestClient(app) as client:
         for _ in range(2):
-            assert client.get("/v1/sessions", headers={"X-Tenant-Id": "rl-h1"}).status_code == 200
-        throttled = client.get("/v1/sessions", headers={"X-Tenant-Id": "rl-h1"})
+            assert client.get("/v1/sessions", headers=adm).status_code == 200
+        throttled = client.get("/v1/sessions", headers=adm)
         assert throttled.status_code == 429
         assert int(throttled.headers["retry-after"]) >= 1
         metrics = client.get("/metrics")

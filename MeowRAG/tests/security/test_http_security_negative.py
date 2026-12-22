@@ -23,8 +23,10 @@ async def test_http_security_negative_auth_idor_host_and_kill_switch() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # 1. Untrusted Host header -> 403 DNS Rebinding Guard
-            evil_host = await client.get("/healthz", headers={"Host": "evil.attacker.example"})
+            # 1. Untrusted Host header -> 403 DNS Rebinding Guard on API routes (/healthz exempt for K8s Pod-IP probes)
+            pod_health = await client.get("/healthz", headers={"Host": "10.244.0.15:8000"})
+            assert pod_health.status_code == 200
+            evil_host = await client.get("/v1/documents", headers={"Host": "evil.attacker.example"})
             assert evil_host.status_code == 403
 
             # 2. Anonymous protected query -> 401

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from typing import Any, Literal
@@ -72,6 +73,7 @@ class StandardKillSwitchState:
     reason: str = "normal_operation"
     updated_by: str = "system"
     updated_at: str = field(default_factory=utc_now_iso)
+    shed_lanes: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -91,6 +93,7 @@ class StandardKillSwitchState:
             "reason": self.reason,
             "updated_by": self.updated_by,
             "updated_at": self.updated_at,
+            "shed_lanes": list(self.shed_lanes),
         }
 
 
@@ -111,16 +114,23 @@ class StandardKillSwitchController:
         active: bool | None = None,
         reason: str = "",
         updated_by: str = "ops",
+        shed_lanes: list[str] | tuple[str, ...] | None = None,
     ) -> StandardKillSwitchState:
         resolved = (
             level
             if isinstance(level, StandardKillSwitchLevel)
             else normalize_kill_switch_level(level=level, active=active)
         )
+        normalized_lanes = (
+            tuple(str(x).strip() for x in shed_lanes if str(x).strip())
+            if shed_lanes is not None
+            else (() if resolved == StandardKillSwitchLevel.NORMAL else self._state.shed_lanes)
+        )
         self._state = StandardKillSwitchState(
             level=resolved,
             reason=reason or f"set_{resolved.value}",
             updated_by=updated_by,
+            shed_lanes=normalized_lanes,
         )
         return self._state
 
@@ -190,11 +200,19 @@ class _TurnSiblingTracker:
 class FiveTierOpaPolicyEngine:
     """Fail-closed 5-tier policy engine with parallel sibling double-evaluation & shadow mode."""
 
-    def __init__(self, rules: list[PolicyRule] | None = None, *, shadow_mode: bool = False) -> None:
+    def __init__(
+        self,
+        rules: list[PolicyRule] | None = None,
+        *,
+        shadow_mode: bool = False,
+        max_tracked_turns: int = 2000,
+        max_shadow_audit_entries: int = 2000,
+    ) -> None:
         self._rules: list[PolicyRule] = list(rules or self.default_enterprise_rules())
         self.shadow_mode = shadow_mode
-        self._turn_trackers: dict[str, _TurnSiblingTracker] = {}
-        self.shadow_audit_log: list[dict[str, Any]] = []
+        self._max_tracked_turns = max(16, int(max_tracked_turns))
+        self._turn_trackers: OrderedDict[str, _TurnSiblingTracker] = OrderedDict()
+        self.shadow_audit_log: deque[dict[str, Any]] = deque(maxlen=max(16, int(max_shadow_audit_entries)))
 
     @staticmethod
     def default_enterprise_rules() -> list[PolicyRule]:
@@ -212,7 +230,7 @@ class FiveTierOpaPolicyEngine:
                 rule_id="org_limit_parallel_writes",
                 tier=PolicyTier.ORG,
                 priority=500,
-                tool_pattern="write",
+                tool_pattern="write|edit",
                 decision="user_approval",
                 max_writes_per_turn=2,
                 reason="ORG_BUDGET_GUARD: >2 writes in a single response require approval/deny",
@@ -264,7 +282,14 @@ class FiveTierOpaPolicyEngine:
         if tool_name in ("constructor", "__proto__", "prototype", "toString"):
             return OpaEvaluationResult("denied", "anti_prototype_guard", "PROTOTYPE_TOOL_NAME_DENIED")
 
-        tracker = self._turn_trackers.setdefault(response_turn_id, _TurnSiblingTracker())
+        tracker = self._turn_trackers.get(response_turn_id)
+        if tracker is None:
+            if len(self._turn_trackers) >= self._max_tracked_turns:
+                self._turn_trackers.popitem(last=False)
+            tracker = _TurnSiblingTracker()
+            self._turn_trackers[response_turn_id] = tracker
+        else:
+            self._turn_trackers.move_to_end(response_turn_id)
         try:
             eval_baseline = self._eval_single(tool_name=tool_name, args=args, prior_siblings=[])
             eval_with_siblings = self._eval_single(
@@ -349,12 +374,15 @@ class FiveTierOpaPolicyEngine:
 
     @staticmethod
     def _matches_tool(pattern: str, tool_name: str) -> bool:
-        p = pattern.lower()
         t = tool_name.lower()
-        if p == "*" or p == t:
-            return True
-        if p.endswith("*"):
-            return t.startswith(p[:-1])
+        for raw_p in pattern.split("|"):
+            p = raw_p.strip().lower()
+            if not p:
+                continue
+            if p == "*" or p == t:
+                return True
+            if p.endswith("*") and t.startswith(p[:-1]):
+                return True
         return False
 
 
@@ -375,8 +403,9 @@ class ToolEffectRecord(BaseModel):
 class CrashSafeToolEffectLedger:
     """Tracks external side-effects so interrupted `started` calls become `unknown_after_crash`."""
 
-    def __init__(self) -> None:
-        self._records: dict[str, ToolEffectRecord] = {}
+    def __init__(self, *, max_records: int = 10_000) -> None:
+        self._max_records = max(32, int(max_records))
+        self._records: OrderedDict[str, ToolEffectRecord] = OrderedDict()
 
     def record_started(
         self,
@@ -393,7 +422,10 @@ class CrashSafeToolEffectLedger:
             idempotency_key=idempotency_key,
             state="started",
         )
+        if tool_call_id not in self._records and len(self._records) >= self._max_records:
+            self._records.popitem(last=False)
         self._records[tool_call_id] = rec
+        self._records.move_to_end(tool_call_id)
         return rec
 
     def record_completed(self, tool_call_id: str) -> None:

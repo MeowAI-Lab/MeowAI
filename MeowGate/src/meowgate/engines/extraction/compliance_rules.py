@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -115,7 +115,16 @@ class OfflinePolicyCompiler:
 def _to_comparable_decimal(val: Any) -> Decimal:
     if isinstance(val, bool):
         raise ValueError("Boolean is not a valid numeric field value")
-    return Decimal(str(val))
+    d = Decimal(str(val).strip())
+    if not d.is_finite():
+        raise ValueError("Non-finite numeric value is not comparable")
+    return d
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return bool(a == b)
 
 
 class ZeroLlmComplianceEngine:
@@ -223,24 +232,30 @@ class ZeroLlmComplianceEngine:
         if op == "required":
             return True, f"Field '{rule.field}' present."
         if op == "eq":
-            ok = val == rule.value
+            ok = _strict_equal(val, rule.value)
             return ok, f"{val!r} == {rule.value!r}"
         if op == "neq":
-            ok = val != rule.value
+            ok = not _strict_equal(val, rule.value)
             return ok, f"{val!r} != {rule.value!r}"
         if op == "lte":
-            ok = _to_comparable_decimal(val) <= _to_comparable_decimal(rule.value)
-            return ok, f"{val} <= {rule.value}"
+            try:
+                ok = _to_comparable_decimal(val) <= _to_comparable_decimal(rule.value)
+                return ok, f"{val} <= {rule.value}"
+            except (InvalidOperation, ValueError) as exc:
+                return False, f"Invalid numeric comparison for '{rule.field}': {exc}"
         if op == "gte":
-            ok = _to_comparable_decimal(val) >= _to_comparable_decimal(rule.value)
-            return ok, f"{val} >= {rule.value}"
+            try:
+                ok = _to_comparable_decimal(val) >= _to_comparable_decimal(rule.value)
+                return ok, f"{val} >= {rule.value}"
+            except (InvalidOperation, ValueError) as exc:
+                return False, f"Invalid numeric comparison for '{rule.field}': {exc}"
         if op == "in":
             allowed = list(rule.value) if isinstance(rule.value, (list, tuple, set)) else []
-            ok = val in allowed
+            ok = any(_strict_equal(val, item) for item in allowed)
             return ok, f"{val!r} in {allowed!r}"
         if op == "not_in":
             forbidden = list(rule.value) if isinstance(rule.value, (list, tuple, set)) else []
-            ok = val not in forbidden
+            ok = not any(_strict_equal(val, item) for item in forbidden)
             return ok, f"{val!r} not in {forbidden!r}"
         if op == "regex_forbid":
             text = " ".join(str(x) for x in val) if isinstance(val, (list, tuple)) else str(val)

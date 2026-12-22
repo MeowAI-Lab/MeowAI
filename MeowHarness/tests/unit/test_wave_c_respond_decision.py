@@ -66,18 +66,41 @@ async def test_c06_harness_loop_respond_skips_risky_tool_with_zero_side_effects(
 
 
 def test_c06_harness_rest_resume_respond_endpoint() -> None:
-    """C-06: POST /v1/runs/{run_id}/resume accepts `respond`, requires non-empty text, and updates run answer."""
-    app = create_app()
-    auth = {"Authorization": "Bearer dev-eng-token"}
+    """C-06: POST /v1/runs/{run_id}/resume enforces awaiting_approval, RBAC, SoD, ticket binding, and `respond`."""
+    from meowharness.surfaces.service import MeowHarnessService
+
+    svc = MeowHarnessService()
+    app = create_app(svc)
+    eng_auth = {"Authorization": "Bearer dev-eng-token"}
+    admin_auth = {"Authorization": "Bearer dev-admin-token"}
     with TestClient(app) as client:
-        start = client.post("/v1/runs", json={"prompt": "Inspect workspace"}, headers=auth)
+        start = client.post("/v1/runs", json={"prompt": "Inspect workspace"}, headers=eng_auth)
         assert start.status_code == 200
         run_id = start.json()["run_id"]
 
+        # Register an awaiting_approval ticket initiated by eng_alice
+        svc.register_pending_approval(
+            run_id=run_id,
+            tenant_id="tenant_default",
+            initiator_id="eng_alice",
+            ticket_id="tkt_1",
+            action_digest="a" * 64,
+            reason="L2 approval required",
+        )
+
+        # Initiator self-approval / non-approver role rejected
+        self_bad = client.post(
+            f"/v1/runs/{run_id}/resume",
+            json={"ticket_id": "tkt_1", "decision": "respond", "response_text": "self"},
+            headers=eng_auth,
+        )
+        assert self_bad.status_code == 403
+
+        # Empty response_text rejected even for admin approver
         bad = client.post(
             f"/v1/runs/{run_id}/resume",
             json={"ticket_id": "tkt_1", "decision": "respond", "response_text": ""},
-            headers=auth,
+            headers=admin_auth,
         )
         assert bad.status_code == 403
 
@@ -87,8 +110,10 @@ def test_c06_harness_rest_resume_respond_endpoint() -> None:
                 "ticket_id": "tkt_1",
                 "decision": "respond",
                 "response_text": "Direct human response bypassing high-risk tool.",
+                "action_digest": "a" * 64,
             },
-            headers=auth,
+            headers=admin_auth,
         )
         assert ok.status_code == 200
         assert ok.json()["answer"] == "Direct human response bypassing high-risk tool."
+        assert ok.json()["status"] == "completed"

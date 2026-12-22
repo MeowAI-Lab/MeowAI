@@ -1,26 +1,21 @@
 services:
   meowgate:
-    build: .
+    build:
+      context: ..
+      dockerfile: MeowGate/Dockerfile
     ports:
       - "8095:8095"
     environment:
-      - MEOWGATE_MODE=production
+      - MEOWGATE_ENVIRONMENT=production
+      - MEOWGATE_SQLITE_PATH=/data/meowgate.db
       - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL=postgresql://meowgate:meowgate@postgres:5432/meowgate
+      - MEOWGATE_HMAC_SECRET=${MEOWGATE_HMAC_SECRET}
+      - MEOWGATE_ADMIN_TOKEN=${MEOWGATE_ADMIN_TOKEN}
+      - MEOW_METRICS_BEARER_TOKEN=${MEOW_METRICS_BEARER_TOKEN}
     depends_on:
       - redis
-      - postgres
 
   redis:
     image: redis:8-alpine
     ports:
       - "6379:6379"
-
-  postgres:
-    image: pgvector/pgvector:pg16
-    environment:
-      - POSTGRES_USER=meowgate
-      - POSTGRES_PASSWORD=meowgate
-      - POSTGRES_DB=meowgate
-    ports:
-      - "5432:5432"

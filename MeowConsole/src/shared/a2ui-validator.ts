@@ -27,7 +27,7 @@ export const A2UINodeSchema = z.object({
   id: z.string().min(1).max(64),
   type: z.string().min(1).max(64),
   title: z.string().max(200).optional(),
-  props: z.record(z.unknown()).default({}),
+  props: z.record(z.string(), z.unknown()).default({}),
   children: z.array(z.string()).default([]),
 });
 export type A2UINode = z.infer<typeof A2UINodeSchema>;

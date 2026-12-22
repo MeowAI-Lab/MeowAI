@@ -185,30 +185,47 @@ class SixStepRerankPipeline:
             )
         return tagged
 
-    async def execute(
+    @staticmethod
+    def _effective_floor_score(ev: RetrievedEvidence) -> float:
+        score = float(ev.score) if math.isfinite(ev.score) else 0.0
+        raw_pre = ev.chunk.metadata.get("pre_boost_score")
+        if raw_pre is None:
+            return score
+        try:
+            pre_val = float(raw_pre)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(pre_val):
+            return 0.0
+        return min(score, pre_val)
+
+    async def execute_with_status(
         self,
         query: str,
         channels: list[tuple[float, list[RetrievedEvidence]]],
         *,
         top_k: int = 6,
         now: datetime | None = None,
-    ) -> list[RetrievedEvidence]:
-        self._last_degraded = False
-        self._last_degraded_reason = None
+    ) -> tuple[list[RetrievedEvidence], bool, str | None]:
+        """Stateless per-call rerank returning `(results, degraded, degraded_reason)`."""
+        degraded = False
+        degraded_reason: str | None = None
 
         # Step 1: Weighted RRF Fusion
         fused = rrf_fuse(channels, rrf_k=self._rrf_k)
         if not fused:
-            return []
+            self._last_degraded = False
+            self._last_degraded_reason = None
+            return [], False, None
 
         # Step 2: Cross-Encoder Reranking with timeout + circuit-breaker graceful fallback to RRF
         candidate_pool_size = max(top_k * 3, 18)
         candidates = fused[:candidate_pool_size]
         now_mono = time.monotonic()
         if now_mono < self._circuit_open_until:
-            self._last_degraded = True
-            self._last_degraded_reason = "rerank_circuit_open"
-            reranked = self._tag_degraded(candidates, self._last_degraded_reason)
+            degraded = True
+            degraded_reason = "rerank_circuit_open"
+            reranked = self._tag_degraded(candidates, degraded_reason)
         else:
             try:
                 reranked = await asyncio.wait_for(
@@ -221,26 +238,39 @@ class SixStepRerankPipeline:
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= self._circuit_failure_threshold:
                     self._circuit_open_until = time.monotonic() + self._circuit_recovery_seconds
-                self._last_degraded = True
-                self._last_degraded_reason = f"rerank_fallback:{type(exc).__name__}"
-                reranked = self._tag_degraded(candidates, self._last_degraded_reason)
+                degraded = True
+                degraded_reason = f"rerank_fallback:{type(exc).__name__}"
+                reranked = self._tag_degraded(candidates, degraded_reason)
+
+        self._last_degraded = degraded
+        self._last_degraded_reason = degraded_reason
 
         # Step 3: Recency Decay BEFORE Top-K Cut
         decayed = apply_recency_decay(reranked, half_life_days=self._half_life, now=now)
 
-        # Step 6a: Score Floor Gate (drop noise before MMR/reordering; WeKnora pre_boost_score invariant!)
+        # Step 6a: Score Floor Gate (drop noise before MMR/reordering; NaN-safe pre_boost_score invariant!)
         above_floor = [
-            e
-            for e in decayed
-            if min(e.score, float(e.chunk.metadata.get("pre_boost_score", e.score))) >= self._score_floor
+            e for e in decayed if self._effective_floor_score(e) >= self._score_floor
         ]
         if not above_floor:
-            return []
+            return [], degraded, degraded_reason
 
         # Step 4: MMR Diversity Selection down to top_k
         diverse = mmr_select(above_floor, top_k=top_k, lambda_mult=self._mmr_lambda)
 
         # Step 5: LongContextReorder (anti-Lost-in-the-Middle)
-        if self._enable_lcr:
-            return long_context_reorder(diverse)
-        return diverse
+        ordered = long_context_reorder(diverse) if self._enable_lcr else diverse
+        return ordered, degraded, degraded_reason
+
+    async def execute(
+        self,
+        query: str,
+        channels: list[tuple[float, list[RetrievedEvidence]]],
+        *,
+        top_k: int = 6,
+        now: datetime | None = None,
+    ) -> list[RetrievedEvidence]:
+        results, _degraded, _reason = await self.execute_with_status(
+            query, channels, top_k=top_k, now=now
+        )
+        return results

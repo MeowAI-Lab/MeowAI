@@ -10,7 +10,9 @@ Adopts Vercel AI SDK `HarnessV1NetworkSandboxSession.restricted()` + Pydantic AI
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from meowhub.models import SandboxBackendKind
@@ -92,6 +94,8 @@ class NetworkSandboxSession:
         self._network_mutations.append({"allowed_domains": sorted(self.allowed_egress_domains)})
 
     def read_file(self, relative_path: str) -> bytes:
+        if self.destroyed:
+            raise RuntimeError(f"Sandbox {self.sandbox_id} already destroyed")
         from meowhub.sandbox.fs_archive_git import resolve_contained_path
 
         safe = resolve_contained_path(self.workspace_dir, relative_path)
@@ -101,6 +105,8 @@ class NetworkSandboxSession:
         return safe.read_bytes()
 
     def write_file(self, relative_path: str, content: bytes) -> None:
+        if self.destroyed:
+            raise RuntimeError(f"Sandbox {self.sandbox_id} already destroyed")
         from meowhub.sandbox.fs_archive_git import resolve_contained_path
 
         safe = resolve_contained_path(self.workspace_dir, relative_path)
@@ -121,8 +127,13 @@ class NetworkSandboxSession:
         )
 
     def destroy_if_owned(self) -> bool:
-        """Honor Vercel ownership rule: NEVER destroy caller-provided sandboxes."""
+        """Honor Vercel ownership rule: NEVER destroy caller-provided sandboxes; clean up owned temp dirs."""
         if not self.owned_by_gateway:
             return False
         self.destroyed = True
+        self._files.clear()
+        ws_path = Path(self.workspace_dir)
+        parent = ws_path.parent
+        if parent.name.startswith("meowhub-") and parent.exists():
+            shutil.rmtree(parent, ignore_errors=True)
         return True

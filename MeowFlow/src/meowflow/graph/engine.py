@@ -29,7 +29,7 @@ from meowflow.graph.hitl import (
     TimeTravelGuard,
     ZeroSideEffectGateViolationError,
 )
-from meowflow.graph.state import DeltaChannel, DeltaSnapshot, StateSchema
+from meowflow.graph.state import DeltaChannel, DeltaSnapshot, Overwrite, RemoveItem, StateSchema
 
 START = "__start__"
 END = "__end__"
@@ -210,19 +210,21 @@ class StateGraph:
         """Mount a compiled child graph with strict private state isolation."""
 
         async def _run_subgraph(state: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
-            sub_thread = f"{ctx.thread_id}::sub::{name}::{ctx.step}"
+            sub_thread = f"{ctx.thread_id}::sub::{name}::{ctx.step}::{ctx.task_id}"
             if ctx.resume_command is not None:
                 sub_result = await subgraph.aresume(ctx.resume_command, thread_id=sub_thread)
             else:
                 child_input = input_mapper(copy.deepcopy(state))
                 sub_result = await subgraph.ainvoke(child_input, thread_id=sub_thread)
-            # FLOW-03: Never swallow child HITL interrupt; propagate InterruptSignal to parent graph!
+            # FLOW-03: Never swallow child HITL interrupt or abort; propagate to parent graph!
             if sub_result.status == "interrupted" and sub_result.pending_interrupt is not None:
                 raise InterruptSignal(
                     ticket_id=str(sub_result.pending_interrupt["ticket_id"]),
                     action_digest=str(sub_result.pending_interrupt["action_digest"]),
                     payload=dict(sub_result.pending_interrupt.get("payload", {})),
                 )
+            if sub_result.status == "aborted":
+                raise WorkflowBlockedError(f"Child subgraph '{name}' was aborted.")
             return output_mapper(copy.deepcopy(state), sub_result.state)
 
         return self.add_node(name, _run_subgraph)
@@ -661,8 +663,12 @@ class CompiledGraph:
                 )
 
             state = await self._reconstruct_state(thread_id=thread_id, checkpoint=latest)
-            gate_node = str(latest.pending_interrupt["node_name"])
-            start_tasks = [_ScheduledTask(task_id=f"step{latest.step}:{gate_node}", node_name=gate_node)]
+            restored_tasks = self._deserialize_tasks(latest)
+            if restored_tasks:
+                start_tasks = restored_tasks
+            else:
+                gate_node = str(latest.pending_interrupt["node_name"])
+                start_tasks = [_ScheduledTask(task_id=f"step{latest.step}:{gate_node}", node_name=gate_node)]
             sibling_completed = [
                 str(n) for n in (latest.pending_interrupt.get("sibling_completed_nodes") or [])
             ]
@@ -692,6 +698,7 @@ class CompiledGraph:
     ) -> GraphRunResult:
         async with self._get_lock(thread_id):
             blocked, _ = await self._runtime.is_lineage_blocked(thread_id=thread_id)
+            self._effect_ledger.assert_safe_to_advance(thread_id)
             record = await self._runtime.load_checkpoint_record(
                 thread_id=thread_id,
                 checkpoint_id=checkpoint_id,
@@ -709,19 +716,21 @@ class CompiledGraph:
                 state = self._schema.apply_writes(
                     state, {k: [v] for k, v in state_patch.items()}
                 )
-            start_tasks = (
-                [
+            restored_tasks = self._deserialize_tasks(record)
+            if restored_tasks:
+                start_tasks = restored_tasks
+            elif record.next_nodes:
+                start_tasks = [
                     _ScheduledTask(task_id=f"step{record.step + 1}:{n}", node_name=n)
                     for n in record.next_nodes
                 ]
-                if record.next_nodes
-                else self._resolve_next_tasks(
+            else:
+                start_tasks = self._resolve_next_tasks(
                     completed_nodes=[START],
                     explicit_gotos=[],
                     state=state,
                     step=record.step + 1,
                 )
-            )
             return await self._execute_loop(
                 thread_id=thread_id,
                 owner_id=owner_id,
@@ -779,7 +788,13 @@ class CompiledGraph:
             self._active_runs[thread_id] = active
         generation = self._generation_fence.acquire(thread_id=thread_id, owner_id=owner_id)
         events: list[RunEvent] = []
-        base_snapshots: dict[str, tuple[int, list[Any]]] = {}
+        # Seed base_snapshots from current restored state so resume/recovery never resets DeltaChannel base to []!
+        base_snapshots: dict[str, tuple[int, list[Any]]] = {
+            ch_name: (start_step, copy.deepcopy(list(state.get(ch_name, []))))
+            for ch_name, ch in self._schema.channels.items()
+            if isinstance(ch, DeltaChannel)
+        }
+        accumulated_exit_deltas: dict[str, list[Any]] = {}
         current_cp_id = parent_checkpoint_id or self._env.id_gen.next_id("cp")
         step = start_step
         pending_resume = resume_command
@@ -878,7 +893,14 @@ class CompiledGraph:
                             gotos = list(out.goto)
                     elif isinstance(out, dict):
                         writes = dict(out)
-                    persisted_writes = copy.deepcopy(writes)
+                    def _encode_write_val(v: Any) -> Any:
+                        if isinstance(v, Overwrite):
+                            return {"__overwrite__": True, "value": copy.deepcopy(v.value)}
+                        if isinstance(v, RemoveItem):
+                            return {"__remove__": True, "item_id": v.item_id}
+                        return copy.deepcopy(v)
+
+                    persisted_writes = {k: _encode_write_val(v) for k, v in writes.items()}
                     if gotos:
                         persisted_writes["__meowflow_gotos__"] = self._serialize_gotos(gotos)
                     await self._runtime.put_writes(
@@ -901,7 +923,7 @@ class CompiledGraph:
                 )
 
                 # Surface InterruptSignal or real errors after all sibling writes have flushed.
-                interrupt_hit: tuple[_ScheduledTask, InterruptSignal] | None = None
+                interrupt_hits: list[tuple[_ScheduledTask, InterruptSignal]] = []
                 first_error: BaseException | None = None
                 writes_by_channel: dict[str, list[Any]] = {}
                 delta_writes: dict[str, list[Any]] = {}
@@ -910,7 +932,7 @@ class CompiledGraph:
 
                 for task_obj, item in zip(tasks, results, strict=True):
                     if isinstance(item, InterruptSignal):
-                        interrupt_hit = (task_obj, item)
+                        interrupt_hits.append((task_obj, item))
                     elif isinstance(item, BaseException):
                         if first_error is None:
                             first_error = item
@@ -921,15 +943,23 @@ class CompiledGraph:
                         for ch_name, val in node_writes.items():
                             writes_by_channel.setdefault(ch_name, []).append(val)
                             if isinstance(self._schema.channels.get(ch_name), DeltaChannel):
-                                batch = val if isinstance(val, list) else [val]
+                                if isinstance(val, Overwrite):
+                                    batch: list[Any] = [{"__overwrite__": True, "value": copy.deepcopy(val.value)}]
+                                elif isinstance(val, RemoveItem):
+                                    batch = [{"__remove__": True, "item_id": val.item_id}]
+                                elif isinstance(val, list):
+                                    batch = val
+                                else:
+                                    batch = [val]
                                 delta_writes.setdefault(ch_name, []).extend(batch)
 
                 if first_error is not None:
                     raise first_error
 
-                if interrupt_hit is not None:
-                    # FLOW-01: Preserve completed sibling branch writes & transitions before interrupting!
-                    int_task, sig = interrupt_hit
+                if interrupt_hits:
+                    # FLOW-01: Preserve completed sibling writes & ALL parallel interrupted tasks!
+                    int_task, sig = interrupt_hits[0]
+                    interrupted_tasks = [t for t, _ in interrupt_hits]
                     interrupted_state = (
                         self._schema.apply_writes(state, writes_by_channel)
                         if writes_by_channel
@@ -943,6 +973,15 @@ class CompiledGraph:
                         "payload": sig.payload,
                         "sibling_completed_nodes": list(completed_nodes),
                         "sibling_gotos": self._serialize_gotos(explicit_gotos),
+                        "all_interrupts": [
+                            {
+                                "ticket_id": s.ticket_id,
+                                "action_digest": s.action_digest,
+                                "node_name": t.node_name,
+                                "payload": s.payload,
+                            }
+                            for t, s in interrupt_hits
+                        ],
                     }
                     await self._persist_checkpoint(
                         thread_id=thread_id,
@@ -950,12 +989,12 @@ class CompiledGraph:
                         parent_checkpoint_id=current_cp_id,
                         step=step,
                         state=interrupted_state,
-                        next_nodes=(int_task.node_name,),
+                        next_nodes=tuple(t.node_name for t in interrupted_tasks),
                         pending_interrupt=pending_int,
                         generation=generation,
                         delta_writes=delta_writes,
                         base_snapshots=base_snapshots,
-                        scheduled_tasks=[int_task],
+                        scheduled_tasks=interrupted_tasks,
                     )
                     return GraphRunResult(
                         thread_id=thread_id,
@@ -986,7 +1025,17 @@ class CompiledGraph:
                 state = self._schema.finalize_superstep(state)
 
                 next_cp_id = self._env.id_gen.next_id("cp")
-                if self._durability != DurabilityMode.EXIT or not next_tasks:
+                if self._durability == DurabilityMode.EXIT and next_tasks:
+                    # Accumulate deltas across skipped intermediate steps so EXIT mode never loses DeltaChannel items!
+                    for ch_name, items in delta_writes.items():
+                        accumulated_exit_deltas.setdefault(ch_name, []).extend(items)
+                else:
+                    flush_deltas = delta_writes
+                    if accumulated_exit_deltas:
+                        flush_deltas = {k: list(v) for k, v in accumulated_exit_deltas.items()}
+                        for ch_name, items in delta_writes.items():
+                            flush_deltas.setdefault(ch_name, []).extend(items)
+                        accumulated_exit_deltas.clear()
                     await self._persist_checkpoint(
                         thread_id=thread_id,
                         checkpoint_id=next_cp_id,
@@ -996,7 +1045,7 @@ class CompiledGraph:
                         next_nodes=tuple(t.node_name for t in next_tasks),
                         pending_interrupt=None,
                         generation=generation,
-                        delta_writes=delta_writes,
+                        delta_writes=flush_deltas,
                         base_snapshots=base_snapshots,
                         scheduled_tasks=next_tasks,
                     )

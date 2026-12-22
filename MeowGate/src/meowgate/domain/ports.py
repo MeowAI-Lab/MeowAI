@@ -97,6 +97,10 @@ class DeterministicEnv:
         return cls(clock=SystemClock(), rng=SystemRng(), id_gen=UuidGenerator())
 
     @classmethod
+    def production(cls) -> DeterministicEnv:
+        return cls.live()
+
+    @classmethod
     def deterministic(cls, *, namespace: str = "mg", seed: int = 42) -> DeterministicEnv:
         return cls(
             clock=FrozenClock(),

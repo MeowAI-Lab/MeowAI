@@ -55,8 +55,10 @@ async def test_rest_api_sse_auth_dns_rebinding_sessions_memory_and_admin_control
         assert meta_resp.status_code == 200
         assert "authorization_servers" in meta_resp.json()
 
-        # 2. DNS-Rebinding Guard blocks bad Host & bad Origin
-        bad_host = await client.get("/healthz", headers={"Host": "evil.attacker.example"})
+        # 2. DNS-Rebinding Guard allows K8s Pod-IP /healthz probes (200) and blocks bad Host on API/metadata (403)
+        pod_health = await client.get("/healthz", headers={"Host": "10.244.0.12:8000"})
+        assert pod_health.status_code == 200
+        bad_host = await client.get("/.well-known/oauth-protected-resource", headers={"Host": "evil.attacker.example"})
         assert bad_host.status_code == 403
         bad_origin = await client.get("/healthz", headers={"Origin": "https://evil.example"})
         assert bad_origin.status_code == 403
@@ -72,7 +74,7 @@ async def test_rest_api_sse_auth_dns_rebinding_sessions_memory_and_admin_control
         # 4. Sync query + Session tracking + lossless `fork_session`
         q_resp = await client.post(
             "/v1/query",
-            json={"question": "ERR-SYS-402 故障码怎么排查？", "session_id": "sess_lighting_1"},
+            json={"question": "ERR-SYS-402 故障码怎么排查？", "session_id": "sess_demo_1"},
             headers={"Authorization": f"Bearer {eng_token}"},
         )
         assert q_resp.status_code == 200
@@ -82,13 +84,13 @@ async def test_rest_api_sse_auth_dns_rebinding_sessions_memory_and_admin_control
         assert len(q_data["citations"]) >= 1
 
         fork_resp = await client.post(
-            "/v1/sessions/sess_lighting_1/fork",
+            "/v1/sessions/sess_demo_1/fork",
             json={"up_to_turn": 1},
             headers={"Authorization": f"Bearer {eng_token}"},
         )
         assert fork_resp.status_code == 200
         fork_data = fork_resp.json()
-        assert fork_data["parent_session_id"] == "sess_lighting_1"
+        assert fork_data["parent_session_id"] == "sess_demo_1"
         assert len(fork_data["turns"]) == 1
 
         # 5. SSE Streaming (`X-Accel-Buffering: no`, monotonic IDs) + `Last-Event-ID` replay
@@ -312,5 +314,5 @@ def test_mcp_utf8_byte_cap_and_host_anti_rug_pull_policy() -> None:
         )
 
     # Normalized name collision & 64-char cap
-    long_name = normalize_remote_tool_name("erp_lighting_prod", "very_long_tool_name_" * 5)
+    long_name = normalize_remote_tool_name("erp_enterprise_prod", "very_long_tool_name_" * 5)
     assert len(long_name) <= 64

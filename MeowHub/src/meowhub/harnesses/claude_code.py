@@ -144,9 +144,10 @@ class ClaudeCodeAdapter(BaseHarnessV1Adapter):
         if "多审批" in prompt or "发布" in prompt:
             tc1, tc2 = f"tc_{uuid.uuid4().hex[:6]}", f"tc_{uuid.uuid4().hex[:6]}"
             resumable, dropped = self.reconcile_multi_deferred_approvals([tc1, tc2])
+            # Emit tool_call only; MeowHubRuntime is the sole emitter of ticketed `tool_approval_request` frames!
             events.append(
                 handle.emit(
-                    "tool_approval_request",
+                    "tool_call",
                     {
                         "tool_call_id": resumable,
                         "tool_name": "Bash",

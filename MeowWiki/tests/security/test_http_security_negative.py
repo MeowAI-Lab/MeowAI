@@ -24,8 +24,10 @@ async def test_http_security_negative_auth_kill_switch_and_vault_traversal(tmp_p
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # 1. Untrusted Host -> 403
-            evil_host = await client.get("/healthz", headers={"Host": "evil.attacker.example"})
+            # 1. K8s liveness probes (/healthz) allow Pod-IP Host, while API routes reject untrusted Host -> 403
+            probe_host = await client.get("/healthz", headers={"Host": "10.244.0.15:8090"})
+            assert probe_host.status_code == 200
+            evil_host = await client.get("/.well-known/agent.json", headers={"Host": "evil.attacker.example"})
             assert evil_host.status_code == 403
 
             # 2. Anonymous source upload & kill-switch -> 401

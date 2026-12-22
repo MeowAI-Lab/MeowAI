@@ -142,10 +142,27 @@ export function ToolCallCard({
       {expanded && (
         <div className="space-y-2 border-t border-slate-800 px-3 py-2.5">
           <div>
-            <div className="mb-1 text-[11px] font-medium text-slate-400">入参（已脱敏）</div>
-            <pre className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300">
-              {JSON.stringify(tool.argsRedacted, null, 2)}
+            <div className="mb-1 text-[11px] font-medium text-slate-400">
+              {tool.argsPartialRaw && Object.keys(tool.argsRedacted).length === 0
+                ? "入参（流式增量预览）"
+                : "入参（已脱敏）"}
+            </div>
+            <pre
+              data-testid={`tool-args-${tool.toolCallId}`}
+              className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300"
+            >
+              {tool.argsPartialRaw && Object.keys(tool.argsRedacted).length === 0
+                ? sanitizeTerminalOutput(tool.argsPartialRaw)
+                : JSON.stringify(tool.argsRedacted, null, 2)}
             </pre>
+            {tool.argsPartialRaw && Object.keys(tool.argsRedacted).length > 0 && (
+              <pre
+                data-testid={`tool-args-partial-${tool.toolCallId}`}
+                className="mt-1 overflow-x-auto rounded bg-slate-950/70 p-2 font-mono text-[11px] text-sky-300"
+              >
+                {sanitizeTerminalOutput(tool.argsPartialRaw)}
+              </pre>
+            )}
           </div>
           {tool.outputPreview && (
             <div>

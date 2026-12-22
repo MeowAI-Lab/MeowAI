@@ -9,6 +9,8 @@ Zero shared DB tables, zero in-process `meowwiki` imports, zero Token Passthroug
 
 from __future__ import annotations
 
+import math
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -50,21 +52,26 @@ class RemoteWikiHotBrainClient:
         self._timeout = timeout_seconds
         self._transport = transport
         self.degraded_calls = 0
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+        self._circuit_failure_threshold = 3
+        self._circuit_recovery_seconds = 30.0
 
     def _build_auth_headers(self, ctx: RequestContext) -> dict[str, str]:
-        """Mint an independent audience-bound JWT (`aud=meowwiki`) or use static service token (zero passthrough)."""
+        """Mint an independent per-request caller-scoped JWT (`aud=meowwiki`); fallback to static token only if no secret."""
         headers: dict[str, str] = {"Accept": "application/json"}
-        if self._service_token:
-            headers["Authorization"] = f"Bearer {self._service_token}"
-        elif self._wiki_jwt_secret:
+        if self._wiki_jwt_secret:
             tok = issue_dev_jwt(
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.user_id,
                 acl_roles=sorted(ctx.acl_roles),
                 audience=self._wiki_audience,
                 secret=self._wiki_jwt_secret,
+                ttl_seconds=120,
             )
             headers["Authorization"] = f"Bearer {tok}"
+        elif self._service_token:
+            headers["Authorization"] = f"Bearer {self._service_token}"
         return headers
 
     async def index_document(
@@ -91,29 +98,49 @@ class RemoteWikiHotBrainClient:
         *,
         top_k: int = 6,
     ) -> list[RetrievedEvidence]:
-        """Fetch curated Wiki hits from standalone MeowWiki with graceful degradation & `pre_boost_score`."""
+        """Fetch curated Wiki hits from standalone MeowWiki with circuit-breaker & finite `pre_boost_score`."""
+        if time.monotonic() < self._circuit_open_until:
+            self.degraded_calls += 1
+            return []
         try:
             raw_hits = await self._fetch_hits(ctx, query, top_k=top_k)
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
         except Exception:  # noqa: BLE001
             # Graceful circuit-breaker skip: external MeowWiki downtime NEVER breaks core RAG!
             self.degraded_calls += 1
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._circuit_failure_threshold:
+                self._circuit_open_until = time.monotonic() + self._circuit_recovery_seconds
             return []
 
         out: list[RetrievedEvidence] = []
         for hit in raw_hits:
-            slug = str(hit.get("slug", "unknown"))
-            version = int(hit.get("version", 1))
-            raw_score = float(hit.get("score", 0.0))
+            content_text = str(hit.get("snippet") or hit.get("body") or "").strip()
+            if not content_text:
+                continue
+            slug = str(hit.get("slug") or "unknown").strip() or "unknown"
+            try:
+                version = max(1, int(hit.get("version", 1)))
+            except (TypeError, ValueError):
+                version = 1
+            try:
+                raw_score = float(hit.get("score", 0.0))
+            except (TypeError, ValueError):
+                raw_score = 0.0
+            if not math.isfinite(raw_score):
+                raw_score = 0.0
+            raw_score = max(0.0, min(1.0, raw_score))
             boosted = round(min(1.0, raw_score * self._boost), 6)
             ch = Chunk(
                 chunk_id=f"wiki::{slug}::v{version}",
                 doc_id=slug,
                 tenant_id=ctx.tenant_id,
-                title=str(hit.get("title", slug)),
+                title=str(hit.get("title") or slug),
                 section_path=f"MeowWiki › {hit.get('type', 'concept')} › {hit.get('title', slug)}",
-                content=str(hit.get("snippet") or hit.get("body") or ""),
+                content=content_text,
                 start_line=1,
-                end_line=max(1, int(hit.get("line_count", 1))),
+                end_line=max(1, int(hit.get("line_count", 1) or 1)),
                 acl_roles=ctx.acl_roles,
                 metadata={
                     "pre_boost_score": round(raw_score, 6),  # WeKnora rerank.go:407-420 invariant!
@@ -126,9 +153,15 @@ class RemoteWikiHotBrainClient:
 
     @staticmethod
     def passes_refusal_floor(evidence: RetrievedEvidence, *, min_threshold: float) -> bool:
-        """Refusal gates MUST compare against `pre_boost_score` so `wiki_boost` never defeats abstention!"""
+        """Refusal gates MUST compare against finite `pre_boost_score` so `wiki_boost` never defeats abstention!"""
         raw_val = evidence.chunk.metadata.get("pre_boost_score", evidence.score)
-        return float(raw_val) >= min_threshold
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(val):
+            return False
+        return val >= min_threshold
 
     async def promote_rag_evidence_to_wiki(
         self,

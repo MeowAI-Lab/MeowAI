@@ -88,20 +88,27 @@ class MeowWikiConnector:
         elif self._base_url is not None:
             import httpx
 
-            headers = self._headers(traceparent=traceparent)
+            headers = self._headers(principal=principal, traceparent=traceparent)
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/wiki/search",
-                    json={"query": query, "top_k": top_k},
+                    json={
+                        "query": query,
+                        "top_k": top_k,
+                        "tenant_id": principal.tenant_id,
+                        "user_id": principal.user_id,
+                        "roles": list(principal.roles),
+                    },
                     headers=headers,
                 )
                 resp.raise_for_status()
                 hits = resp.json().get("hits", [])
+            # Preserve remote tenant_id & acl_roles verbatim (fail closed to empty/deny if omitted!)
             raw_items = [
                 EvidenceItem(
                     evidence_id=f"wiki::{h['slug']}::v{h.get('version', 1)}",
-                    tenant_id=principal.tenant_id,
-                    acl_roles=tuple(principal.roles) or ("public",),
+                    tenant_id=str(h.get("tenant_id") or ""),
+                    acl_roles=tuple(str(r) for r in (h.get("acl_roles") or ())),
                     source_uri=f"wiki://{h['slug']}",
                     locator=f"slug={h['slug']}@v{h.get('version', 1)}",
                     verbatim_text=str(h.get("snippet") or h.get("title") or ""),
@@ -134,6 +141,7 @@ class MeowWikiConnector:
             import httpx
 
             headers = self._headers(
+                principal=principal,
                 traceparent=traceparent,
                 idempotency_key=str(payload.get("idempotency_key", "")),
             )
@@ -161,6 +169,7 @@ class MeowWikiConnector:
 
             pid = str(payload["proposal_id"])
             headers = self._headers(
+                principal=principal,
                 traceparent=traceparent,
                 idempotency_key=str(payload.get("idempotency_key", "")),
             )
@@ -187,7 +196,7 @@ class MeowWikiConnector:
         if self._base_url is not None:
             import httpx
 
-            headers = self._headers(traceparent=traceparent)
+            headers = self._headers(principal=principal, traceparent=traceparent)
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/wiki/revisions/{target_version}/rollback",
@@ -201,10 +210,15 @@ class MeowWikiConnector:
     def _headers(
         self,
         *,
+        principal: Principal | None = None,
         traceparent: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, str]:
         headers: dict[str, str] = {"Accept": "application/json"}
+        if principal is not None:
+            headers["X-Tenant-Id"] = principal.tenant_id
+            headers["X-User-Id"] = principal.user_id
+            headers["X-Roles"] = ",".join(principal.roles)
         if self._service_token:
             headers["Authorization"] = f"Bearer {self._service_token}"
         if traceparent:

@@ -7,6 +7,7 @@ external MeowWiki (`:8020`) is unreachable.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -61,21 +62,31 @@ class RemoteMeowWikiProbeAdapter:
         """Query MeowWiki `/v1/wiki/probe`; returns `None` on timeout/outage (graceful skip)."""
         try:
             raw = await self._call_remote(principal, query, traceparent=traceparent)
+            if not raw or not isinstance(raw, dict):
+                return None
+
+            def _unit_float(key: str) -> float:
+                v = raw.get(key, 0.0)
+                if isinstance(v, bool):
+                    raise ValueError(f"Boolean not allowed for {key}")
+                f = float(v)
+                if not math.isfinite(f):
+                    raise ValueError(f"Non-finite float for {key}")
+                return max(0.0, min(1.0, f))
+
+            return WikiProbeOutcome(
+                shortcut_eligible=bool(raw.get("shortcut_eligible", False)),
+                top_score=_unit_float("top_score"),
+                score_gap=_unit_float("score_gap"),
+                coverage=_unit_float("coverage"),
+                top_slug=str(raw["top_slug"]) if raw.get("top_slug") else None,
+                top_title=str(raw["top_title"]) if raw.get("top_title") else None,
+                top_snippet=str(raw["top_snippet"]) if raw.get("top_snippet") else None,
+                version=int(raw.get("version", 1)),
+            )
         except Exception:  # noqa: BLE001
             self.degraded_calls += 1
             return None
-        if not raw:
-            return None
-        return WikiProbeOutcome(
-            shortcut_eligible=bool(raw.get("shortcut_eligible", False)),
-            top_score=max(0.0, min(1.0, float(raw.get("top_score", 0.0)))),
-            score_gap=max(0.0, min(1.0, float(raw.get("score_gap", 0.0)))),
-            coverage=max(0.0, min(1.0, float(raw.get("coverage", 0.0)))),
-            top_slug=str(raw["top_slug"]) if raw.get("top_slug") else None,
-            top_title=str(raw["top_title"]) if raw.get("top_title") else None,
-            top_snippet=str(raw["top_snippet"]) if raw.get("top_snippet") else None,
-            version=int(raw.get("version", 1)),
-        )
 
     async def evaluate_route(
         self,
@@ -142,7 +153,12 @@ class RemoteMeowWikiProbeAdapter:
             return {}
         import httpx
 
-        headers: dict[str, str] = {"Accept": "application/json"}
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "X-Tenant-Id": principal.tenant_id,
+            "X-User-Id": principal.user_id,
+            "X-Roles": ",".join(principal.roles),
+        }
         if self._service_token:
             headers["Authorization"] = f"Bearer {self._service_token}"
         if traceparent:
@@ -150,7 +166,12 @@ class RemoteMeowWikiProbeAdapter:
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             resp = await client.post(
                 f"{self._base_url}/v1/wiki/probe",
-                json={"query": query},
+                json={
+                    "query": query,
+                    "tenant_id": principal.tenant_id,
+                    "user_id": principal.user_id,
+                    "roles": list(principal.roles),
+                },
                 headers=headers,
             )
             resp.raise_for_status()

@@ -89,6 +89,8 @@ class GeminiCliAdapter(BaseHarnessV1Adapter):
         *,
         prompt: str,
     ) -> list[HarnessEventFrame]:
+        if not handle.bridge_hello_received:
+            raise HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello")
         if not handle.extra_meta.get("conseca_initialized", False):
             raise HarnessCapabilityError("GEMINI_CONSECA_UNINITIALIZED_FAIL_CLOSED")
         item_id = f"gem_{uuid.uuid4().hex[:10]}"

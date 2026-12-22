@@ -261,7 +261,17 @@ async def test_sandbox_tiers_probe_docker_flags_orphan_journal_and_bus_gated_ptc
 
     # 4. InProcessPTCSandbox CANNOT bypass CapabilityBus OPA/L2/L3 security gates!
     l0_tool = ScriptedTool(
-        ToolSpec(name="fetch_sku", description="Read SKU", permission_tier=PermissionTier.L0_READ),
+        ToolSpec(
+            name="fetch_sku",
+            description="Read SKU",
+            permission_tier=PermissionTier.L0_READ,
+            input_schema={
+                "type": "object",
+                "properties": {"sku": {"type": "string"}},
+                "required": ["sku"],
+                "additionalProperties": False,
+            },
+        ),
         handler=lambda args, p, k: ToolResultEnvelope.success({"sku": args["sku"], "w": 36}),
     )
     l2_tool = ScriptedTool(
@@ -269,6 +279,12 @@ async def test_sandbox_tiers_probe_docker_flags_orphan_journal_and_bus_gated_ptc
             name="commit_project_order",
             description="L2 commit",
             permission_tier=PermissionTier.L2_HIGH_RISK_WRITE,
+            input_schema={
+                "type": "object",
+                "properties": {"qty": {"type": "integer"}},
+                "required": ["qty"],
+                "additionalProperties": False,
+            },
         )
     )
     l3_tool = ScriptedTool(

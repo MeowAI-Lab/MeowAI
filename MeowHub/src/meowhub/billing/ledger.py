@@ -184,8 +184,12 @@ class TeamFinOpsLedger:
         if res is None:
             raise KeyError(f"Unknown reservation_id: {reservation_id}")
         if span_kind.upper() != "SERVER":
+            if res.status == "RESERVED":
+                res.status = "RELEASED"
             return Fraction(0)  # Single-side SERVER billing invariant!
         if res.dedup_token in self._dedup_tokens:
+            if res.status == "RESERVED":
+                res.status = "RELEASED"
             return res.actual_usd  # Idempotent replay protection (Temporal/durable resumes)
 
         # HARD BILLING INVARIANT (Ch17 §17.3): reasoning_tokens is a SUBSET of output_tokens!
@@ -203,7 +207,11 @@ class TeamFinOpsLedger:
         )
         res.actual_usd = actual
         res.status = "COMMITTED"
+        if len(self._dedup_tokens) >= 50_000:
+            self._dedup_tokens = set(list(self._dedup_tokens)[-25_000:])
         self._dedup_tokens.add(res.dedup_token)
+        if len(self._entries) >= 50_000:
+            del self._entries[: len(self._entries) - 49_999]
         self._entries.append(
             LedgerEntry(
                 entry_id=f"led_{uuid.uuid4().hex[:10]}",
@@ -242,6 +250,16 @@ class TeamFinOpsLedger:
             + Fraction(ram_ms, 1000) * SANDBOX_RAM_GB_PER_SECOND_USD
             + Fraction(egress_mb, 1024) * SANDBOX_EGRESS_PER_GB_USD
         )
+        pol = self._team_policies.get((attribution.org_id, attribution.team_id))
+        if pol is not None:
+            projected = self._effective_committed_and_reserved(attribution.org_id, attribution.team_id) + cost
+            if projected > pol.monthly_hard_cap_usd:
+                raise BudgetExceededError(
+                    f"TEAM_BUDGET_100PCT_BLOCKED:{attribution.org_id}/{attribution.team_id} "
+                    f"projected=${float(projected):.4f} > cap=${float(pol.monthly_hard_cap_usd):.4f}"
+                )
+        if len(self._entries) >= 50_000:
+            del self._entries[: len(self._entries) - 49_999]
         self._entries.append(
             LedgerEntry(
                 entry_id=f"sbx_{uuid.uuid4().hex[:10]}",

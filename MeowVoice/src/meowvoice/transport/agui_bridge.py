@@ -11,6 +11,7 @@ Guarantees:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections import deque
 from collections.abc import AsyncIterator
@@ -32,6 +33,20 @@ STRIPPED_AUDIO_KEYS = frozenset(
 )
 
 
+def _strip_value(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray)):
+        return f"<bytes_stripped:{len(value)}>"
+    if isinstance(value, dict):
+        return strip_audio_fields(value)
+    if isinstance(value, (list, tuple)):
+        return [
+            _strip_value(item)
+            for item in value
+            if not isinstance(item, (bytes, bytearray))
+        ]
+    return value
+
+
 def strip_audio_fields(payload: dict[str, Any]) -> dict[str, Any]:
     """Recursively remove raw audio blobs so SSE control bus NEVER leaks PCM/Base64 media."""
     cleaned: dict[str, Any] = {}
@@ -42,16 +57,7 @@ def strip_audio_fields(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, (bytes, bytearray)):
             cleaned[f"{key}_bytes_stripped"] = len(value)
             continue
-        if isinstance(value, dict):
-            cleaned[key] = strip_audio_fields(value)
-        elif isinstance(value, list):
-            cleaned[key] = [
-                strip_audio_fields(item) if isinstance(item, dict) else item
-                for item in value
-                if not isinstance(item, (bytes, bytearray))
-            ]
-        else:
-            cleaned[key] = value
+        cleaned[key] = _strip_value(value)
     return cleaned
 
 
@@ -86,12 +92,20 @@ class AudioStrippedControlBus:
             self._logs[session_id] = deque(maxlen=self._max_events)
         self._logs[session_id].append(event)
         for q in self._subscribers.get(session_id, []):
-            q.put_nowait(event)
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(event)
         return event
 
     def close_session_streams(self, session_id: str) -> None:
         for q in self._subscribers.get(session_id, []):
-            q.put_nowait(None)
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(None)
 
     def list_events(self, session_id: str, after_seq: int = 0) -> list[VoiceControlEvent]:
         return [ev for ev in self._logs.get(session_id, []) if ev.seq > after_seq]
@@ -104,7 +118,7 @@ class AudioStrippedControlBus:
         heartbeat_seconds: float = 15.0,
     ) -> AsyncIterator[str]:
         """Yield gapless SSE frames formatted for MeowConsole's `normalizeBackendSseFrame`."""
-        q: asyncio.Queue[VoiceControlEvent | None] = asyncio.Queue()
+        q: asyncio.Queue[VoiceControlEvent | None] = asyncio.Queue(maxsize=256)
         self._subscribers.setdefault(session_id, []).append(q)
         sent_seq = last_event_id
         try:

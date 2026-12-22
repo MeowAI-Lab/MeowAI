@@ -36,8 +36,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    import os
-
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -60,26 +58,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
 
+        from meowflow.config import FlowSettings
         from meowflow.transports import MeowFlowService, create_app
 
         configure_runtime_logging("MeowFlow", level=logging.INFO, stream=sys.stderr)
-        host = str(args.host or args.pos_host or "127.0.0.1")
-        port = int(args.port if args.port is not None else (args.pos_port if args.pos_port is not None else 8010))
-        db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"
-        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
-        app = create_app(MeowFlowService(sqlite_path=db_path))
+        settings = FlowSettings()
+        host = str(args.host or args.pos_host or settings.host)
+        port = int(args.port if args.port is not None else (args.pos_port if args.pos_port is not None else settings.port))
+        db_path = args.sqlite_path or settings.sqlite_path or ".meowflow_state.db"
+        # MeowFlowService currently opens SQLite WAL; keep single-worker guard active!
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        svc = MeowFlowService(
+            sqlite_path=db_path,
+            environment=settings.environment,
+            hmac_secret=settings.hmac_secret,
+        )
+        app = create_app(svc, environment=settings.environment)
         uvicorn.run(app, host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
+        from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
 
         # Stdio zero-stdout-pollution invariant: route all logging strictly to stderr!
         configure_runtime_logging("MeowFlow", level=logging.INFO, stream=sys.stderr, force=True)
+        from meowflow.config import FlowSettings
         from meowflow.transports import MeowFlowService, build_mcp_server
 
-        db_path = args.sqlite_path or os.environ.get("MEOWFLOW_SQLITE_PATH") or ".meowflow_state.db"
-        mcp = build_mcp_server(MeowFlowService(sqlite_path=db_path))
+        settings = FlowSettings()
+        db_path = args.sqlite_path or settings.sqlite_path or ".meowflow_state.db"
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        mcp = build_mcp_server(
+            MeowFlowService(
+                sqlite_path=db_path,
+                environment=settings.environment,
+                hmac_secret=settings.hmac_secret,
+            ),
+            allow_stdio_default=True,
+        )
         mcp.run(transport="stdio")
         return 0
 

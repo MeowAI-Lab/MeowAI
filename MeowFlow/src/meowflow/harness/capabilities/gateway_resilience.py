@@ -270,13 +270,13 @@ class DualBucketRateLimiter:
     rpm_limit: int = 60
     tpm_limit: int = 200_000
     clock: ClockPort = field(default_factory=SystemClock)
-    _window_start: float = 0.0
+    _window_start: float | None = None
     _used_requests: int = 0
     _used_tokens: int = 0
 
     def _maybe_reset_window(self) -> None:
         now = self.clock.monotonic_seconds()
-        if self._window_start == 0.0 or (now - self._window_start) >= 60.0:
+        if self._window_start is None or (now - self._window_start) >= 60.0:
             self._window_start = now
             self._used_requests = 0
             self._used_tokens = 0
@@ -402,9 +402,15 @@ class ResilienceAndGatewayCapability(BaseCapability):
         active_req = request
 
         while True:
-            est_tokens = max(1, sum(len(m.content) for m in active_req.messages) // 4) + active_req.max_tokens
-            self.rate_limiter.reserve(est_tokens)
+            est_tokens = (
+                max(
+                    1,
+                    sum(len(m.content) for m in active_req.messages) // 3,
+                )
+                + active_req.max_tokens
+            )
             try:
+                self.rate_limiter.reserve(est_tokens)
                 response = await call_next(ctx, active_req)
                 self.rate_limiter.reconcile(
                     estimated_tokens=est_tokens,

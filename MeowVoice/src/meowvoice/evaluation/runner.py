@@ -173,18 +173,22 @@ class VoiceEvalHarness:
             db_empty_before_approval = len(rt.siblings.spare_shipments_db) == 0
 
             # Tampered HMAC MUST fail; valid HMAC MUST execute MeowFlow SOP & mutate DB!
+            tid = str(ticket["ticket_id"])
+            stored_ticket = rt.approval_bridge._tickets[tid]
             tampered_res = await rt.resolve_approval(
                 ctx.session_id,
-                ticket_id=str(ticket["ticket_id"]),
+                ticket_id=tid,
                 decision="approved",
                 hmac_challenge="tampered.0000",
+                approver_id="eval_approver",
             )
             approved_res = await rt.resolve_approval(
                 ctx.session_id,
-                ticket_id=str(ticket["ticket_id"]),
+                ticket_id=tid,
                 decision="approved",
-                hmac_challenge=str(ticket["hmac_challenge"]),
+                hmac_challenge=stored_ticket.hmac_challenge,
                 expected_plan_hash=str(ticket["plan_hash"]),
+                approver_id="eval_approver",
             )
             db_created_after_approval = len(rt.siblings.spare_shipments_db) == 1
 

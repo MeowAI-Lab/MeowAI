@@ -95,6 +95,9 @@ class System1Router:
             )
         )
 
+    def invalidate_tenant(self, tenant_id: str) -> None:
+        self._faq_cache = [e for e in self._faq_cache if e.tenant_id != tenant_id]
+
     def route(
         self,
         ctx: RequestContext,
@@ -102,12 +105,20 @@ class System1Router:
         *,
         corpus_version: str = "v1",
         is_personalized: bool = False,
+        category_filter: str | None = None,
+        metadata_filter: dict[str, object] | None = None,
     ) -> RouteDecision:
         q_entities = frozenset(_ENTITY_CODE_RE.findall(question))
         q_tokens = set(_tokenize_cjk_and_words(question))
 
         # Layer 0: Entity-guarded, tenant-isolated, version-pinned public FAQ short-circuit
-        if not is_personalized and self._faq_cache:
+        # Bypass FAQ cache whenever category_filter or metadata_filter is specified so filtered queries never leak!
+        if (
+            not is_personalized
+            and category_filter is None
+            and metadata_filter is None
+            and self._faq_cache
+        ):
             best_entry: FAQCacheEntry | None = None
             best_sim = 0.0
             for entry in self._faq_cache:

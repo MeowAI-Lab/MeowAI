@@ -57,7 +57,7 @@ case "${SUITE}" in
     INCLUDE_CONSOLE=1
     ;;
   voice)
-    PY_REPOS=("MeowCore" "MeowVoice" "MeowRAG" "MeowWiki" "MeowFlow")
+    PY_REPOS=("MeowCore" "MeowVoice" "MeowGate" "MeowRAG" "MeowWiki" "MeowFlow")
     INCLUDE_CONSOLE=1
     ;;
   hub)

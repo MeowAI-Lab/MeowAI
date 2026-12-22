@@ -41,13 +41,27 @@ class PendingStartJournal:
     _in_memory: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def _entry_path(self, sandbox_id: str) -> Path:
-        return self.journal_dir / f"pending_{sandbox_id}.json"
+        import re as _re
+
+        if not isinstance(sandbox_id, str) or not _re.match(r"^[A-Za-z0-9._-]{1,128}$", sandbox_id) or ".." in sandbox_id:
+            raise PolicyDeniedError(
+                f"Invalid sandbox_id '{sandbox_id}' for PendingStartJournal.",
+                rule_id="INVALID_SANDBOX_ID",
+            )
+        root = self.journal_dir.resolve()
+        target = (root / f"pending_{sandbox_id}.json").resolve()
+        if not target.is_relative_to(root):
+            raise PolicyDeniedError("PendingStartJournal path escape blocked.", rule_id="INVALID_SANDBOX_ID")
+        return target
 
     def record_pending_sync(self, sandbox_id: str, metadata: dict[str, Any]) -> None:
         self.journal_dir.mkdir(parents=True, exist_ok=True)
         payload = {"sandbox_id": sandbox_id, **metadata}
         self._in_memory[sandbox_id] = payload
-        self._entry_path(sandbox_id).write_text(json.dumps(payload), encoding="utf-8")
+        target = self._entry_path(sandbox_id)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{id(payload)}")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, target)
 
     def clear_sync(self, sandbox_id: str) -> None:
         self._in_memory.pop(sandbox_id, None)
@@ -159,13 +173,19 @@ class LocalOSSandboxBackend:
     def build_seatbelt_profile(self) -> str:
         """macOS Seatbelt SBPL profile denying network & restricting writes to workspace root."""
         root = str(self._workspace_root)
+        if any(ch in root for ch in ('"', "(", ")", "\n", "\r", "\x00")):
+            raise PolicyDeniedError(
+                "Workspace root path contains forbidden Seatbelt SBPL characters.",
+                rule_id="SEATBELT_PATH_INJECTION",
+            )
+        escaped_root = root.replace("\\", "\\\\")
         return (
             "(version 1)\n"
             "(deny default)\n"
             "(allow process*)\n"
             "(allow file-read*)\n"
             "(allow sysctl-read)\n"
-            f'(allow file-write* (subpath "{root}") (subpath "/tmp") (subpath "/private/tmp"))\n'
+            f'(allow file-write* (subpath "{escaped_root}") (subpath "/tmp") (subpath "/private/tmp"))\n'
             "(deny network*)\n"
         )
 
@@ -174,7 +194,7 @@ class LocalOSSandboxBackend:
         if os_name == "darwin":
             return ["sandbox-exec", "-p", self.build_seatbelt_profile(), "--", *argv]
         if os_name == "linux":
-            return [
+            cmd = [
                 "bwrap",
                 "--unshare-net",
                 "--unshare-pid",
@@ -182,12 +202,28 @@ class LocalOSSandboxBackend:
                 "--ro-bind",
                 "/usr",
                 "/usr",
+                "--ro-bind-try",
+                "/bin",
+                "/bin",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
                 "--bind",
                 str(self._workspace_root),
                 str(self._workspace_root),
                 "--",
                 *argv,
             ]
+            return cmd
         if self._allow_unsandboxed_dev:
             return list(argv)
         raise PolicyDeniedError(
@@ -408,15 +444,18 @@ class HardenedDockerSandboxBackend:
         return "hardened_docker_sandbox"
 
     def build_docker_run_argv(self, inner_argv: Sequence[str]) -> list[str]:
+        import uuid as _uuid
+
         mount_args: list[str] = []
         if self.workspace_mount is not None:
             mount_args = ["-v", f"{self.workspace_mount}:/workspace:rw", "-w", "/workspace"]
+        unique_name = f"meowflow_{self.sandbox_id}_{_uuid.uuid4().hex[:8]}"
         return [
             "docker",
             "run",
             "--rm",
             "--name",
-            f"meowflow_{self.sandbox_id}",
+            unique_name,
             *MANDATORY_DOCKER_HARDENING_FLAGS,
             "--user",
             "10001:10001",
@@ -557,6 +596,12 @@ class MicroVMSandboxBackend:
         await self.close()
 
     async def reset(self) -> dict[str, Any]:
+        # Release any previously held VM lease before acquiring a new one!
+        if self.leased_vm_id is not None:
+            self.pool.destroy(self.leased_vm_id)
+            if self._journal is not None:
+                await self._journal.clear(self.leased_vm_id)
+            self.leased_vm_id = None
         self._closed = False
         self._steps = 0
         self.leased_vm_id = self.pool.acquire(fallback_prefix=self.provider)
@@ -570,6 +615,14 @@ class MicroVMSandboxBackend:
         if self._closed:
             raise RuntimeError("MicroVMSandboxBackend is closed")
         self._steps += 1
+        argv = action.get("argv")
+        if isinstance(argv, list) and argv:
+            return await self.exec_shell([str(x) for x in argv])
+        if self._runner is None:
+            raise PolicyDeniedError(
+                f"MicroVMSandboxBackend({self.provider}) requires an active microVM runner; refusing simulated step.",
+                rule_id="MICROVM_SANDBOX_RUNNER_UNAVAILABLE",
+            )
         return {"ok": True, "vm_id": self.leased_vm_id, "step": self._steps, "action": action}
 
     async def state(self) -> dict[str, Any]:
@@ -705,4 +758,8 @@ def build_sandbox_from_env(
         )
     if resolved in ("local_os", "os", "seatbelt", "bwrap"):
         return LocalOSSandboxBackend(workspace_root=workspace_root)
-    return NoSandboxBackend()
+    if resolved == "none":
+        return NoSandboxBackend()
+    raise ValueError(
+        f"Unsupported MEOWFLOW_SANDBOX_MODE='{resolved}': expected 'none', 'local_os', or 'docker'."
+    )

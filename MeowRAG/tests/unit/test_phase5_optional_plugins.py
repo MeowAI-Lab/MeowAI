@@ -133,7 +133,7 @@ async def test_optional_module2_graph_rag_and_page_index_tree_with_acl_isolation
     assert "doc_internal_pricing_confidential" not in hit_docs
     assert "doc_tenant_b_secret" not in hit_docs
 
-    # 2. Vectorless PageIndex Tree navigates directly to lighting sections with zero embeddings
+    # 2. Vectorless PageIndex Tree navigates directly to target sections with zero embeddings
     tree_hits = await tree.retrieve(pub_ctx, "地下车库自动休眠节点 ITEM-300 IP65", top_k=4)
     assert len(tree_hits) >= 1
     assert tree_hits[0].chunk.doc_id == "doc_hardware_modules_spec"

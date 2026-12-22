@@ -266,6 +266,7 @@ class GenerationFence:
         self._clock = clock or SystemClock()
         self._lease_ttl_seconds = lease_ttl_seconds
         self._leases: dict[str, LeaseRecord] = {}
+        self._last_generation: dict[str, int] = {}
 
     def acquire(self, *, thread_id: str, owner_id: str) -> int:
         now = self._clock.now_utc()
@@ -275,7 +276,12 @@ class GenerationFence:
                 f"Thread '{thread_id}' is actively owned by '{existing.owner_id}' "
                 f"(generation={existing.generation}) until {existing.expires_at_utc.isoformat()}"
             )
-        next_gen = (existing.generation + 1) if existing is not None else 1
+        prev_gen = max(
+            existing.generation if existing is not None else 0,
+            self._last_generation.get(thread_id, 0),
+        )
+        next_gen = prev_gen + 1
+        self._last_generation[thread_id] = next_gen
         self._leases[thread_id] = LeaseRecord(
             thread_id=thread_id,
             owner_id=owner_id,

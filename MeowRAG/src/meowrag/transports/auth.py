@@ -9,12 +9,20 @@ Security invariants enforced (Ch 7 / Ch 14 / Ch 22):
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import jwt
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from meowcore.config_base import (
+    is_dev_environment,
+    resolve_allowed_hosts,
+    resolve_strict_environment,
+    validate_production_secret,
+)
+from meowcore.http_ops import DEFAULT_HOST_GUARD_EXEMPT_PATHS, parse_http_host_header
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -69,13 +77,36 @@ class BearerAuthVerifier:
     def __init__(
         self,
         *,
-        secret: str = DEFAULT_DEV_JWT_SECRET,
+        secret: str | None = None,
         expected_audience: str = DEFAULT_RESOURCE_AUD,
         algorithms: tuple[str, ...] = ("HS256",),
+        environment: str | None = None,
     ) -> None:
-        self._secret = secret
+        resolved_env = resolve_strict_environment("MEOWRAG", explicit=environment)
+        env_secret = os.environ.get("MEOWRAG_JWT_SECRET", "").strip()
+        resolved_secret = (secret if secret is not None else env_secret).strip()
+        if not resolved_secret:
+            if is_dev_environment(resolved_env):
+                resolved_secret = DEFAULT_DEV_JWT_SECRET
+            else:
+                raise RuntimeError(
+                    f"FAIL_CLOSED_AUTH: MEOWRAG_JWT_SECRET must be configured in '{resolved_env}'."
+                )
+        if not is_dev_environment(resolved_env):
+            if resolved_secret == DEFAULT_DEV_JWT_SECRET:
+                raise RuntimeError(
+                    f"FAIL_CLOSED_AUTH: hardcoded dev JWT secret is forbidden in '{resolved_env}'."
+                )
+            validate_production_secret(
+                resolved_secret,
+                field_name="MEOWRAG_JWT_SECRET",
+                environment=resolved_env,
+                min_length=32,
+            )
+        self._secret = resolved_secret
         self._expected_audience = expected_audience
         self._algorithms = list(algorithms)
+        self._environment = resolved_env
 
     def verify_authorization_header(self, authorization: str | None) -> RequestContext:
         if not authorization or not authorization.lower().startswith("bearer "):
@@ -120,7 +151,6 @@ class DNSRebindingGuardMiddleware(BaseHTTPMiddleware):
         allowed_origins: set[str] | None = None,
     ) -> None:
         super().__init__(app)
-        from meowcore.config_base import resolve_allowed_hosts
 
         self._allowed_hosts = (
             set(allowed_hosts)
@@ -137,11 +167,14 @@ class DNSRebindingGuardMiddleware(BaseHTTPMiddleware):
         }
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        host_header = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
-        if host_header and host_header not in self._allowed_hosts:
+        if request.url.path in DEFAULT_HOST_GUARD_EXEMPT_PATHS:
+            return await call_next(request)
+
+        parsed_host = parse_http_host_header(request.headers.get("host"))
+        if parsed_host is None or parsed_host not in self._allowed_hosts:
             return JSONResponse(
                 status_code=403,
-                content={"error": "DNS_REBINDING_BLOCKED", "message": "Disallowed Host header."},
+                content={"error": "DNS_REBINDING_BLOCKED", "message": "Forbidden or malformed Host header."},
             )
 
         origin_header = (request.headers.get("origin") or "").strip().lower()

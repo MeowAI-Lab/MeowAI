@@ -19,7 +19,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from meowcore.crypto import b64url_decode, b64url_encode, canonicalize_jcs, utc_now_iso
-from meowcore.governance import StandardKillSwitchController
+from meowcore.governance import StandardKillSwitchController, StandardKillSwitchLevel
 from meowcore.http_ops import MeowMetricsRegistry, mount_metrics_route
 
 
@@ -77,6 +77,8 @@ def verify_signed_bearer_token(
     now_ts: int | None = None,
 ) -> SignedBearerClaims:
     """Fail-closed constant-time HMAC-SHA256 verification for Bearer tokens."""
+    if not secret or not secret.strip():
+        raise BearerAuthError("AUTH_SECRET_MISCONFIGURED", "Token signing secret is empty", status_code=401)
     if not authorization or not authorization.startswith("Bearer "):
         raise BearerAuthError("MISSING_BEARER_TOKEN", "Missing Bearer Authorization header", status_code=401)
     raw_token = authorization.removeprefix("Bearer ").strip()
@@ -209,6 +211,7 @@ def mount_standard_ops_routes(
     admin_hmac_secret: str | None = None,
     extra_health_provider: Callable[[], dict[str, Any]] | None = None,
     readiness_probe: Callable[[], bool] | None = None,
+    environment: str | None = None,
 ) -> StandardKillSwitchController:
     """Mount standardized `GET /healthz`, `GET /readyz`, `GET /metrics`, and admin-authenticated `POST /v1/admin/kill-switch`.
 
@@ -244,13 +247,15 @@ def mount_standard_ops_routes(
 
     if mount_readyz and ("GET", "/readyz") not in existing_paths:
         async def _meowcore_readyz() -> Any:
-            ready = readiness_probe() if readiness_probe is not None else True
+            probe_ready = readiness_probe() if readiness_probe is not None else True
+            ready = probe_ready and controller.state.level != StandardKillSwitchLevel.GLOBAL_KILL
             payload = {
                 "status": "ready" if ready else "draining",
                 "ready": ready,
                 "service": service_name,
                 "version": version,
                 "kill_switch": controller.state.level.value,
+                "shed_lanes": list(controller.state.shed_lanes),
             }
             if not ready:
                 return JSONResponse(status_code=503, content=payload)
@@ -271,6 +276,7 @@ def mount_standard_ops_routes(
                     active=req.active,
                     reason=req.reason,
                     updated_by=req.updated_by,
+                    shed_lanes=req.shed_lanes,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -294,6 +300,7 @@ def mount_standard_ops_routes(
             metrics_registry=metrics_registry,
             kill_switch_provider=lambda: controller.state.level.value,
             metrics_bearer_token=metrics_bearer_token,
+            environment=environment,
         )
 
     return controller

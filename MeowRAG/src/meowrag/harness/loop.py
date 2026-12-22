@@ -164,6 +164,7 @@ class AgenticRAGHarness:
         plugins: OptionalPluginRegistry | None = None,
         processor_pipeline: ProcessorPipeline | None = None,
         control_plane: RuntimeControlPlane | None = None,
+        active_runs: Any | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_turns: int = 5,
         tool_strike_limit: int = 3,
@@ -189,6 +190,7 @@ class AgenticRAGHarness:
             ]
         )
         self._control_plane = control_plane or RuntimeControlPlane()
+        self._active_runs = active_runs
         self._rerank_pipeline = SixStepRerankPipeline(reranker, score_floor=score_floor)
         self._explorer = SafeDocumentExplorer(doc_store, default_max_section_bytes=spill_threshold_bytes)
         self._query_planner = QueryPlanner()
@@ -222,6 +224,7 @@ class AgenticRAGHarness:
         *,
         budget: RunBudgetController | None = None,
         emit_completed: bool = True,
+        disallowed_tools: frozenset[str] = frozenset(),
     ) -> QueryResponse:
         ctx = require_request_context()
         if self.kill_switch_active:
@@ -269,6 +272,18 @@ class AgenticRAGHarness:
 
         for turn in range(1, self._max_turns + 1):
             turns_used = turn
+            # Re-check kill switch & interactive abort/steer before EVERY turn (RAG-P2-1 / RAG-P2-2)
+            self._control_plane.assert_service_available()
+            if self._active_runs is not None:
+                if self._active_runs.is_aborted(ctx.run_id):
+                    refused = True
+                    refusal_reason = "RUN_ABORTED"
+                    final_answer = "运行已被用户主动中止。"
+                    break
+                for steer_text in self._active_runs.drain_steers(ctx.run_id):
+                    messages.append(
+                        Message(role="user", content=f"[实时纠偏指令 Steer] {steer_text}")
+                    )
 
             # 4-Step Deterministic-First Compaction (Step 2 Sawtooth)
             messages = sawtooth_snip_compact(
@@ -278,10 +293,11 @@ class AgenticRAGHarness:
             )
 
             # Determine active allowed_tools WITHOUT mutating STATIC_KB_TOOLS (Prompt Cache!)
+            effective_shedded = self.shedded_tools | disallowed_tools
             active_allowed = [
                 t.name
                 for t in STATIC_KB_TOOLS
-                if t.name not in self.shedded_tools and tool_strikes[t.name] < self._tool_strike_limit
+                if t.name not in effective_shedded and tool_strikes[t.name] < self._tool_strike_limit
             ]
 
             is_final_turn = turn == self._max_turns
@@ -329,6 +345,7 @@ class AgenticRAGHarness:
                     default_top_k=request.top_k,
                     chunk_handles=chunk_handles,
                     ledger=ledger,
+                    disallowed_tools=disallowed_tools,
                 )
                 for res in results:
                     for ev in res.evidence_items:
@@ -344,8 +361,14 @@ class AgenticRAGHarness:
                     )
                 continue
 
-            # No more tool calls: verify citations & egress safety before releasing answer
+            # No more tool calls: ALWAYS run egress exfiltration check even when evidence_pool is empty!
             if not evidence_pool and not response.citations:
+                self._citation_gate.verify(
+                    answer=response.content,
+                    citations=[],
+                    evidence_pool={},
+                    require_citations=False,
+                )
                 refused = True
                 refusal_reason = "INSUFFICIENT_EVIDENCE"
                 final_answer = response.content or "知识库中未检索到充分的已授权依据，无法回答该问题。"
@@ -429,6 +452,7 @@ class AgenticRAGHarness:
         default_top_k: int = 6,
         chunk_handles: ChunkHandleRegistry | None = None,
         ledger: RetrievalLedger | None = None,
+        disallowed_tools: frozenset[str] = frozenset(),
     ) -> list[ToolResult]:
         """Run read-only tool calls concurrently with loop/strike/shedding guards."""
         handles = chunk_handles or ChunkHandleRegistry(preview_chars=self._chunk_preview_chars)
@@ -443,6 +467,7 @@ class AgenticRAGHarness:
                 default_top_k=default_top_k,
                 chunk_handles=handles,
                 ledger=ledger,
+                disallowed_tools=disallowed_tools,
             )
             for c in calls
         ]
@@ -460,6 +485,7 @@ class AgenticRAGHarness:
         default_top_k: int = 6,
         chunk_handles: ChunkHandleRegistry | None = None,
         ledger: RetrievalLedger | None = None,
+        disallowed_tools: frozenset[str] = frozenset(),
     ) -> ToolResult:
         ctx = require_request_context()
         await self._event_store.append(
@@ -468,8 +494,8 @@ class AgenticRAGHarness:
             {"tool": call.name, "call_id": call.call_id},
         )
 
-        # Capability shedding guard
-        if call.name in self.shedded_tools:
+        # Capability shedding & per-run disallowed_tools guard
+        if call.name in self.shedded_tools or call.name in disallowed_tools:
             shed_err = ToolSheddedError(call.name)
             return ToolResult(
                 call_id=call.call_id,
@@ -552,7 +578,11 @@ class AgenticRAGHarness:
 
             elif call.name == "kb_outline":
                 doc_id = str(call.arguments.get("doc_id", ""))
-                outline = await self._explorer.get_outline(ctx, doc_id)
+                doc = await self._doc_store.get_document(ctx, doc_id)
+                if doc is None or (enforced_category is not None and doc.category != enforced_category):
+                    outline = []
+                else:
+                    outline = await self._explorer.get_outline(ctx, doc_id)
                 raw_payload = json.dumps(
                     {"doc_id": doc_id, "outline": [o.model_dump() for o in outline]},
                     ensure_ascii=False,
@@ -578,16 +608,20 @@ class AgenticRAGHarness:
                         ensure_ascii=False,
                     )
                 else:
-                    start_line = int(call.arguments.get("start_line", 1))
-                    end_line = call.arguments.get("end_line")
-                    text, next_cursor = await self._explorer.read_section(
-                        ctx,
-                        doc_id,
-                        start_line=start_line,
-                        end_line=int(end_line) if end_line is not None else None,
-                        max_bytes=self._spill_threshold_bytes,
-                    )
+                    start_line = max(1, int(call.arguments.get("start_line", 1)))
+                    raw_end = call.arguments.get("end_line")
+                    end_line = max(start_line, int(raw_end)) if raw_end is not None else None
                     doc = await self._doc_store.get_document(ctx, doc_id)
+                    if doc is None or (enforced_category is not None and doc.category != enforced_category):
+                        text, next_cursor = "", None
+                    else:
+                        text, next_cursor = await self._explorer.read_section(
+                            ctx,
+                            doc_id,
+                            start_line=start_line,
+                            end_line=end_line,
+                            max_bytes=self._spill_threshold_bytes,
+                        )
                     if doc is not None and text:
                         from meowrag.domain.models import Chunk
 
@@ -600,10 +634,14 @@ class AgenticRAGHarness:
                             start_line=start_line,
                             end_line=end_line or start_line,
                             acl_roles=doc.acl_roles,
+                            taint_level=doc.taint_level,
+                            metadata={"category": doc.category},
                         )
-                        evidence_items = [
-                            RetrievedEvidence(chunk=synthetic, score=1.0, source_engine="explorer_fetch")
-                        ]
+                        ev = RetrievedEvidence(chunk=synthetic, score=1.0, source_engine="explorer_fetch")
+                        if metadata_filter is None or evaluate_filter_ast(ev, metadata_filter):
+                            evidence_items = [ev]
+                        else:
+                            text, next_cursor = "", None
                     raw_payload = json.dumps(
                         {
                             "doc_id": doc_id,
@@ -617,16 +655,21 @@ class AgenticRAGHarness:
             elif call.name == "kb_grep":
                 pattern = str(call.arguments.get("pattern", ""))
                 doc_ids = call.arguments.get("doc_ids")
-                limit = int(call.arguments.get("limit", 15))
+                limit = max(1, min(int(call.arguments.get("limit", 15)), 30))
                 matches = await self._explorer.grep_docs(
                     ctx, pattern, doc_ids=doc_ids, limit=limit
                 )
-                # Bind grep hits as verifiable chunks in the evidence pool
+                # Bind grep hits as verifiable chunks in the evidence pool (cached doc lookup + taint propagation)
                 from meowrag.domain.models import Chunk
 
+                doc_cache: dict[str, Any] = {}
                 for m in matches:
-                    doc = await self._doc_store.get_document(ctx, m.doc_id)
+                    if m.doc_id not in doc_cache:
+                        doc_cache[m.doc_id] = await self._doc_store.get_document(ctx, m.doc_id)
+                    doc = doc_cache[m.doc_id]
                     if doc is None:
+                        continue
+                    if enforced_category is not None and doc.category != enforced_category:
                         continue
                     ch = Chunk(
                         chunk_id=f"{m.doc_id}::L{m.line_no}",
@@ -637,10 +680,13 @@ class AgenticRAGHarness:
                         start_line=m.line_no,
                         end_line=m.line_no,
                         acl_roles=doc.acl_roles,
+                        taint_level=doc.taint_level,
+                        metadata={"category": doc.category},
                     )
-                    evidence_items.append(
-                        RetrievedEvidence(chunk=ch, score=1.0, source_engine="explorer_grep")
-                    )
+                    ev = RetrievedEvidence(chunk=ch, score=1.0, source_engine="explorer_grep")
+                    if metadata_filter is not None and not evaluate_filter_ast(ev, metadata_filter):
+                        continue
+                    evidence_items.append(ev)
                 raw_payload = json.dumps(
                     {
                         "matches": [

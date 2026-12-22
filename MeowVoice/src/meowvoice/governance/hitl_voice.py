@@ -202,8 +202,18 @@ class CryptoApprovalBridge:
             voice_prompt=voice_prompt,
             status="pending",
         )
+        if len(self._tickets) >= 10_000:
+            self._tickets.pop(next(iter(self._tickets)), None)
         self._tickets[ticket_id] = ticket
         return ticket
+
+    def expire_session_tickets(self, session_id: str) -> int:
+        count = 0
+        for t in self._tickets.values():
+            if t.session_id == session_id and t.status == "pending":
+                t.status = "expired"
+                count += 1
+        return count
 
     def verify_and_resolve(
         self,
@@ -212,14 +222,17 @@ class CryptoApprovalBridge:
         decision: str,
         hmac_challenge: str,
         expected_plan_hash: str | None = None,
+        expected_session_id: str | None = None,
         approver_key_id: str | None = None,
         ed25519_signature_b64url: str | None = None,
         now_utc: datetime | None = None,
     ) -> tuple[bool, str, PendingApprovalRequest | None]:
-        """Verify HMAC challenge, TTL, plan_hash immutability lock, and optional Ed25519 signature."""
+        """Verify HMAC challenge, session binding, TTL, plan_hash immutability lock, and optional Ed25519 signature."""
         ticket = self._tickets.get(ticket_id)
         if ticket is None:
             return False, "APPROVAL_TICKET_NOT_FOUND", None
+        if expected_session_id is not None and ticket.session_id != expected_session_id:
+            return False, "APPROVAL_TICKET_SESSION_MISMATCH", ticket
         if ticket.status != "pending":
             return False, "APPROVAL_TICKET_ALREADY_RESOLVED", ticket
 

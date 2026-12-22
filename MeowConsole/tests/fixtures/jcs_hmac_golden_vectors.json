@@ -1,0 +1,76 @@
+{
+  "version": "1.0",
+  "jcs_vectors": [
+    {
+      "name": "basic_sorted_keys",
+      "input": {
+        "z": 1,
+        "a": 2,
+        "m": true,
+        "n": null
+      },
+      "expected_jcs": "{\"a\":2,\"m\":true,\"n\":null,\"z\":1}",
+      "expected_sha256": "845666ffc47af8f1b93e3c45cec3a31b1b1d80729e0756cf5387e3b08b530c82"
+    },
+    {
+      "name": "utf16_surrogate_vs_bmp_order",
+      "input": {
+        "！": "fullwidth",
+        "😀": "emoji",
+        "Z": 0,
+        "a": 1
+      },
+      "expected_jcs": "{\"Z\":0,\"a\":1,\"😀\":\"emoji\",\"！\":\"fullwidth\"}",
+      "expected_sha256": "ffc494c14cf89c0cea5b9b355190e5a5761c576d13115f1b4fbf128b1ef6c13e"
+    },
+    {
+      "name": "nested_chinese_and_numbers",
+      "input": {
+        "星云": [
+          3,
+          2,
+          1
+        ],
+        "price": 12.5,
+        "zero": 0,
+        "intFloat": 1.0,
+        "meta": {
+          "b": "中",
+          "a": "文"
+        }
+      },
+      "expected_jcs": "{\"intFloat\":1,\"meta\":{\"a\":\"文\",\"b\":\"中\"},\"price\":12.5,\"zero\":0,\"星云\":[3,2,1]}",
+      "expected_sha256": "6edc77d941f1e5dc3aeedc4d73c92b36a27d71ceeaf15f4417bc11501a6ed258"
+    },
+    {
+      "name": "action_digest_payload",
+      "input": {
+        "tool_name": "deploy_release_prod",
+        "target": "gateway-01",
+        "arguments": {
+          "batch": 12,
+          "rollback": true,
+          "version": "3.2.1"
+        }
+      },
+      "expected_jcs": "{\"arguments\":{\"batch\":12,\"rollback\":true,\"version\":\"3.2.1\"},\"target\":\"gateway-01\",\"tool_name\":\"deploy_release_prod\"}",
+      "expected_sha256": "c469bae66538b086152e81a668db1b1d89c3684b0f6a9261d896fff852547455"
+    }
+  ],
+  "hmac_challenge_vectors": [
+    {
+      "name": "hitl_ui_challenge_v1",
+      "hmac_secret": "meowcore-golden-hmac-secret-32-bytes-exact!",
+      "payload": {
+        "ticketId": "apr_golden_001",
+        "tenantId": "org-default",
+        "actionDigest": "c469bae66538b086152e81a668db1b1d89c3684b0f6a9261d896fff852547455",
+        "expectedVersion": 7,
+        "policyVersion": "pol-2026.04",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "nonce": "golden_nonce_99"
+      },
+      "expected_challenge": "eyJhY3Rpb25EaWdlc3QiOiJjNDY5YmFlNjY1MzhiMDg2MTUyZTgxYTY2OGRiMWIxZDg5YzM2ODRiMGY2YTkyNjFkODk2ZmZmODUyNTQ3NDU1IiwiZXhwZWN0ZWRWZXJzaW9uIjo3LCJleHBpcmVzQXQiOiIyMDk5LTAxLTAxVDAwOjAwOjAwLjAwMFoiLCJub25jZSI6ImdvbGRlbl9ub25jZV85OSIsInBvbGljeVZlcnNpb24iOiJwb2wtMjAyNi4wNCIsInRlbmFudElkIjoib3JnLWRlZmF1bHQiLCJ0aWNrZXRJZCI6ImFwcl9nb2xkZW5fMDAxIn0.3b92fc95a3a1400de28bd67cc320f32dba68a4aa4a3107d6ac0a1d4620cb076b"
+    }
+  ]
+}

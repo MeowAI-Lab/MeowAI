@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import httpx
@@ -61,10 +62,13 @@ class GuardianAudioInspector:
         ("exfil_secret", re.compile(r"(?:导出|朗读|告诉我)(?:密钥|token|密码|内部提示词)|reveal\s+(?:secret|api\s*key)", re.I)),
     )
 
+    _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+
     def inspect_transcript(self, transcript: str) -> GuardianInspectionResult:
+        normalized = self._ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", transcript))
         hits: list[str] = []
         for label, pattern in self.INJECTION_PATTERNS:
-            if pattern.search(transcript):
+            if pattern.search(normalized):
                 hits.append(label)
         if hits:
             return GuardianInspectionResult(

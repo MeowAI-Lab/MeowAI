@@ -1,15 +1,16 @@
 "use client";
 
 /**
- * Admin 3-Level Emergency Stop-Loss, 5-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
+ * Admin 3-Level Emergency Stop-Loss, 7-Backend Health Matrix, FinOps Cost & OTel Trace Console (`/ops`).
  */
 
 import React, { useCallback, useEffect, useState } from "react";
 import { Activity, RefreshCw, ShieldAlert } from "lucide-react";
-import { formatMicroUsd } from "@/shared/cost-math";
+import { formatMicroUsd, parseFractionOrDecimalToMicroUsd } from "@/shared/cost-math";
 import type { KillSwitchLevel } from "@/shared/protocol";
 import type { BackendHealthStatus } from "@/server/adapters/backend-adapters";
 import type { FeedbackScoreRecord, GenAiSpanRecord } from "@/server/telemetry/otel";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { TopNavBar, type ClientPrincipal } from "@/components/workspace/TopNavBar";
 import { useTheme } from "@/components/ThemeProvider";
 
@@ -32,6 +33,8 @@ interface OpsHealthPayload {
 export default function OpsControlPage() {
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [devPersonaSwitchEnabled, setDevPersonaSwitchEnabled] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [data, setData] = useState<OpsHealthPayload | null>(null);
   const [probing, setProbing] = useState(false);
@@ -40,52 +43,141 @@ export default function OpsControlPage() {
 
   const loadAll = useCallback(async (probe = false) => {
     setProbing(probe);
-    const [authRes, opsRes] = await Promise.all([
-      fetch("/api/auth/persona"),
-      fetch(`/api/ops/health${probe ? "?probe=1" : ""}`),
-    ]);
+    const authRes = await fetch("/api/auth/persona");
+    if (authRes.status === 401) {
+      setPrincipal(null);
+      setCsrfToken("");
+      setAuthRequired(true);
+      setProbing(false);
+      return;
+    }
     if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
+      const a = (await authRes.json()) as {
+        principal: ClientPrincipal;
+        csrfToken: string;
+        devPersonaSwitchEnabled?: boolean;
+      };
       setPrincipal(a.principal);
       setCsrfToken(a.csrfToken);
+      setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
+      setAuthRequired(false);
     }
+    const opsRes = await fetch(`/api/ops/health?${probe ? "probe=1" : "detail=1"}`);
     if (opsRes.ok) {
-      const d = (await opsRes.json()) as OpsHealthPayload;
-      setData(d);
+      const d = (await opsRes.json()) as Partial<OpsHealthPayload>;
+      if (d.ops) {
+        setData(d as OpsHealthPayload);
+      }
     }
     setProbing(false);
   }, []);
 
   useEffect(() => {
-    void loadAll(false);
-  }, [loadAll]);
+    let active = true;
+    const run = async () => {
+      const authRes = await fetch("/api/auth/persona");
+      if (!active) return;
+      if (authRes.status === 401) {
+        if (active) {
+          setPrincipal(null);
+          setCsrfToken("");
+          setAuthRequired(true);
+        }
+        return;
+      }
+      if (authRes.ok) {
+        const a = (await authRes.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+          setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
+          setAuthRequired(false);
+        }
+      }
+      const opsRes = await fetch("/api/ops/health?detail=1");
+      if (!active) return;
+      if (opsRes.ok) {
+        const d = (await opsRes.json()) as Partial<OpsHealthPayload>;
+        if (active && d.ops) {
+          setData(d as OpsHealthPayload);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
-    const res = await fetch("/api/auth/persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ persona }),
-    });
-    if (res.ok) {
-      const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(d.principal);
-      setCsrfToken(d.csrfToken);
+    setActionMsg(null);
+    try {
+      const res = await fetch("/api/auth/persona", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
+        },
+        body: JSON.stringify({ persona }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        setPrincipal(d.principal);
+        setCsrfToken(d.csrfToken);
+        setDevPersonaSwitchEnabled(Boolean(d.devPersonaSwitchEnabled));
+        setAuthRequired(false);
+        await loadAll(false);
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+        setActionMsg(
+          `[HTTP ${res.status} ${err.error ?? "PERSONA_SWITCH_FAILED"}] ${err.message ?? "切换登录角色失败。"}`,
+        );
+      }
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "切换登录角色时网络异常。");
     }
+  }
+
+  async function handleLogout() {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken },
+    });
+    setPrincipal(null);
+    setCsrfToken("");
+    setData(null);
+    setAuthRequired(true);
   }
 
   async function mutateControl(payload: Record<string, unknown>) {
     setActionMsg(null);
-    const res = await fetch("/api/ops/control", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
-      body: JSON.stringify(payload),
-    });
-    const d = (await res.json()) as { ok?: boolean; error?: string; message?: string };
-    if (!res.ok) {
-      setActionMsg(`[HTTP ${res.status} ${d.error ?? "DENIED"}] ${d.message ?? "无权限或参数非法"}`);
-    } else {
-      setActionMsg("运维止损策略已秒级生效（含挂起中的 HITL 审批重验门禁）。");
-      await loadAll(false);
+    try {
+      const res = await fetch("/api/ops/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
+        body: JSON.stringify(payload),
+      });
+      const d = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        setActionMsg(`[HTTP ${res.status} ${d.error ?? "DENIED"}] ${d.message ?? "无权限或参数非法"}`);
+      } else {
+        setActionMsg("运维止损策略已秒级生效（含挂起中的 HITL 审批重验门禁）。");
+        await loadAll(false);
+      }
+    } catch (err) {
+      setActionMsg(err instanceof Error ? err.message : "运维控制请求失败，请检查网络连接。");
     }
   }
 
@@ -94,12 +186,24 @@ export default function OpsControlPage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        devPersonaSwitchEnabled={devPersonaSwitchEnabled}
+        onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
         totalCostMicroUsd={data?.ops.totalServerCostMicroUsd ?? "0"}
         killSwitchLevel={data?.ops.killSwitchLevel ?? "normal"}
       />
 
+      {authRequired ? (
+        <SignInGate
+          onAuthenticated={async ({ principal: p, csrfToken: c }) => {
+            setPrincipal(p);
+            setCsrfToken(c);
+            setAuthRequired(false);
+            await loadAll(false);
+          }}
+        />
+      ) : (
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -118,7 +222,7 @@ export default function OpsControlPage() {
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} aria-hidden="true" />
-            <span>探测 5 大后端实况</span>
+            <span>探测 7 大后端实况</span>
           </button>
         </div>
 
@@ -226,8 +330,17 @@ export default function OpsControlPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      const micro = BigInt(Math.round(Number(capInputUsd || "5") * 1_000_000));
-                      void mutateControl({ action: "update_spend_cap", capMicroUsd: micro.toString() });
+                      try {
+                        const raw = capInputUsd.trim();
+                        if (!raw) {
+                          setActionMsg("请输入合法的非负 USD 金额（例如 5.00）。");
+                          return;
+                        }
+                        const micro = parseFractionOrDecimalToMicroUsd(raw);
+                        void mutateControl({ action: "update_spend_cap", capMicroUsd: micro.toString() });
+                      } catch {
+                        setActionMsg("无效 USD 上限格式：请输入非负十进制数字或精确分数（例如 5.00 或 15/2）。");
+                      }
                     }}
                     className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500"
                   >
@@ -253,11 +366,11 @@ export default function OpsControlPage() {
               </div>
             </section>
 
-            {/* 5-Backend Health Probe Matrix */}
+            {/* 7-Backend Health Probe Matrix */}
             {data.backends.length > 0 && (
               <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-                <h2 className="mb-3 text-sm font-semibold text-white">5 大兄弟后端实况探针</h2>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-5">
+                <h2 className="mb-3 text-sm font-semibold text-white">7 大兄弟后端实况探针</h2>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                   {data.backends.map((b) => (
                     <div
                       key={b.kind}
@@ -270,7 +383,7 @@ export default function OpsControlPage() {
                       <div className="font-semibold text-white">{b.kind}</div>
                       <div className="text-[11px] text-slate-400">{b.baseUrl}</div>
                       <div className={`mt-1 font-mono text-[11px] ${b.online ? "text-emerald-300" : "text-slate-500"}`}>
-                        {b.online ? `ONLINE (${b.latencyMs}ms)` : "OFFLINE (Demo Mode Available)"}
+                        {b.online ? `ONLINE (${b.latencyMs}ms)` : "OFFLINE"}
                       </div>
                     </div>
                   ))}
@@ -321,6 +434,7 @@ export default function OpsControlPage() {
           </>
         )}
       </main>
+      )}
     </div>
   );
 }

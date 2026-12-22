@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import uuid
 from pathlib import Path
@@ -63,7 +64,8 @@ def create_local_isolated_sandbox(
     base_dir: str | None = None,
 ) -> tuple[NetworkSandboxSession, dict[str, str]]:
     """Provision a zero-Docker local sandbox with per-session workspace & isolated `$HOME`."""
-    root = Path(base_dir or tempfile.mkdtemp(prefix=f"meowhub-{session_id}-")).resolve()
+    safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:64] or "sess"
+    root = Path(base_dir or tempfile.mkdtemp(prefix=f"meowhub-{safe_sid}-")).resolve()
     ws = root / "workspace"
     home = root / "home"
     ws.mkdir(parents=True, exist_ok=True)
@@ -119,6 +121,8 @@ def build_os_native_sandbox_spec(
     if ro_credential_token_file:
         bwrap_args.extend(["--ro-bind", ro_credential_token_file, "/run/meowhub/token"])
 
+    if any(ch in workspace_dir for ch in ('"', "\\", "\n", "\r", "\x00", ")")):
+        raise ValueError("SEATBELT_PATH_INJECTION: workspace_dir contains forbidden characters")
     return {
         "linux_bwrap_argv": bwrap_args,
         "landlock_fail_closed": True,

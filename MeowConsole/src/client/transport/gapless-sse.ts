@@ -22,6 +22,21 @@ export interface GaplessSseOptions {
  * - Immediately aborts on 4xx (never spins on auth/quota rejection).
  * - Detects silent half-open stalls via `chunkIdleTimeoutMs` (Ch20 §20.3).
  */
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<{
   readonly lastEventId: number;
   readonly reconnects: number;
@@ -64,59 +79,73 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
       let dataLines: string[] = [];
       let terminalReceived = false;
 
-      while (!opts.signal.aborted) {
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        const chunkResult = await Promise.race([
-          reader.read(),
-          new Promise<never>((_resolve, reject) => {
-            idleTimer = setTimeout(() => reject(new Error("SSE_CHUNK_IDLE_TIMEOUT")), idleTimeoutMs);
-          }),
-        ]).finally(() => {
-          if (idleTimer !== undefined) clearTimeout(idleTimer);
-        });
+      try {
+        while (!opts.signal.aborted) {
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          const chunkResult = await Promise.race([
+            reader.read(),
+            new Promise<never>((_resolve, reject) => {
+              idleTimer = setTimeout(() => {
+                void reader.cancel("SSE_CHUNK_IDLE_TIMEOUT").catch(() => {});
+                reject(new Error("SSE_CHUNK_IDLE_TIMEOUT"));
+              }, idleTimeoutMs);
+            }),
+          ]).finally(() => {
+            if (idleTimer !== undefined) clearTimeout(idleTimer);
+          });
 
-        if (chunkResult.done) break;
-        buffer += decoder.decode(chunkResult.value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
+          if (chunkResult.done) break;
+          buffer += decoder.decode(chunkResult.value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
 
-        for (const rawLine of lines) {
-          const line = rawLine.replace(/\r$/, "");
-          if (line === "") {
-            if (dataLines.length > 0) {
-              const joined = dataLines.join("\n");
-              dataLines = [];
-              try {
-                const parsedJson = JSON.parse(joined) as unknown;
-                const parsed = CanonicalStreamEventSchema.safeParse(parsedJson);
-                if (parsed.success) {
-                  if (parsed.data.seq > lastEventId) {
-                    lastEventId = parsed.data.seq;
-                    // Cursor advanced -> reset retry budget! (Dify pattern)
-                    consecutiveFailures = 0;
+          for (const rawLine of lines) {
+            const line = rawLine.replace(/\r$/, "");
+            if (line === "") {
+              if (dataLines.length > 0) {
+                const joined = dataLines.join("\n");
+                dataLines = [];
+                try {
+                  const parsedJson = JSON.parse(joined) as unknown;
+                  const parsed = CanonicalStreamEventSchema.safeParse(parsedJson);
+                  if (parsed.success) {
+                    if (parsed.data.seq > lastEventId) {
+                      lastEventId = parsed.data.seq;
+                      // Cursor advanced -> reset retry budget! (Dify pattern)
+                      consecutiveFailures = 0;
+                    }
+                    opts.onEvent(parsed.data);
+                    if (
+                      parsed.data.type === "run_completed" ||
+                      parsed.data.type === "run_aborted" ||
+                      parsed.data.type === "run_error"
+                    ) {
+                      terminalReceived = true;
+                    }
                   }
-                  opts.onEvent(parsed.data);
-                  if (
-                    parsed.data.type === "run_completed" ||
-                    parsed.data.type === "run_aborted" ||
-                    parsed.data.type === "run_error"
-                  ) {
-                    terminalReceived = true;
-                  }
+                } catch {
+                  // Ignore malformed partial comment/ping lines cleanly
                 }
-              } catch {
-                // Ignore malformed partial comment/ping lines cleanly
               }
+              continue;
             }
-            continue;
+            if (line.startsWith(":")) {
+              // Keepalive heartbeat `: ping` -> resets idle timer cleanly
+              continue;
+            }
+            if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
           }
-          if (line.startsWith(":")) {
-            // Keepalive heartbeat `: ping` -> resets idle timer cleanly
-            continue;
-          }
-          if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trimStart());
-          }
+        }
+      } finally {
+        if (!terminalReceived) {
+          void reader.cancel().catch(() => {});
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Reader already released
         }
       }
 
@@ -143,7 +172,7 @@ export async function consumeGaplessSseStream(opts: GaplessSseOptions): Promise<
       reconnects += 1;
       const baseMs = Math.min(500 * 2 ** (consecutiveFailures - 1), 8000);
       const jitterMs = Math.floor(Math.random() * 250);
-      await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+      await sleepWithSignal(baseMs + jitterMs, opts.signal);
     }
   }
 

@@ -82,18 +82,23 @@ def ensure_sqlite_schema_version(
     if row is None:
         conn.execute(
             """
-            INSERT INTO meow_schema_versions (component, version, description, applied_at)
+            INSERT OR IGNORE INTO meow_schema_versions (component, version, description, applied_at)
             VALUES (?, ?, ?, ?)
             """,
             (component, int(expected_version), description, now_iso),
         )
         conn.commit()
-        return SchemaVersionInfo(
-            component=component,
-            version=int(expected_version),
-            description=description,
-            applied_at=now_iso,
-        )
+        row = conn.execute(
+            "SELECT version, description, applied_at FROM meow_schema_versions WHERE component = ?",
+            (component,),
+        ).fetchone()
+        if row is None:
+            return SchemaVersionInfo(
+                component=component,
+                version=int(expected_version),
+                description=description,
+                applied_at=now_iso,
+            )
 
     actual_version = int(row[0])
     actual_desc = str(row[1] or "")
@@ -162,15 +167,22 @@ async def ensure_postgres_schema_version(
             """
             INSERT INTO meow_schema_versions (component, version, description, applied_at)
             VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (component) DO NOTHING
             """,
             (component, int(expected_version), description),
         )
-        return SchemaVersionInfo(
-            component=component,
-            version=int(expected_version),
-            description=description,
-            applied_at=now_iso,
+        await cur.execute(
+            "SELECT version, description, applied_at FROM meow_schema_versions WHERE component = %s",
+            (component,),
         )
+        row = await cur.fetchone()
+        if row is None:
+            return SchemaVersionInfo(
+                component=component,
+                version=int(expected_version),
+                description=description,
+                applied_at=now_iso,
+            )
 
     actual_version = int(row[0])
     actual_desc = str(row[1] or "")

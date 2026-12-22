@@ -16,15 +16,15 @@
     /**
      * Outer Sandbox Proxy (SEP-1865 Double-Iframe Architecture):
      * 1. Runs on a DISTINCT ORIGIN (:3001) from Host (:3000) so Host cookies/localStorage/DOM are physically unreachable.
-     * 2. Verifies Host origin on every message from parent.
+     * 2. Verifies Host origin on every message from parent against dynamically injected SANDBOX_ALLOWED_ANCESTORS.
      * 3. Computes Web Crypto SHA-256 of incoming HTML and blocks mounting on fingerprint mismatch (Anti-Rug-Pull!).
-     * 4. Injects strict CSP (default-src 'none'; connect-src 'none') and mounts inner iframe with `sandbox="allow-scripts"` ONLY
-     *    (NO allow-same-origin, NO allow-top-navigation, NO allow-popups!).
+     * 4. Injects strict CSP (default-src 'none'; connect-src 'none') immune to comment-smuggled `<!-- <head> -->`,
+     *    and mounts inner iframe with `sandbox="allow-scripts"` ONLY (NO allow-same-origin, NO allow-top-navigation!).
      */
-    const ALLOWED_HOST_ORIGINS = new Set([
+    const ALLOWED_HOST_ORIGINS = new Set(/*__SANDBOX_ALLOWED_ANCESTORS__*/[
       "http://127.0.0.1:3000",
       "http://localhost:3000",
-    ]);
+    ]/*__END_SANDBOX_ALLOWED_ANCESTORS__*/);
 
     let verifiedHostOrigin = null;
     let innerFrame = null;
@@ -42,16 +42,146 @@
       return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
     }
 
+    /**
+     * Hardened CSP meta injector:
+     * Linearly scans HTML while skipping comments (`<!-- ... -->`), raw-text/RCDATA blocks
+     * (`<title>`, `<style>`, `<textarea>`, `<script>`, `<xmp>`), and quoted tag attributes
+     * so smuggled `<head>` literals inside comments, attributes, or RCDATA CANNOT trap CSP!
+     * Injects after the first real `<head...>` tag, or safely after `<html>` / `<!DOCTYPE>` / top.
+     */
     function injectInnerCsp(html) {
-      const cspMeta = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; connect-src \'none\'; form-action \'none\';" />';
-      if (html.includes("<head>")) {
-        return html.replace("<head>", "<head>" + cspMeta);
+      const cspMeta = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; connect-src \'none\'; form-action \'none\'; base-uri \'none\';" />';
+      const rawTextTags = new Set([
+        "title",
+        "style",
+        "textarea",
+        "script",
+        "xmp",
+        "noscript",
+        "iframe",
+        "noembed",
+        "noframes",
+        "plaintext",
+      ]);
+      const headAllowedTags = new Set([
+        "html",
+        "head",
+        "base",
+        "basefont",
+        "bgsound",
+        "link",
+        "meta",
+        "title",
+        "noscript",
+        "noframes",
+        "style",
+        "script",
+        "template",
+      ]);
+      const len = html.length;
+      let i = 0;
+      let doctypeEnd = -1;
+      let htmlOpenEnd = -1;
+
+      while (i < len) {
+        const lt = html.indexOf("<", i);
+        if (lt === -1) break;
+
+        // Skip HTML comments <!-- ... -->
+        if (html.startsWith("<!--", lt)) {
+          const endComment = html.indexOf("-->", lt + 4);
+          if (endComment === -1) break;
+          i = endComment + 3;
+          continue;
+        }
+
+        // Track leading <!DOCTYPE ...>
+        if (/^<!DOCTYPE\b/i.test(html.slice(lt, lt + 16))) {
+          const gt = html.indexOf(">", lt + 2);
+          if (gt === -1) break;
+          if (doctypeEnd === -1 && html.slice(0, lt).trim() === "") {
+            doctypeEnd = gt + 1;
+          }
+          i = gt + 1;
+          continue;
+        }
+
+        // Skip other declarations/processing instructions like <![CDATA[...]]> or <?...?>
+        const nextChar = html.charAt(lt + 1);
+        if (nextChar === "!" || nextChar === "?") {
+          const gt = html.indexOf(">", lt + 2);
+          if (gt === -1) break;
+          i = gt + 1;
+          continue;
+        }
+
+        // Check tag name (opening or closing)
+        const isClosing = nextChar === "/";
+        const nameStart = isClosing ? lt + 2 : lt + 1;
+        let nameEnd = nameStart;
+        while (nameEnd < len && /[A-Za-z0-9:-]/.test(html.charAt(nameEnd))) {
+          nameEnd += 1;
+        }
+        if (nameEnd === nameStart) {
+          i = lt + 1;
+          continue;
+        }
+        const tagName = html.slice(nameStart, nameEnd).toLowerCase();
+
+        // Scan to the true closing `>` respecting quoted attribute values
+        let p = nameEnd;
+        let quote = "";
+        while (p < len) {
+          const ch = html.charAt(p);
+          if (quote) {
+            if (ch === quote) quote = "";
+          } else if (ch === '"' || ch === "'") {
+            quote = ch;
+          } else if (ch === ">") {
+            break;
+          }
+          p += 1;
+        }
+        if (p >= len) break;
+        const tagEnd = p + 1;
+
+        if (!isClosing) {
+          if (tagName === "head") {
+            return html.slice(0, tagEnd) + cspMeta + html.slice(tagEnd);
+          }
+          if (tagName === "html" && htmlOpenEnd === -1) {
+            htmlOpenEnd = tagEnd;
+          }
+          // Stop searching once <body> or any body-opening element is encountered:
+          // browsers ignore CSP <meta> tags placed inside <body>, so fall through to prepend before <body>!
+          if (tagName === "body" || tagName === "plaintext" || !headAllowedTags.has(tagName)) {
+            break;
+          }
+          if (rawTextTags.has(tagName)) {
+            const closeRe = new RegExp("<\\/" + tagName + "(?:\\s[^>]*)?>", "gi");
+            closeRe.lastIndex = tagEnd;
+            const closeMatch = closeRe.exec(html);
+            if (!closeMatch) {
+              break;
+            }
+            i = closeMatch.index + closeMatch[0].length;
+            continue;
+          }
+        }
+        i = tagEnd;
+      }
+
+      if (htmlOpenEnd !== -1) {
+        return html.slice(0, htmlOpenEnd) + cspMeta + html.slice(htmlOpenEnd);
+      }
+      if (doctypeEnd !== -1) {
+        return html.slice(0, doctypeEnd) + cspMeta + html.slice(doctypeEnd);
       }
       return cspMeta + html;
     }
 
     window.addEventListener("message", async (event) => {
-      // Messages FROM Host (:3000)
+      // Messages FROM Host
       if (event.source === window.parent) {
         if (!ALLOWED_HOST_ORIGINS.has(event.origin)) {
           showError("Rejected untrusted host origin: " + event.origin);

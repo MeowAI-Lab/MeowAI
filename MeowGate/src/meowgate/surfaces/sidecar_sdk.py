@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from meowgate.domain.models import (
     RouteDecision,
     RouteTarget,
     ServiceTier,
+    StopReason,
 )
 from meowgate.domain.ports import DeterministicEnv, sha256_hex
 from meowgate.engines.batch import (
@@ -56,6 +58,20 @@ from meowgate.observability import MeowGateTelemetry
 from meowgate.testing import RecordedGatewayCall, ScriptedBatchProvider, ScriptedGateway
 
 
+def _default_private_journal_dir(subdir: str) -> Path:
+    """Create a private 0700 state directory (never a shared predictable world-writable /tmp path)."""
+    base = os.environ.get("MEOWGATE_STATE_DIR", "").strip()
+    root = Path(base) if base else Path(tempfile.gettempdir()) / f"meowgate_{os.getuid()}"
+    target = (root / subdir).resolve()
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(root, 0o700)
+        os.chmod(target, 0o700)
+    except OSError:
+        pass
+    return target
+
+
 @dataclass(slots=True)
 class ThreeTierKillSwitch:
     """Zero-redeploy emergency control plane: Global Kill, Per-Lane Shedding, Force Human Fallback."""
@@ -67,7 +83,10 @@ class ThreeTierKillSwitch:
     def assert_allowed(self, lane: str) -> None:
         if self.global_kill:
             raise PolicyDeniedError("Global MeowGate Kill Switch ACTIVE.", rule_id="KILL_SWITCH_GLOBAL")
-        if lane in self.shed_lanes:
+        aliases = {lane}
+        if lane in ("extract", "extraction"):
+            aliases.update(("extract", "extraction"))
+        if aliases & self.shed_lanes:
             raise PolicyDeniedError(f"Lane '{lane}' shed via zero-redeploy Kill Switch.", rule_id="KILL_SWITCH_LANE")
 
 
@@ -115,7 +134,7 @@ class MeowGateSidecar:
         default_policy: CompiledPolicyBundle | None = None,
         env: DeterministicEnv | None = None,
     ) -> None:
-        self.env = env or DeterministicEnv.deterministic(namespace="gate")
+        self.env = env or DeterministicEnv.production()
         self.telemetry = telemetry or MeowGateTelemetry(env=self.env)
         self.kill_switch = kill_switch or ThreeTierKillSwitch()
         self.gateway = gateway or ResilientSystem1Gateway(transport=ScriptedGateway())
@@ -123,10 +142,11 @@ class MeowGateSidecar:
             self.decision_client = router.decision_client
             self.router = router
         else:
-            self.decision_client = System1DecisionClient(gateway=self.gateway.transport)
+            # Wire through ResilientSystem1Gateway (self.gateway) so L1 cache, budget, rate limit, breaker & fallback execute!
+            self.decision_client = System1DecisionClient(gateway=self.gateway)
             self.router = router or SevenStagePreRouter(decision_client=self.decision_client)
         self.gatekeeper = gatekeeper or BlindToolOutputGatekeeper()
-        self.judge = judge or CalibratedCheapJudge(gateway=self.gateway.transport)
+        self.judge = judge or CalibratedCheapJudge(gateway=self.gateway)
         self.invoice_parser = DeterministicInvoiceTableParser()
         self.compliance_engine = ZeroLlmComplianceEngine()
         self.default_policy = default_policy or OfflinePolicyCompiler().compile(
@@ -148,7 +168,7 @@ class MeowGateSidecar:
         if batch_engine is not None:
             self.batch_engine = batch_engine
         else:
-            tmp_dir = Path(tempfile.gettempdir()) / "meowgate_journals"
+            tmp_dir = _default_private_journal_dir("journals")
             self.batch_engine = DualTrackBatchEngine(
                 journal_root=tmp_dir,
                 offline_providers={
@@ -184,7 +204,9 @@ class MeowGateSidecar:
             )
             return dec, child_tp
 
-        dec = await self.router.route(text=text, principal=principal, mime_type=mime_type)
+        dec = await self.router.route(
+            text=text, principal=principal, mime_type=mime_type, traceparent=traceparent
+        )
         _, child_tp = self.telemetry.record_span(
             operation_name="meowgate.pre_route",
             incoming_traceparent=traceparent,
@@ -274,6 +296,8 @@ class MeowGateSidecar:
             proposed_args=proposed_args,
             risk_tier=risk_tier,
             fail_mode=fail_mode,
+            tenant_id=principal.tenant_id,
+            run_id=principal.user_id,
         )
         _, child_tp = self.telemetry.record_span(
             operation_name="meowgate.guard_action_blind",
@@ -301,6 +325,8 @@ class MeowGateSidecar:
                 rubric=rubric,
                 candidate_output=candidate_output,
                 trailing_cache_prefix=trailing_cache_prefix,
+                tenant_id=principal.tenant_id,
+                run_id=principal.user_id,
             )
         else:
             verdict = await self.judge.judge(
@@ -308,6 +334,7 @@ class MeowGateSidecar:
                 candidate_output=candidate_output,
                 expected_reference=expected_reference,
                 trailing_cache_prefix=trailing_cache_prefix,
+                tenant_id=principal.tenant_id,
             )
         _, child_tp = self.telemetry.record_span(
             operation_name="meowgate.cheap_judge",
@@ -337,6 +364,7 @@ class MeowGateSidecar:
         model: str,
         items: Sequence[BatchItemRequest],
         system_prompt: str,
+        tenant_id: str = "tenant_default",
     ) -> BatchJobRecord:
         self.kill_switch.assert_allowed("batch")
         return await self.batch_engine.submit_offline_batch(
@@ -345,6 +373,7 @@ class MeowGateSidecar:
             model=model,
             items=items,
             system_prompt=system_prompt,
+            tenant_id=tenant_id,
         )
 
     async def aclose(self) -> None:
@@ -353,6 +382,10 @@ class MeowGateSidecar:
             res = aclose_fn()
             if hasattr(res, "__await__"):
                 await res
+        self.batch_engine.close()
+        fts = getattr(self.router, "_fts", None)
+        if fts is not None and callable(getattr(fts, "close", None)):
+            fts.close()
 
     @staticmethod
     def advise_batch_vs_cached(
@@ -375,12 +408,65 @@ class MeowGateSidecar:
         )
 
 
+_LOGICAL_MODEL_ALIASES = frozenset({"system1-fast", "fast-mini", "balanced-sonnet", "frontier-strong"})
+
+
+def _map_stop_reason(raw_stop: str | None, refusal: str | None) -> StopReason:
+    if refusal:
+        return StopReason.REFUSAL
+    norm = (raw_stop or "").strip().lower()
+    if norm in ("max_tokens", "length"):
+        return StopReason.LENGTH
+    if norm == "refusal":
+        return StopReason.REFUSAL
+    if norm in ("content_filter", "safety"):
+        return StopReason.CONTENT_FILTER
+    return StopReason.COMPLETED
+
+
+def _extract_first_token_logprobs(raw_response: dict[str, Any]) -> dict[str, float]:
+    choices = raw_response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return {}
+    logprobs_obj = choices[0].get("logprobs") if isinstance(choices[0], dict) else None
+    if not isinstance(logprobs_obj, dict):
+        return {}
+    content = logprobs_obj.get("content")
+    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+        return {}
+    top = content[0].get("top_logprobs")
+    if not isinstance(top, list):
+        return {}
+    out: dict[str, float] = {}
+    for entry in top:
+        if isinstance(entry, dict) and "token" in entry and "logprob" in entry:
+            tok = str(entry["token"])
+            try:
+                out[tok] = float(entry["logprob"])
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
 class OpenAICompatibleGateTransport:
     """Real HTTP OpenAI-compatible ModelGatewayProtocol adapter backed by MeowCore."""
 
-    def __init__(self, config: OpenAICompatibleConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: OpenAICompatibleConfig | None = None,
+        *,
+        model_aliases: dict[str, str] | None = None,
+    ) -> None:
         self._config = config or OpenAICompatibleConfig.from_env()
         self._adapter = OpenAICompatibleChatAdapter(self._config)
+        self._model_aliases = dict(model_aliases or {})
+
+    def _resolve_model(self, model: str) -> str:
+        if model in self._model_aliases:
+            return self._model_aliases[model]
+        if not model or model in _LOGICAL_MODEL_ALIASES:
+            return self._config.model
+        return model
 
     async def aclose(self) -> None:
         await self._adapter.aclose()
@@ -403,7 +489,8 @@ class OpenAICompatibleGateTransport:
         request_logprobs: bool = False,
         tool_free: bool = True,
     ) -> RawModelResponse:
-        del reasoning_effort, service_tier, provider_options, request_logprobs, tool_free
+        del service_tier, provider_options, tool_free
+        resolved_model = self._resolve_model(model)
         response_format: dict[str, Any] | None = None
         if json_schema is not None:
             response_format = {
@@ -414,21 +501,30 @@ class OpenAICompatibleGateTransport:
                     "schema": json_schema,
                 },
             }
+        extra_body: dict[str, Any] = {}
+        if request_logprobs:
+            extra_body["logprobs"] = True
+            extra_body["top_logprobs"] = 5
+        if reasoning_effort and reasoning_effort != "none":
+            extra_body["reasoning_effort"] = reasoning_effort
         res = await self._adapter.complete(
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            model=model or self._config.model,
+            model=resolved_model,
             response_format=response_format,
-            temperature=0.0 if temperature is None else temperature,
+            temperature=temperature,
             max_tokens=max_tokens,
+            extra_body=extra_body or None,
         )
         return RawModelResponse(
-            response_id=f"openai_{res.model}",
+            response_id=f"openai_{res.model or resolved_model}",
             provider=provider,
-            model=res.model,
+            model=res.model or resolved_model,
             text=res.content,
+            stop_reason=_map_stop_reason(res.stop_reason, res.refusal),
+            first_token_logprobs=_extract_first_token_logprobs(res.raw_response),
             usage=NormalizedUsage(
                 input_uncached_tokens=max(0, res.prompt_tokens - res.cached_tokens),
                 cache_read_tokens=res.cached_tokens,
@@ -574,7 +670,8 @@ def build_default_sidecar(
         gw = ResilientSystem1Gateway(
             transport=ScriptedGateway(dynamic_handler=deterministic_local_gateway_handler)
         )
-    dec_client = System1DecisionClient(gateway=gw.transport)
+    # Wire System1DecisionClient through ResilientSystem1Gateway (gw), NOT raw gw.transport!
+    dec_client = System1DecisionClient(gateway=gw)
     router = SevenStagePreRouter(
         rules=rules,
         fts_index=fts,
@@ -583,7 +680,7 @@ def build_default_sidecar(
         decision_client=dec_client,
     )
     batch_eng = DualTrackBatchEngine(
-        journal_root=journal_root or (Path(tempfile.gettempdir()) / "meowgate_default_journals"),
+        journal_root=journal_root or _default_private_journal_dir("default_journals"),
         sqlite_path=resolved_db,
         offline_providers=build_offline_batch_providers_from_env(),
     )

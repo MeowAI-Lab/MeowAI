@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { resolvePrincipalFromRequest, verifyMutationSecurity } from "@/server/auth/session";
+import {
+  attachSessionCookies,
+  resolvePrincipalFromRequest,
+  verifyMutationSecurity,
+} from "@/server/auth/session";
 import { getConsoleRuntime } from "@/server/runtime";
 
 export const runtime = "nodejs";
@@ -10,11 +14,19 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ sessionId: string }> },
 ): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal, newlyIssuedCookie } = auth;
   const { sessionId } = await context.params;
   const messages = getConsoleRuntime().getSessionMessages(principal, sessionId);
   if (!messages) return NextResponse.json({ error: "SESSION_NOT_FOUND" }, { status: 404 });
-  return NextResponse.json({ sessionId, messages });
+  const res = NextResponse.json({ sessionId, messages });
+  if (newlyIssuedCookie) {
+    attachSessionCookies(res, newlyIssuedCookie, principal.csrfToken);
+  }
+  return res;
 }
 
 const PatchSchema = z.object({
@@ -26,7 +38,11 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ sessionId: string }> },
 ): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 
@@ -43,7 +59,11 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ sessionId: string }> },
 ): Promise<NextResponse> {
-  const { principal } = resolvePrincipalFromRequest(req);
+  const auth = resolvePrincipalFromRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error, message: auth.message }, { status: auth.status });
+  }
+  const { principal } = auth;
   const sec = verifyMutationSecurity(req, principal);
   if (!sec.ok) return NextResponse.json({ error: sec.error }, { status: sec.status });
 

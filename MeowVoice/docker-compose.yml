@@ -27,11 +27,16 @@ services:
       retries: 10
 
   meowvoice:
-    build: .
+    build:
+      context: ..
+      dockerfile: MeowVoice/Dockerfile
     ports:
       - "8030:8030"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      MEOWVOICE_PROFILE: production
+      MEOWVOICE_ENVIRONMENT: ${MEOWVOICE_ENVIRONMENT:-dev}
+      MEOWVOICE_PROFILE: ${MEOWVOICE_PROFILE:-local_zero_docker}
       MEOWVOICE_REDIS_URL: redis://redis:6379/0
       MEOWVOICE_DATABASE_URL: postgresql://meowvoice:meowvoice_dev_change_me@postgres:5432/meowvoice
       MEOWVOICE_MEOWWIKI_URL: http://host.docker.internal:8020

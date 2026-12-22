@@ -130,6 +130,10 @@ class DeterministicEnv:
     rng: RngPort = field(default_factory=SystemRng)
 
     @classmethod
+    def production(cls) -> DeterministicEnv:
+        return cls()
+
+    @classmethod
     def deterministic(
         cls,
         *,

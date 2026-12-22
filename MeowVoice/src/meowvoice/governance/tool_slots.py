@@ -12,6 +12,7 @@ Guarantees:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -35,8 +36,8 @@ class DeliveryFloor:
 
     def __init__(self) -> None:
         self._foreground_busy: bool = False
-        self._pending_normal: deque[ToolDeliveryItem] = deque()
-        self._delivered: list[ToolDeliveryItem] = []
+        self._pending_normal: deque[ToolDeliveryItem] = deque(maxlen=512)
+        self._delivered: deque[ToolDeliveryItem] = deque(maxlen=512)
 
     def set_foreground_busy(self, busy: bool) -> list[ToolDeliveryItem]:
         """Update foreground busy state; when transitioning to idle, flush queued NORMAL items."""
@@ -161,9 +162,17 @@ class ConcurrentToolSlotPool:
                 )
             except TimeoutError:
                 self.emitted_fillers.append(filler_text)
+                if len(self.emitted_fillers) > 256:
+                    del self.emitted_fillers[:-256]
                 if on_filler is not None:
                     await on_filler(filler_text)
                 result = await task
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            raise
         finally:
             self.release(tool_call_id)
 

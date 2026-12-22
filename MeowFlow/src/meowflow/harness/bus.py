@@ -309,7 +309,11 @@ class CapabilityBus:
         """Single mandatory spine: EVERY tool / PTC / subagent / skill / GUI call MUST pass here."""
         # Wave A-05: Strict server-side argument validation BEFORE permission/HITL or execution
         schema = tool_req.spec.input_schema
-        enforce_schema = schema if (schema.get("properties") or schema.get("required")) else None
+        enforce_schema = (
+            schema
+            if (schema.get("properties") or schema.get("required") or "additionalProperties" in schema)
+            else None
+        )
         val = ToolArgumentValidator.validate(enforce_schema, tool_req.call.arguments)
         if not val.ok:
             return ToolResult(

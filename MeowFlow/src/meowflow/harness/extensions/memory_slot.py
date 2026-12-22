@@ -239,6 +239,24 @@ class DualTimelineMemoryStore:
                 saved = self.upsert(principal=principal, memory_id=mem_id, content=text)
                 if saved is not None:
                     saved.epoch_id = next_epoch
+                    # Persist updated epoch_id back to SQLite so restarts don't lose epoch assignment!
+                    self._store.put_record(
+                        StoredRecordRow(
+                            record_id=saved.memory_id,
+                            tenant_id=saved.tenant_id,
+                            owner_id=saved.user_id,
+                            kind=saved.kind,
+                            content=saved.content,
+                            content_hash=saved.content_hash,
+                            valid_at_iso=saved.valid_at_utc.isoformat(),
+                            invalid_at_iso=saved.invalid_at_utc.isoformat() if saved.invalid_at_utc else None,
+                            observed_at_iso=saved.observed_at_utc.isoformat(),
+                            human_locked=saved.human_locked,
+                            confidence=saved.confidence,
+                            epoch_id=next_epoch,
+                            metadata={},
+                        )
+                    )
                     committed += 1
             except ErrPreviouslyForgotten:
                 continue

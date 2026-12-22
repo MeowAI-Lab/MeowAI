@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.core.transcript import EventSourcedTranscriptStore
 from meowharness.domain.errors import (
+    ApprovalRequiredError,
+    BudgetExceededError,
     HookBlockedError,
     LoopDetectedError,
     MeowHarnessError,
@@ -158,15 +160,8 @@ class PureHarnessLoop:
         self.env = env or DeterministicEnv.deterministic(namespace="loop")
 
     def _new_run_budget(self) -> PerRunBudgetController:
-        """Create an isolated per-run budget controller (prevents cross-run/cross-tenant spend bleed)."""
-        return PerRunBudgetController(
-            pricing=self.budget.pricing,
-            limits=self.budget.limits,
-            clock=self.budget._clock,
-            max_steps=self.budget.max_steps,
-            max_total_tokens=self.budget.max_total_tokens,
-            max_wall_seconds=self.budget.max_wall_seconds,
-        )
+        """Create a per-run budget controller isolating per-run counters while sharing session/day/month/total spend."""
+        return self.budget.spawn_run_controller()
 
     def _new_run_doom_loop(self) -> DoomLoopDetector:
         """Create an isolated per-run doom-loop detector."""
@@ -226,8 +221,9 @@ class PureHarnessLoop:
             )
 
         # Wave A-05: Strict server-side JSON Schema argument validation BEFORE authz or execution
+        # NEVER skip validation when `properties` is empty (`additionalProperties: False` must hold!).
         schema = tool.spec.input_schema
-        enforce_schema = schema if (schema.get("properties") or schema.get("required")) else None
+        enforce_schema = schema if schema else None
         val = ToolArgumentValidator.validate(enforce_schema, call.arguments)
         if not val.ok:
             invalid_tr = ToolResult(
@@ -244,7 +240,28 @@ class PureHarnessLoop:
             )
             return invalid_tr
 
-        validated_args = val.arguments
+        validated_args = dict(val.arguments)
+        # Run PRE_TOOL_USE hooks BEFORE policy receipt consumption so blocked hooks never burn Ed25519 receipts
+        pre_outcomes = await self.hooks.dispatch(
+            HookEvent.PRE_TOOL_USE,
+            {"tool_name": tool.spec.name, "arguments": validated_args, "surface": surface},
+        )
+        for oc in pre_outcomes:
+            if oc.updated_input is not None:
+                reval = ToolArgumentValidator.validate(enforce_schema, oc.updated_input)
+                if not reval.ok:
+                    raise PolicyDeniedError(
+                        reval.hint or "Hook updated_input violated tool schema.",
+                        rule_id="HOOK_UPDATED_INPUT_INVALID",
+                    )
+                validated_args = dict(reval.arguments)
+            if oc.defer:
+                raise ApprovalRequiredError(
+                    f"Tool '{tool.spec.name}' deferred for human approval by PRE_TOOL_USE hook.",
+                    ticket_id=f"defer_{call.call_id}",
+                    action_digest=f"{tool.spec.name}:{call.call_id}",
+                )
+
         fides_guard.assert_tool_safe(tool_name=tool.spec.name, arguments=validated_args)
         await self.policy.authorize_tool(
             spec=tool.spec,
@@ -253,17 +270,26 @@ class PureHarnessLoop:
             mode=self.plan_mode.mode,
             receipts=receipts,
         )
-        await self.hooks.dispatch(
-            HookEvent.PRE_TOOL_USE,
-            {"tool_name": tool.spec.name, "arguments": validated_args, "surface": surface},
-        )
         try:
-            env = await tool.execute(
-                arguments=validated_args,
-                principal=principal,
-                idempotency_key=idempotency_key,
+            env = await asyncio.wait_for(
+                tool.execute(
+                    arguments=validated_args,
+                    principal=principal,
+                    idempotency_key=idempotency_key,
+                ),
+                timeout=tool.spec.timeout_seconds,
             )
             tr = ToolResult(call_id=call.call_id, tool_name=tool.spec.name, envelope=env, is_error=not env.ok)
+        except TimeoutError:
+            tr = ToolResult(
+                call_id=call.call_id,
+                tool_name=tool.spec.name,
+                envelope=ToolResultEnvelope.failure(
+                    error_code="TOOL_TIMEOUT",
+                    hint=f"Tool '{tool.spec.name}' timed out after {tool.spec.timeout_seconds}s.",
+                ),
+                is_error=True,
+            )
         except Exception as exc:  # noqa: BLE001
             tr = ToolResult(
                 call_id=call.call_id,
@@ -311,7 +337,9 @@ class PureHarnessLoop:
                 run_fides=run_fides,
                 run_doom_loop=run_doom_loop,
             )
-        except (PolicyDeniedError, HookBlockedError, LoopDetectedError, MeowHarnessError) as exc:
+        except (ApprovalRequiredError, LoopDetectedError, BudgetExceededError):
+            raise
+        except (PolicyDeniedError, HookBlockedError, MeowHarnessError) as exc:
             err_code = getattr(exc, "error_code", type(exc).__name__.upper())
             return ToolResult(
                 call_id=call.call_id,
@@ -331,23 +359,32 @@ class PureHarnessLoop:
         *,
         run_fides: FidesGuard,
         run_doom_loop: DoomLoopDetector,
-    ) -> None:
+        receipts_by_tool: dict[str, tuple[SignedReceipt, SignedReceipt]] | None = None,
+    ) -> bool:
         if not read_batch:
-            return
+            return False
+        batch_snapshot = list(read_batch)
+        read_batch.clear()
         batch_out = await asyncio.gather(
             *[
                 self._execute_tool_paired(
                     tc,
                     t_obj,
                     principal,
+                    idempotency_key=tc.arguments.get("idempotency_key"),
+                    receipts=receipts_by_tool.get(tc.name) if receipts_by_tool else None,
                     run_fides=run_fides,
                     run_doom_loop=run_doom_loop,
                 )
-                for tc, t_obj in read_batch
+                for tc, t_obj in batch_snapshot
             ]
         )
-        tool_results.extend(batch_out)
-        read_batch.clear()
+        mutated = False
+        for (_, t_obj), tr in zip(batch_snapshot, batch_out, strict=True):
+            if t_obj.spec.mutates_workspace and tr.envelope.ok:
+                mutated = True
+            tool_results.append(tr)
+        return mutated
 
     async def arun(
         self,
@@ -361,15 +398,21 @@ class PureHarnessLoop:
         control: LiveTurnControl | None = None,
         verifier_context: dict[str, Any] | None = None,
         receipts_by_tool: dict[str, tuple[SignedReceipt, SignedReceipt]] | None = None,
+        prior_messages: Sequence[Message] | None = None,
     ) -> HarnessRunResult:
         ctrl = control or LiveTurnControl()
         run_id = self.env.id_gen.next_id("run")
         run_budget = self._new_run_budget()
         run_doom_loop = self._new_run_doom_loop()
         run_fides = self._new_run_fides()
+        self.hooks.reset_for_run()
+        self.compaction.reset_run_state()
+        reset_ver = getattr(self.verifier, "reset_for_run", None)
+        if callable(reset_ver):
+            reset_ver()
         events: list[RunEvent] = []
         workspace_mutated = False
-        total_usage = UsageMetrics()
+        total_usage = UsageMetrics(iterations=0)
         last_verifier_status: VerifierStatus | None = None
 
         def _emit(kind: str, payload: dict[str, Any]) -> None:
@@ -394,12 +437,18 @@ class PureHarnessLoop:
                 content=self.system_preset.static_instructions,
                 pinned=True,
             ),
+        ]
+        if prior_messages:
+            for pm in prior_messages:
+                if pm.role != "system":
+                    messages.append(pm.model_copy(deep=True))
+        messages.append(
             Message(
                 message_id=self.env.id_gen.next_id("usr"),
                 role="user",
                 content=safe_user,
-            ),
-        ]
+            )
+        )
         if self.transcript is not None:
             for m in messages:
                 await asyncio.to_thread(
@@ -484,6 +533,25 @@ class PureHarnessLoop:
                     metadata={"provider_options": m_opts},
                 )
 
+            extra_reservations: list[Any] = []
+
+            async def _on_retry_reserve(
+                retry_model: str,
+                retry_max: int,
+                *,
+                _est_in: int = est_in,
+                _win_keys: dict[str, str] = win_keys,
+                _extra: list[Any] = extra_reservations,
+            ) -> None:
+                extra_res = await run_budget.reserve(
+                    reservation_id=self.env.id_gen.next_id("res"),
+                    model=retry_model,
+                    estimated_input_tokens=_est_in,
+                    max_output_tokens=retry_max,
+                    window_keys=_win_keys,
+                )
+                _extra.append(extra_res)
+
             try:
                 async with per_anext_span(span_id):
                     response = await self.resilience.execute_with_recovery(
@@ -492,9 +560,12 @@ class PureHarnessLoop:
                         provider_options=cache_hints,
                         max_tokens=max_tokens,
                         call_fn=_raw_call,
+                        on_retry_reserve=_on_retry_reserve,
                     )
             except Exception as exc:
                 await run_budget.block_fail_closed(res, f"Model call failed: {exc}")
+                for extra_r in extra_reservations:
+                    await run_budget.block_fail_closed(extra_r, f"Retry model call failed: {exc}")
                 self.otel.record(
                     GenAISpan(
                         trace_id=trace_id,
@@ -506,7 +577,10 @@ class PureHarnessLoop:
                 )
                 raise
 
-            actual_usd = await run_budget.settle(res, response.usage)
+            actual_usd = await run_budget.settle(res, response.usage, actual_model=response.model)
+            for extra_r in extra_reservations:
+                # Release incremental retry holds cleanly (usage already accumulated in response.usage)
+                await run_budget.settle(extra_r, UsageMetrics(iterations=0))
             self.compaction.calibrate_after_response(est_in, response.usage)
             response = run_fides.guard_model_output(response)
             if self.evidence_registry is not None and response.message.content:
@@ -561,58 +635,140 @@ class PureHarnessLoop:
                 tool_results: list[ToolResult] = []
                 read_batch: list[tuple[ToolCall, ToolProtocol]] = []
 
-                for tc in response.message.tool_calls:
-                    tool_obj = self.tool_map.get(tc.name)
-                    if tool_obj is None:
-                        await self._flush_read_batch(
-                            read_batch,
-                            tool_results,
-                            principal,
-                            run_fides=run_fides,
-                            run_doom_loop=run_doom_loop,
-                        )
-                        tool_results.append(
-                            ToolResult(
-                                call_id=tc.call_id,
-                                tool_name=tc.name,
-                                envelope=ToolResultEnvelope.failure(
-                                    error_code="UNKNOWN_TOOL",
-                                    hint=f"Tool '{tc.name}' not found. Available: {sorted(self.tool_map.keys())}",
-                                ),
-                                is_error=True,
+                async def _append_orphan_results(
+                    reason_code: str,
+                    reason_hint: str,
+                    *,
+                    _tool_results: list[ToolResult] = tool_results,
+                    _response: ModelResponse = response,
+                ) -> None:
+                    done_ids = {tr.call_id for tr in _tool_results}
+                    for tc_rem in _response.message.tool_calls:
+                        if tc_rem.call_id not in done_ids:
+                            _tool_results.append(
+                                ToolResult(
+                                    call_id=tc_rem.call_id,
+                                    tool_name=tc_rem.name,
+                                    envelope=ToolResultEnvelope.failure(
+                                        error_code=reason_code,
+                                        hint=reason_hint,
+                                    ),
+                                    is_error=True,
+                                )
                             )
+                    for tr_item in _tool_results:
+                        t_m = Message(
+                            message_id=self.env.id_gen.next_id("tr"),
+                            role="tool",
+                            content=tr_item.envelope.model_dump_json(),
+                            tool_result=tr_item,
+                            taint=tr_item.taint,
                         )
-                        continue
-                    if parallel_reads and tool_obj.spec.permission_tier == PermissionTier.L0_READ:
-                        read_batch.append((tc, tool_obj))
-                    else:
-                        await self._flush_read_batch(
-                            read_batch,
-                            tool_results,
-                            principal,
-                            run_fides=run_fides,
-                            run_doom_loop=run_doom_loop,
-                        )
-                        pair = receipts_by_tool.get(tc.name) if receipts_by_tool else None
-                        tr = await self._execute_tool_paired(
-                            tc,
-                            tool_obj,
-                            principal,
-                            idempotency_key=tc.arguments.get("idempotency_key"),
-                            receipts=pair,
-                            run_fides=run_fides,
-                            run_doom_loop=run_doom_loop,
-                        )
-                        if tool_obj.spec.mutates_workspace and tr.envelope.ok:
-                            workspace_mutated = True
-                        tool_results.append(tr)
-                await self._flush_read_batch(
-                    read_batch,
-                    tool_results,
-                    principal,
-                    run_fides=run_fides,
-                    run_doom_loop=run_doom_loop,
-                )
+                        messages.append(t_m)
+                        if self.transcript is not None:
+                            await asyncio.to_thread(
+                                self.transcript.append,
+                                session_id=session_id,
+                                tenant_id=principal.tenant_id,
+                                message=t_m,
+                            )
+
+                try:
+                    for tc in response.message.tool_calls:
+                        tool_obj = self.tool_map.get(tc.name)
+                        if tool_obj is None:
+                            if await self._flush_read_batch(
+                                read_batch,
+                                tool_results,
+                                principal,
+                                run_fides=run_fides,
+                                run_doom_loop=run_doom_loop,
+                                receipts_by_tool=receipts_by_tool,
+                            ):
+                                workspace_mutated = True
+                            tool_results.append(
+                                ToolResult(
+                                    call_id=tc.call_id,
+                                    tool_name=tc.name,
+                                    envelope=ToolResultEnvelope.failure(
+                                        error_code="UNKNOWN_TOOL",
+                                        hint=f"Tool '{tc.name}' not found. Available: {sorted(self.tool_map.keys())}",
+                                    ),
+                                    is_error=True,
+                                )
+                            )
+                            continue
+                        if parallel_reads and tool_obj.spec.permission_tier == PermissionTier.L0_READ:
+                            read_batch.append((tc, tool_obj))
+                        else:
+                            if await self._flush_read_batch(
+                                read_batch,
+                                tool_results,
+                                principal,
+                                run_fides=run_fides,
+                                run_doom_loop=run_doom_loop,
+                                receipts_by_tool=receipts_by_tool,
+                            ):
+                                workspace_mutated = True
+                            pair = receipts_by_tool.get(tc.name) if receipts_by_tool else None
+                            tr = await self._execute_tool_paired(
+                                tc,
+                                tool_obj,
+                                principal,
+                                idempotency_key=tc.arguments.get("idempotency_key"),
+                                receipts=pair,
+                                run_fides=run_fides,
+                                run_doom_loop=run_doom_loop,
+                            )
+                            if tool_obj.spec.mutates_workspace and tr.envelope.ok:
+                                workspace_mutated = True
+                            tool_results.append(tr)
+                    if await self._flush_read_batch(
+                        read_batch,
+                        tool_results,
+                        principal,
+                        run_fides=run_fides,
+                        run_doom_loop=run_doom_loop,
+                        receipts_by_tool=receipts_by_tool,
+                    ):
+                        workspace_mutated = True
+                except ApprovalRequiredError as exc:
+                    _emit(
+                        "approval_required",
+                        {
+                            "ticket_id": exc.ticket_id,
+                            "action_digest": exc.action_digest,
+                            "reason": str(exc),
+                        },
+                    )
+                    await _append_orphan_results("APPROVAL_REQUIRED", str(exc))
+                    return HarnessRunResult(
+                        run_id=run_id, session_id=session_id, stop_reason=StopReason.REQUIRES_ACTION,
+                        steps_used=steps_used, workspace_mutated=workspace_mutated,
+                        final_answer=str(exc), messages=messages, total_usage=total_usage,
+                        exact_usd_spent=str(run_budget.settled_usd), events=events,
+                    )
+                except LoopDetectedError as exc:
+                    _emit("loop_detected", {"reason": str(exc)})
+                    await _append_orphan_results("LOOP_DETECTED", str(exc))
+                    return HarnessRunResult(
+                        run_id=run_id, session_id=session_id, stop_reason=StopReason.LOOP_DETECTED,
+                        steps_used=steps_used, workspace_mutated=workspace_mutated,
+                        final_answer=str(exc), messages=messages, total_usage=total_usage,
+                        exact_usd_spent=str(run_budget.settled_usd), events=events,
+                    )
+                except BudgetExceededError as exc:
+                    _emit("budget_exceeded", {"reason": str(exc)})
+                    await _append_orphan_results("BUDGET_EXCEEDED", str(exc))
+                    return HarnessRunResult(
+                        run_id=run_id, session_id=session_id, stop_reason=StopReason.BUDGET_EXCEEDED,
+                        steps_used=steps_used, workspace_mutated=workspace_mutated,
+                        final_answer=str(exc), messages=messages, total_usage=total_usage,
+                        exact_usd_spent=str(run_budget.settled_usd), events=events,
+                    )
+                except BaseException:
+                    await _append_orphan_results("TURN_INTERRUPTED", "Tool execution interrupted before completion.")
+                    raise
 
                 for tr in tool_results:
                     _emit("tool_executed", {"tool": tr.tool_name, "ok": tr.envelope.ok, "call_id": tr.call_id})

@@ -37,9 +37,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
-      - name: Audit Python dependencies (pip-audit on MeowCore)
-        working-directory: MeowCore
-        run: uv run --with pip-audit pip-audit --strict
+      - name: Audit Python dependencies (pip-audit across all 8 Python repos)
+        run: |
+          for repo in MeowCore MeowRAG MeowWiki MeowFlow MeowHarness MeowGate MeowVoice MeowHub; do
+            echo "=== pip-audit: ${repo} ==="
+            (cd "${repo}" && uv run --with pip-audit pip-audit --strict)
+          done
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -59,7 +62,7 @@ jobs:
           python-version: "3.11"
       - name: Sync MeowCore
         working-directory: MeowCore
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
       - name: Run GoldenEvalRunner + Four Verifier Probes CI Gate
         run: uv run --project MeowCore python scripts/run_eval_gate.py
 
@@ -95,7 +98,7 @@ jobs:
           python-version: "3.11"
       - name: Install optional extras
         working-directory: ${{ matrix.repo }}
-        run: uv sync ${{ matrix.extras }}
+        run: uv sync --frozen ${{ matrix.extras }}
       - name: Probe optional plugin paths (mypy + pytest)
         working-directory: ${{ matrix.repo }}
         run: |
@@ -132,7 +135,7 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         working-directory: ${{ matrix.repo }}
-        run: uv sync ${{ matrix.extras }}
+        run: uv sync --frozen ${{ matrix.extras }}
       - name: Lint (ruff)
         working-directory: ${{ matrix.repo }}
         run: uv run ruff check src tests
@@ -153,9 +156,9 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: MeowConsole/package-lock.json
-      - name: Install dependencies
+      - name: Install dependencies (strict lockfile)
         working-directory: MeowConsole
-        run: npm ci || npm install
+        run: npm ci
       - name: Run full MeowConsole CI (tsc + eslint + vitest + golden parity + next build)
         working-directory: MeowConsole
         run: npm run ci

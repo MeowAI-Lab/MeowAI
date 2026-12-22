@@ -239,7 +239,7 @@ async def test_surfaces_rest_sse_acp_oauth_dns_rebinding_fastmcp_and_headless_cl
         assert (await c.post("/v1/runs", headers=eng_h, json={"prompt": "blocked"})).status_code == 403
         await c.post("/v1/admin/kill-switch", headers=adm_h, json={"level": "normal"})
 
-    async with FastMCPClient(build_mcp_server(svc)) as mc:
+    async with FastMCPClient(build_mcp_server(svc, stdio_mode=True)) as mc:
         out = await mc.call_tool("harness_list_sessions", {})
         assert len(json.loads(out.content[0].text)) >= 2  # type: ignore[union-attr]
 
@@ -442,7 +442,7 @@ async def test_e2e_plan_mode_verifier_self_heal_eval_flywheel_and_deploy_bundle(
     # 3. Production delivery bundle invariants
     assert "USER 10001:10001" in (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "proxy_buffering off;" in (REPO_ROOT / "deploy" / "nginx.conf").read_text(encoding="utf-8")
-    assert "meowharness_inflight_sessions" in (REPO_ROOT / "deploy" / "k8s.yaml").read_text(encoding="utf-8")
+    assert "containerPort: 8090" in (REPO_ROOT / "deploy" / "k8s.yaml").read_text(encoding="utf-8")
     ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert 'RUN_LIVE_API_CALLS: "false"' in ci and "offline-verify:" in ci and "publish-release:" in ci
     assert (REPO_ROOT / "evals" / "promptfooconfig.yaml").exists()

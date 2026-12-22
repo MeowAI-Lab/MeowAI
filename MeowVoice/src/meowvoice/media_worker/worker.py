@@ -63,6 +63,9 @@ class IsolatedMediaWorker:
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="meowvoice-dsp")
         self._recycled_count = 0
+        self._closed = False
+        self._rss_threshold_mb = float(rss_restart_mb)
+        self._task_timeout_seconds = 15.0
 
     async def transcode(
         self,
@@ -73,6 +76,8 @@ class IsolatedMediaWorker:
         """Transcode audio off the asyncio event loop under strict packet + byte backpressure."""
         payload_len = len(data)
         async with self._lock:
+            if self._closed:
+                raise RuntimeError("IsolatedMediaWorker is closed")
             if (
                 self._inflight_packets >= self.max_inflight_packets
                 or (self._inflight_bytes + payload_len) > self.max_inflight_bytes
@@ -84,15 +89,19 @@ class IsolatedMediaWorker:
                 )
             self._inflight_packets += 1
             self._inflight_bytes += payload_len
+            executor = self._executor
 
         loop = asyncio.get_running_loop()
         try:
-            out_bytes, rms = await loop.run_in_executor(
-                self._executor,
-                self._sync_transcode_and_rms,
-                data,
-                src_fmt,
-                dst_fmt,
+            out_bytes, rms = await asyncio.wait_for(
+                loop.run_in_executor(
+                    executor,
+                    self._sync_transcode_and_rms,
+                    data,
+                    src_fmt,
+                    dst_fmt,
+                ),
+                timeout=self._task_timeout_seconds,
             )
             rss_mb = _current_rss_mb()
             return TranscodeResult(
@@ -100,7 +109,7 @@ class IsolatedMediaWorker:
                 rms_level=rms,
                 dst_format=dst_fmt,
                 worker_rss_mb=rss_mb,
-                recycling_recommended=rss_mb > float(self.rss_restart_mb),
+                recycling_recommended=rss_mb > self._rss_threshold_mb,
             )
         finally:
             async with self._lock:
@@ -127,15 +136,19 @@ class IsolatedMediaWorker:
 
     def recycle_if_idle(self) -> bool:
         """Gracefully recycle worker executor during turn idle gap when RSS exceeds budget."""
-        if self._inflight_packets > 0:
+        if self._closed or self._inflight_packets > 0:
             return False
         old = self._executor
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="meowvoice-dsp")
         old.shutdown(wait=False)
         self._recycled_count += 1
+        # ru_maxrss is a process lifetime high-water mark; raise threshold above current peak
+        # to avoid infinite recycle thrashing on subsequent frames.
+        self._rss_threshold_mb = max(self._rss_threshold_mb, _current_rss_mb() + 64.0)
         return True
 
     def close(self) -> None:
+        self._closed = True
         self._executor.shutdown(wait=False)
 
     @property

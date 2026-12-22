@@ -9,6 +9,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -30,7 +31,7 @@ _PROTECTED_GLOBS: tuple[str, ...] = (
 
 
 def is_protected_path(path_text: str) -> bool:
-    normalized = path_text.strip().strip("\"'").replace("\\", "/")
+    normalized = path_text.strip().strip("\"'").replace("\\", "/").lower()
     basename = Path(normalized).name
     for glob in _PROTECTED_GLOBS:
         if fnmatch(normalized, glob) or fnmatch(basename, glob) or "/.git/" in f"/{normalized}/":
@@ -120,7 +121,25 @@ class LocalWorkspaceFS:
         if is_protected_path(rel_path):
             raise PolicyDeniedError(f"Protected path '{rel_path}' blocked.", rule_id="PROTECTED_PATH")
         cand = Path(rel_path)
-        if not cand.is_absolute():
+        if cand.is_absolute():
+            # Also check symlinks on every component relative to workspace root for absolute paths
+            try:
+                rel_cand = cand.relative_to(self._root)
+            except ValueError:
+                rel_cand = None
+            if rel_cand is not None:
+                walk = self._root
+                for part in rel_cand.parts:
+                    if part in ("", "."):
+                        continue
+                    if part == "..":
+                        raise PolicyDeniedError("Parent '..' traversal blocked.", rule_id="PATH_ESCAPE_DENY")
+                    walk = walk / part
+                    if walk.is_symlink():
+                        raise PolicyDeniedError(
+                            f"Symlink component blocked in '{rel_path}'.", rule_id="SYMLINK_DENY"
+                        )
+        else:
             walk = self._root
             for part in cand.parts:
                 if part in ("", "."):
@@ -133,6 +152,8 @@ class LocalWorkspaceFS:
                         f"Symlink component blocked in '{rel_path}'.", rule_id="SYMLINK_DENY"
                     )
         resolved = assert_path_contained(self._root, cand)
+        if resolved.is_symlink():
+            raise PolicyDeniedError(f"Symlink target blocked in '{rel_path}'.", rule_id="SYMLINK_DENY")
         rel = resolved.relative_to(self._root).as_posix()
         if is_protected_path(rel):
             raise PolicyDeniedError(f"Protected path '{rel}' blocked.", rule_id="PROTECTED_PATH")
@@ -190,9 +211,15 @@ class LocalWorkspaceFS:
                 rel, current_mtime_ms=cur_mtime, expected_mtime_ms=expected_mtime_ms
             )
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, target)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
         new_mtime = int(target.stat().st_mtime_ns // 1_000_000)
         self.read_tracker.mark_read(rel, new_mtime)
         return {"path": rel, "sha256": sha256_hex(content), "mtime_ms": new_mtime}
@@ -267,7 +294,13 @@ class LocalWorkspaceFS:
         return await asyncio.to_thread(self._glob_sync, pattern)
 
     def _grep_sync(self, pattern: str, path: str, max_hits: int = 50) -> list[dict[str, Any]]:
-        if len(pattern) > 200 or re.search(r"\([^)]*[+*][^)]*\)[+*]", pattern):
+        if (
+            len(pattern) > 200
+            or re.search(r"\([^)]*[+*{][^)]*\)[+*{]", pattern)
+            or re.search(r"\([^)]*\|[^)]*\)[+*{]", pattern)
+            or pattern.count(".*") > 2
+            or pattern.count(".+") > 2
+        ):
             raise PolicyDeniedError("Potential ReDoS regex blocked by safe grep.", rule_id="REDOS_DENY")
         compiled = re.compile(pattern)
         base = self._root if path in ("", ".") else self._safe_resolve_sync(path)[0]
@@ -278,6 +311,11 @@ class LocalWorkspaceFS:
                 continue
             rel = f.relative_to(self._root).as_posix()
             if is_protected_path(rel):
+                continue
+            try:
+                if f.stat().st_size > self._max_read_bytes:
+                    continue
+            except OSError:
                 continue
             for idx, ln in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
                 if compiled.search(ln):
@@ -401,16 +439,38 @@ class WorkspaceCheckpointer:
         self._snapshots: dict[str, dict[str, bytes]] = {}
         self._git_trees: dict[str, str] = {}
 
+    @staticmethod
+    def _validate_checkpoint_id(checkpoint_id: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", checkpoint_id) or ".." in checkpoint_id:
+            raise PolicyDeniedError(f"Invalid checkpoint_id '{checkpoint_id}'.", rule_id="INVALID_CHECKPOINT_ID")
+        return checkpoint_id
+
     def _capture_sync(self, checkpoint_id: str) -> str:
+        cid = self._validate_checkpoint_id(checkpoint_id)
         if (self._root / ".git").exists():
-            idx_file = self._root / ".git" / f"mh_idx_{checkpoint_id}"
+            idx_file = self._root / ".git" / f"mh_idx_{cid}"
             env = {**os.environ, "GIT_INDEX_FILE": str(idx_file)}
             try:
-                subprocess.run(["git", "add", "-A"], cwd=str(self._root), env=env, check=True, capture_output=True)
+                # Stage non-protected workspace files only (never stage .env or *.pem secrets!)
+                non_protected = [
+                    p.relative_to(self._root).as_posix()
+                    for p in sorted(self._root.rglob("*"))
+                    if not p.is_symlink()
+                    and p.is_file()
+                    and not is_protected_path(p.relative_to(self._root).as_posix())
+                ]
+                if non_protected:
+                    subprocess.run(
+                        ["git", "add", "--", *non_protected],
+                        cwd=str(self._root),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                    )
                 tree = subprocess.run(
                     ["git", "write-tree"], cwd=str(self._root), env=env, check=True, capture_output=True, text=True
                 ).stdout.strip()
-                self._git_trees[checkpoint_id] = tree
+                self._git_trees[cid] = tree
                 return tree
             finally:
                 if idx_file.exists():
@@ -424,24 +484,42 @@ class WorkspaceCheckpointer:
             if is_protected_path(rel):
                 continue
             files[rel] = p.read_bytes()
-        self._snapshots[checkpoint_id] = files
+        self._snapshots[cid] = files
         return sha256_hex({k: sha256_hex(v) for k, v in files.items()})
 
     async def capture(self, checkpoint_id: str) -> str:
         return await asyncio.to_thread(self._capture_sync, checkpoint_id)
 
     def _restore_sync(self, checkpoint_id: str) -> None:
-        if checkpoint_id in self._git_trees and (self._root / ".git").exists():
+        cid = self._validate_checkpoint_id(checkpoint_id)
+        if cid in self._git_trees and (self._root / ".git").exists():
+            tree_id = self._git_trees[cid]
+            tracked = set(
+                subprocess.run(
+                    ["git", "ls-tree", "-r", "--name-only", tree_id],
+                    cwd=str(self._root),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines()
+            )
             subprocess.run(
-                ["git", "read-tree", "--reset", "-u", self._git_trees[checkpoint_id]],
+                ["git", "read-tree", "--reset", "-u", tree_id],
                 cwd=str(self._root),
                 check=True,
                 capture_output=True,
             )
+            # Remove untracked non-protected files created after checkpoint
+            for p in list(self._root.rglob("*")):
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel = p.relative_to(self._root).as_posix()
+                if not is_protected_path(rel) and rel not in tracked:
+                    p.unlink()
             return
-        if checkpoint_id not in self._snapshots:
-            raise KeyError(f"Unknown checkpoint '{checkpoint_id}'")
-        target = copy.deepcopy(self._snapshots[checkpoint_id])
+        if cid not in self._snapshots:
+            raise KeyError(f"Unknown checkpoint '{cid}'")
+        target = copy.deepcopy(self._snapshots[cid])
         for p in list(self._root.rglob("*")):
             if p.is_symlink() or not p.is_file():
                 continue

@@ -112,12 +112,18 @@ class OpenAIRealtimeWebSocketBridge:
         """Emit immediate server-side `response.cancel` on user barge-in."""
         await self._require_ws().send(json.dumps({"type": "response.cancel"}))
 
-    async def truncate_item(self, *, item_id: str, audio_end_ms: int) -> None:
+    async def truncate_item(
+        self,
+        *,
+        item_id: str,
+        audio_end_ms: int,
+        content_index: int = 0,
+    ) -> None:
         """Align server conversation history to actual client heard milliseconds."""
         payload = {
             "type": "conversation.item.truncate",
             "item_id": item_id,
-            "content_index": 0,
+            "content_index": max(0, content_index),
             "audio_end_ms": max(0, audio_end_ms),
         }
         await self._require_ws().send(json.dumps(payload))
@@ -389,11 +395,16 @@ class AiortcWebRtcPeerBridge:
         if len(offer_sdp.encode("utf-8")) > MAX_SDP_BYTES:
             raise WebRtcSignalingError("SDP offer exceeds 1 MiB cap")
         aiortc = self._import_aiortc()
+        await self.close_call(call_id)
         pc = aiortc.RTCPeerConnection()
+        try:
+            await pc.setRemoteDescription(aiortc.RTCSessionDescription(sdp=offer_sdp, type=offer_type))
+            answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+        except Exception:
+            await pc.close()
+            raise
         self._peers[call_id] = pc
-        await pc.setRemoteDescription(aiortc.RTCSessionDescription(sdp=offer_sdp, type=offer_type))
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
         return {"call_id": call_id, "type": str(pc.localDescription.type), "sdp": str(pc.localDescription.sdp)}
 
     async def close_call(self, call_id: str) -> None:

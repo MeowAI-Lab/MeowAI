@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
@@ -96,7 +97,7 @@ class GenAITelemetryRecorder:
         self._high_cost = Fraction(high_cost_threshold_usd)
         self._high_latency_ms = high_latency_ms
         self._normal_sample_rate = normal_sample_rate
-        self._spans: list[GenAISpanRecord] = []
+        self._spans: deque[GenAISpanRecord] = deque(maxlen=10_000)
         self._total_billed_usd: Fraction = Fraction(0)
         self._completed_tasks: int = 0
 

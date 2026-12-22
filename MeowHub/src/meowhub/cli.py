@@ -8,7 +8,7 @@ import json
 import sys
 
 from meowhub import __version__
-from meowhub.config import HubSettings
+from meowhub.config import HubSettings, ProxySettings
 from meowhub.evaluation import CrossHarnessBenchmarkRunner
 from meowhub.models import HarnessKind, SandboxBackendKind
 
@@ -35,6 +35,24 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("mcp", help="Run FastMCP 2.x platform control plane over stdio")
 
     args = parser.parse_args(argv)
+
+    # Dispatch `serve-proxy` BEFORE instantiating control-plane HubSettings() so :8041
+    # never requires control-plane admin/SCIM/vault secrets in production!
+    if args.command == "serve-proxy":
+        import uvicorn
+        from meowcore.http_ops import configure_runtime_logging
+
+        from meowhub.proxy import create_egress_proxy_app
+
+        proxy_settings = ProxySettings()
+        configure_runtime_logging("MeowHubProxy", stream=sys.stderr)
+        uvicorn.run(
+            create_egress_proxy_app(settings=proxy_settings),
+            host=args.host or proxy_settings.egress_proxy_host,
+            port=args.port or proxy_settings.egress_proxy_port,
+        )
+        return 0
+
     settings = HubSettings()
 
     if args.command == "info":
@@ -73,27 +91,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command == "serve-proxy":
-        import uvicorn
-        from meowcore.http_ops import configure_runtime_logging
-
-        from meowhub.proxy import create_egress_proxy_app
-
-        configure_runtime_logging("MeowHubProxy", stream=sys.stderr)
-        uvicorn.run(
-            create_egress_proxy_app(),
-            host=args.host or settings.egress_proxy_host,
-            port=args.port or settings.egress_proxy_port,
-        )
-        return 0
-
     if args.command == "mcp":
         from meowcore.http_ops import configure_runtime_logging
 
         from meowhub.api import build_mcp_server
 
         configure_runtime_logging("MeowHub", stream=sys.stderr, force=True)
-        build_mcp_server().run()
+        build_mcp_server(stdio_mode=True).run()
         return 0
 
     return 1

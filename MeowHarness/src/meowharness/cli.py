@@ -69,24 +69,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
 
+        from meowharness.config import HarnessSettings
         from meowharness.surfaces import create_app
 
+        settings = HarnessSettings()
         configure_runtime_logging("MeowHarness", level=logging.INFO, stream=sys.stderr)
-        host = str(args.opt_host or args.pos_host or "127.0.0.1")
-        port = int(args.opt_port if args.opt_port is not None else (args.pos_port if args.pos_port is not None else 8090))
-        db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
-        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
-        uvicorn.run(create_app(MeowHarnessService(sqlite_path=db_path)), host=host, port=port)
+        host = str(args.opt_host or args.pos_host or settings.host or "127.0.0.1")
+        port = int(args.opt_port if args.opt_port is not None else (args.pos_port if args.pos_port is not None else settings.port))
+        db_path = args.sqlite_path or settings.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
+        # MeowHarness persists solely to SQLite; never allow DATABASE_URL to bypass multi-worker SQLite guard
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        uvicorn.run(create_app(MeowHarnessService(sqlite_path=db_path, settings=settings), settings=settings), host=host, port=port)
         return 0
 
     if args.command == "mcp-stdio":
+        from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
 
-        configure_runtime_logging("MeowHarness", level=logging.INFO, stream=sys.stderr, force=True)
+        from meowharness.config import HarnessSettings
         from meowharness.surfaces import build_mcp_server
 
-        db_path = args.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
-        build_mcp_server(MeowHarnessService(sqlite_path=db_path)).run(transport="stdio")
+        settings = HarnessSettings()
+        configure_runtime_logging("MeowHarness", level=logging.INFO, stream=sys.stderr, force=True)
+        db_path = args.sqlite_path or settings.sqlite_path or os.environ.get("MEOWHARNESS_SQLITE_PATH") or ".meowharness_state.db"
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        build_mcp_server(MeowHarnessService(sqlite_path=db_path, settings=settings), stdio_mode=True).run(transport="stdio")
         return 0
 
     return 1

@@ -46,11 +46,11 @@ class IngestionJob:
 class TenantIsolatedTaskQueue:
     """Fair round-robin per-tenant ingestion queue with Lease fencing tokens & DLQ."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_dlq: int = 500) -> None:
         self._tenant_queues: dict[str, deque[IngestionJob]] = {}
         self._tenant_ring: deque[str] = deque()
         self._inflight: dict[str, IngestionJob] = {}
-        self._dlq: list[IngestionJob] = []
+        self._dlq: deque[IngestionJob] = deque(maxlen=max(10, int(max_dlq)))
         self._fencing_counter = 0
 
     @property
@@ -114,12 +114,13 @@ class TenantIsolatedTaskQueue:
         self._inflight.pop(job_id, None)
 
     def nack(self, job_id: str, error: str) -> str:
-        """Re-queue with retry budget or route to Dead Letter Queue (DLQ)."""
+        """Re-queue with retry budget or route to bounded Dead Letter Queue (DLQ) without retaining raw_bytes."""
         job = self._inflight.pop(job_id, None)
         if job is None:
             return "missing"
         job.last_error = error
         if job.attempts >= job.max_attempts:
+            job.raw_bytes = b""
             self._dlq.append(job)
             return "dlq"
         self.enqueue(job)
@@ -144,8 +145,9 @@ class IngestionWorker:
         self._embedding = embedding
         self._doc_store = doc_store
         self._vector_index = vector_index
-        # Track highest applied fencing token per (tenant_id, doc_id) to block stale split-brain writes
-        self._applied_fencing: dict[tuple[str, str], int] = {}
+        # Track highest applied fencing token per (tenant_id, doc_id) to block stale split-brain writes (bounded LRU)
+        self._applied_fencing: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._max_applied_fencing = 50_000
         # B-03: Bounded LRU chunk-level embedding cache keyed by (tenant_id, model_id, sha256(index_text))
         self._max_cached_chunk_embeddings = max(128, int(max_cached_chunk_embeddings))
         self._chunk_embedding_cache: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
@@ -280,6 +282,9 @@ class IngestionWorker:
             await self._doc_store.upsert_document(doc, embedded_chunks)
             await self._vector_index.upsert_chunks(embedded_chunks)
             self._applied_fencing[doc_key] = job.fencing_token
+            self._applied_fencing.move_to_end(doc_key)
+            while len(self._applied_fencing) > self._max_applied_fencing:
+                self._applied_fencing.popitem(last=False)
             self._queue.ack(job.job_id)
             return {
                 "job_id": job.job_id,

@@ -88,13 +88,31 @@ class InMemoryKnowledgeStore:
         self._chunks[key] = list(chunks)
 
     async def upsert_chunks(self, chunks: list[Chunk]) -> None:
+        # Check cross-doc chunk_id collisions and merge by chunk_id instead of wiping sibling chunks!
+        existing_owner: dict[tuple[str, str], str] = {}
+        for (tid, did), ch_list in self._chunks.items():
+            for existing_ch in ch_list:
+                existing_owner[(tid, existing_ch.chunk_id)] = did
+
         grouped: dict[tuple[str, str], list[Chunk]] = defaultdict(list)
         for ch in chunks:
             if ch.embedding is not None and not all(math.isfinite(v) for v in ch.embedding):
                 raise ValueError(f"Non-finite embedding detected in chunk {ch.chunk_id}.")
+            owner_doc = existing_owner.get((ch.tenant_id, ch.chunk_id))
+            if owner_doc is not None and owner_doc != ch.doc_id:
+                raise ValueError(
+                    f"Cross-document chunk_id collision rejected for chunk_id={ch.chunk_id!r}."
+                )
             grouped[(ch.tenant_id, ch.doc_id)].append(ch)
         for key, items in grouped.items():
-            self._chunks[key] = items
+            merged: dict[str, Chunk] = {c.chunk_id: c for c in self._chunks.get(key, [])}
+            for ch in items:
+                merged[ch.chunk_id] = ch
+            self._chunks[key] = list(merged.values())
+
+    async def get_document_unfiltered(self, tenant_id: str, doc_id: str) -> Document | None:
+        """Internal unfiltered lookup for pre-write ACL verification."""
+        return self._docs.get((tenant_id, doc_id))
 
     async def delete_document(self, ctx: RequestContext, doc_id: str) -> bool:
         key = (ctx.tenant_id, doc_id)
@@ -199,35 +217,46 @@ class InMemoryKnowledgeStore:
         Uses literal fallback / bounded scan budget (1 MiB) to mitigate ReDoS
         even in zero-dependency local mode; production uses google-re2.
         """
-        if len(pattern) > 256:
-            raise ValueError("Regex pattern exceeds maximum allowed length (256 chars).")
+        import asyncio
+
+        from meowrag.retrieval.explorer import validate_safe_regex
+
+        validate_safe_regex(pattern)
         compiled = re.compile(pattern, re.IGNORECASE)
-        matches: list[GrepMatch] = []
-        scanned_bytes = 0
+        safe_limit = max(1, min(int(limit), 100))
         max_scan_bytes = 1_048_576  # 1 MiB scan budget
 
         docs = await self.list_documents(ctx)
         doc_filter = set(doc_ids) if doc_ids else None
 
-        for doc in docs:
-            if doc_filter is not None and doc.doc_id not in doc_filter:
-                continue
-            for line_no, line in enumerate(doc.content.splitlines(), start=1):
-                scanned_bytes += len(line.encode("utf-8"))
-                if scanned_bytes > max_scan_bytes:
-                    return matches
-                if compiled.search(line):
-                    matches.append(
-                        GrepMatch(
-                            doc_id=doc.doc_id,
-                            title=doc.title,
-                            line_no=line_no,
-                            line_text=line.strip(),
-                        )
-                    )
-                    if len(matches) >= limit:
+        def _scan() -> list[GrepMatch]:
+            matches: list[GrepMatch] = []
+            scanned_bytes = 0
+            deadline = time.monotonic() + 2.0
+            for doc in docs:
+                if doc_filter is not None and doc.doc_id not in doc_filter:
+                    continue
+                for line_no, line in enumerate(doc.content.splitlines(), start=1):
+                    if time.monotonic() > deadline:
                         return matches
-        return matches
+                    bounded_line = line[:65536]
+                    scanned_bytes += len(bounded_line.encode("utf-8"))
+                    if scanned_bytes > max_scan_bytes:
+                        return matches
+                    if compiled.search(bounded_line):
+                        matches.append(
+                            GrepMatch(
+                                doc_id=doc.doc_id,
+                                title=doc.title,
+                                line_no=line_no,
+                                line_text=bounded_line.strip(),
+                            )
+                        )
+                        if len(matches) >= safe_limit:
+                            return matches
+            return matches
+
+        return await asyncio.to_thread(_scan)
 
     async def search_hybrid(
         self,

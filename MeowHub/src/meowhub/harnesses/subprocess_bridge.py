@@ -11,8 +11,10 @@ Spawns real external CLI binaries inside isolated temp `$HOME` with:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import sys
@@ -65,8 +67,11 @@ def build_scrubbed_cli_env(
         clean["HTTPS_PROXY"] = egress_proxy_url
         clean["NO_PROXY"] = "127.0.0.1,localhost"
     for k, v in (placeholder_env or {}).items():
-        # Only allow explicit non-secret placeholders (`meowhc_*`) or non-sensitive config vars
+        # Only allow explicit non-secret placeholders (`meowhc_*`), MEOWHUB_TUNNEL_TOKEN, or non-sensitive config vars
         upper_k = k.upper()
+        if upper_k == "MEOWHUB_TUNNEL_TOKEN":
+            clean[k] = v
+            continue
         if any(s in upper_k for s in _SECRET_ENV_SUBSTRINGS) and not v.startswith("meowhc_"):
             raise HarnessCapabilityError(
                 f"ZERO_SECRET_VIOLATION: refusing to inject raw secret into CLI env var '{k}'"
@@ -86,6 +91,7 @@ class CliLaunchSpec:
     placeholder_env: dict[str, str] = field(default_factory=dict)
     timeout_seconds: float = 120.0
     max_stderr_bytes: int = 65_536
+    max_stdout_line_bytes: int = 8 * 1024 * 1024  # 8 MiB Codex NDJSON line limit
 
 
 class SubprocessCliHarnessBridge(BaseHarnessV1Adapter):
@@ -182,7 +188,8 @@ class SubprocessCliHarnessBridge(BaseHarnessV1Adapter):
             )
         ]
 
-        isolated_home = Path(tempfile.mkdtemp(prefix=f"meowhub_cli_{handle.session_id}_"))
+        safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", handle.session_id)[:64] or "sess"
+        isolated_home = Path(tempfile.mkdtemp(prefix=f"meowhub_cli_{safe_sid}_"))
         try:
             env = build_scrubbed_cli_env(
                 isolated_home=isolated_home,
@@ -196,6 +203,7 @@ class SubprocessCliHarnessBridge(BaseHarnessV1Adapter):
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=self.spec.max_stdout_line_bytes,
                 start_new_session=True,
             )
 
@@ -229,7 +237,8 @@ class SubprocessCliHarnessBridge(BaseHarnessV1Adapter):
                 )
             except TimeoutError:
                 if sys.platform != "win32":
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
                 else:
                     proc.kill()
                 await proc.wait()
@@ -316,7 +325,9 @@ def build_cli_bridge_for_harness(
         HarnessKind.GEMINI_CLI: ("gemini", ("--output-format=stream-json",), "-p"),
         HarnessKind.ACP_OPENHANDS: ("openhands", ("--headless",), "-t"),
     }
-    exe, args, flag = defaults.get(harness_kind, ("sh", ("-c",), None))
+    if harness_kind not in defaults:
+        raise ValueError(f"UNSUPPORTED_CLI_HARNESS:{harness_kind}")
+    exe, args, flag = defaults[harness_kind]
     spec = CliLaunchSpec(
         harness_kind=harness_kind,
         executable=exe,

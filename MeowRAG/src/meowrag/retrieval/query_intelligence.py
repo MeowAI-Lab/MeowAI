@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -190,7 +190,11 @@ def _match_predicate(ev: RetrievedEvidence, pred: FilterPredicate) -> bool:
         if pred.field == "updated_at":
             try:
                 lhs = ev.chunk.updated_at
+                if lhs.tzinfo is None:
+                    lhs = lhs.replace(tzinfo=UTC)
                 rhs = datetime.fromisoformat(str(pred.value).replace("Z", "+00:00"))
+                if rhs.tzinfo is None:
+                    rhs = rhs.replace(tzinfo=UTC)
                 return lhs >= rhs if pred.op == "gte" else lhs <= rhs
             except ValueError:
                 return False

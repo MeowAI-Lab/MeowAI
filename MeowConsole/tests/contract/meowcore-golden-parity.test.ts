@@ -28,15 +28,23 @@ interface GoldenContractFile {
   readonly hmac_challenge_vectors: readonly HmacGoldenVector[];
 }
 
-describe("MeowCore <-> MeowConsole Cross-Language JCS & HMAC Golden Parity", () => {
-  const goldenPath = path.resolve(
+describe("MeowCore <-> MeowConsole JCS & HMAC Golden Contract Parity", () => {
+  const vendoredPath = path.resolve(
+    process.cwd(),
+    "tests/fixtures/jcs_hmac_golden_vectors.json",
+  );
+  const siblingCorePath = path.resolve(
     process.cwd(),
     "../MeowCore/contracts/jcs_hmac_golden_vectors.json",
   );
+  const goldenPath = fs.existsSync(vendoredPath) ? vendoredPath : siblingCorePath;
 
-  it("matches Python MeowCore RFC 8785 UTF-16 JCS & SHA-256 digests byte-for-byte", () => {
+  it("matches MeowCore RFC 8785 UTF-16 JCS & SHA-256 digests byte-for-byte", () => {
     expect(fs.existsSync(goldenPath)).toBe(true);
     const data = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as GoldenContractFile;
+    if (fs.existsSync(vendoredPath) && fs.existsSync(siblingCorePath)) {
+      expect(fs.readFileSync(vendoredPath, "utf8")).toBe(fs.readFileSync(siblingCorePath, "utf8"));
+    }
     expect(data.jcs_vectors.length).toBeGreaterThanOrEqual(4);
 
     for (const vec of data.jcs_vectors) {
@@ -45,7 +53,7 @@ describe("MeowCore <-> MeowConsole Cross-Language JCS & HMAC Golden Parity", () 
     }
   });
 
-  it("matches Python MeowCore stateless HMAC-SHA256 UI Challenge byte-for-byte and verifies cleanly", () => {
+  it("matches MeowCore stateless HMAC-SHA256 UI Challenge byte-for-byte and verifies cleanly", () => {
     const data = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as GoldenContractFile;
     expect(data.hmac_challenge_vectors.length).toBeGreaterThanOrEqual(1);
 

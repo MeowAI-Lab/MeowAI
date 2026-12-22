@@ -13,8 +13,9 @@ Production MCP invariants enforced (Ch 7 / Ch 14 / Ch 22):
 from __future__ import annotations
 
 import asyncio
+import json
+import secrets
 from typing import Any, Literal
-from uuid import uuid4
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -57,6 +58,31 @@ def truncate_utf8_bytes(text: str, *, max_bytes: int = 32768) -> tuple[str, bool
     return text[:lo], True
 
 
+def _cap_json_payload(payload: dict[str, Any], *, max_bytes: int, list_key: str | None = None) -> dict[str, Any]:
+    """Ensure total serialized JSON response never exceeds `max_bytes` UTF-8 bytes."""
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return payload
+    out = dict(payload)
+    if list_key and isinstance(out.get(list_key), list):
+        items = list(out[list_key])
+        while items and len(json.dumps({**out, list_key: items}, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            items.pop()
+        out[list_key] = items
+        if "count" in out:
+            out["count"] = len(items)
+        out["truncated"] = True
+        return out
+    for text_key in ("content", "answer"):
+        if isinstance(out.get(text_key), str):
+            overhead = len(json.dumps({**out, text_key: ""}, ensure_ascii=False).encode("utf-8"))
+            avail = max(64, max_bytes - overhead - 32)
+            out[text_key], _ = truncate_utf8_bytes(out[text_key], max_bytes=avail)
+            out["truncated"] = True
+            return out
+    return out
+
+
 def build_mcp_server(
     container: ServiceContainer,
     *,
@@ -76,6 +102,9 @@ def build_mcp_server(
     def _active_ctx() -> RequestContext:
         # Prefer per-request verified HTTP auth context; fall back to configured Stdio context.
         return get_request_context() or container.default_mcp_ctx
+
+    async def _redact(text: str) -> str:
+        return (await container.pii_gateway.redact_for_human_ui(text)).redacted_text
 
     @mcp.tool(annotations=READONLY_ANNOTATIONS)
     async def kb_search(
@@ -99,7 +128,7 @@ def build_mcp_server(
             items: list[dict[str, Any]] = []
             budget_bytes = max_response_bytes
             for ev in ranked:
-                raw_text = ev.chunk.content
+                raw_text = await _redact(ev.chunk.content)
                 if response_format == "concise":
                     raw_text, _ = truncate_utf8_bytes(raw_text, max_bytes=600)
                 else:
@@ -109,20 +138,24 @@ def build_mcp_server(
                     {
                         "doc_id": ev.chunk.doc_id,
                         "chunk_id": ev.chunk.chunk_id,
-                        "title": ev.chunk.title,
-                        "section_path": ev.chunk.section_path,
+                        "title": await _redact(ev.chunk.title),
+                        "section_path": await _redact(ev.chunk.section_path),
                         "score": ev.score,
                         "artifact_hash": ev.artifact_hash,
                         "line_range": f"{ev.chunk.start_line}-{ev.chunk.end_line}",
                         "content": raw_text,
                     }
                 )
-            return {
-                "query": query,
-                "response_format": response_format,
-                "count": len(items),
-                "items": items,
-            }
+            return _cap_json_payload(
+                {
+                    "query": query,
+                    "response_format": response_format,
+                    "count": len(items),
+                    "items": items,
+                },
+                max_bytes=max_response_bytes,
+                list_key="items",
+            )
         except MeowRAGError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -133,10 +166,15 @@ def build_mcp_server(
             container.control_plane.assert_tool_available("kb_outline")
             ctx = _active_ctx()
             outline = await container.explorer.get_outline(ctx, doc_id)
-            return {
-                "doc_id": doc_id,
-                "headings": [o.model_dump() for o in outline],
-            }
+            headings = [
+                {**o.model_dump(), "heading": await _redact(o.heading)}
+                for o in outline
+            ]
+            return _cap_json_payload(
+                {"doc_id": doc_id, "headings": headings},
+                max_bytes=max_response_bytes,
+                list_key="headings",
+            )
         except MeowRAGError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -157,13 +195,17 @@ def build_mcp_server(
                 end_line=end_line,
                 max_bytes=min(30720, max_response_bytes),
             )
-            safe_text, truncated = truncate_utf8_bytes(text, max_bytes=max_response_bytes)
-            return {
-                "doc_id": doc_id,
-                "content": safe_text,
-                "truncated": truncated or (next_cursor is not None),
-                "next_cursor": next_cursor,
-            }
+            redacted = await _redact(text)
+            safe_text, truncated = truncate_utf8_bytes(redacted, max_bytes=max(256, max_response_bytes - 512))
+            return _cap_json_payload(
+                {
+                    "doc_id": doc_id,
+                    "content": safe_text,
+                    "truncated": truncated or (next_cursor is not None),
+                    "next_cursor": next_cursor,
+                },
+                max_bytes=max_response_bytes,
+            )
         except MeowRAGError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -180,11 +222,23 @@ def build_mcp_server(
             matches = await container.explorer.grep_docs(
                 ctx, pattern, doc_ids=doc_ids, limit=max(1, min(limit, 30))
             )
-            return {
-                "pattern": pattern,
-                "count": len(matches),
-                "matches": [m.model_dump() for m in matches],
-            }
+            redacted_matches = [
+                {
+                    **m.model_dump(),
+                    "title": await _redact(m.title),
+                    "line_text": await _redact(m.line_text),
+                }
+                for m in matches
+            ]
+            return _cap_json_payload(
+                {
+                    "pattern": pattern,
+                    "count": len(redacted_matches),
+                    "matches": redacted_matches,
+                },
+                max_bytes=max_response_bytes,
+                list_key="matches",
+            )
         except MeowRAGError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -201,39 +255,63 @@ def build_mcp_server(
             timeout_s = container.mcp_chunk_timeout_seconds
 
             if continuation_token:
-                task = container.active_runs.get_task(continuation_token)
+                task = container.active_runs.get_task(continuation_token, ctx=ctx)
                 if task is None:
-                    raise ToolError("Unknown or expired continuation_token.")
+                    raise ToolError("Unknown, unauthorized, or expired continuation_token.")
                 token = continuation_token
             else:
-                token = f"cont_{uuid4().hex[:12]}"
+                token = f"cont_{secrets.token_urlsafe(32)}"
                 req = QueryRequest(question=question, mode=mode)
                 task = asyncio.create_task(container.execute_query(ctx, req))
-                container.active_runs.register_task(token, task)
+                container.active_runs.register_task(
+                    token,
+                    task,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                )
 
+            in_progress = False
             try:
                 result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
             except TimeoutError:
+                in_progress = True
                 # 50s chunked continuation prevents 60s MCP client hard disconnects!
                 return {
                     "status": "in_progress",
                     "continuation_token": token,
                     "hint": "Query is still running; call kb_ask again with this continuation_token.",
                 }
+            finally:
+                if not in_progress and task.done():
+                    container.active_runs.pop_task(token)
 
-            container.active_runs.pop_task(token)
-            safe_answer, truncated = truncate_utf8_bytes(result.answer, max_bytes=max_response_bytes)
-            return {
-                "status": "completed",
-                "run_id": result.run_id,
-                "answer": safe_answer,
-                "truncated": truncated,
-                "refused": result.refused,
-                "refusal_reason": result.refusal_reason,
-                "turns_used": result.turns_used,
-                "cost_usd_exact": result.cost_usd_exact,
-                "citations": [c.model_dump() for c in result.citations],
-            }
+            redacted_answer = await _redact(result.answer)
+            safe_answer, truncated = truncate_utf8_bytes(
+                redacted_answer,
+                max_bytes=max(256, max_response_bytes - 2048),
+            )
+            redacted_citations = [
+                {
+                    **c.model_dump(),
+                    "verbatim_quote": await _redact(c.verbatim_quote),
+                }
+                for c in result.citations
+            ]
+            return _cap_json_payload(
+                {
+                    "status": "completed",
+                    "run_id": result.run_id,
+                    "answer": safe_answer,
+                    "truncated": truncated,
+                    "refused": result.refused,
+                    "refusal_reason": result.refusal_reason,
+                    "turns_used": result.turns_used,
+                    "cost_usd_exact": result.cost_usd_exact,
+                    "citations": redacted_citations,
+                },
+                max_bytes=max_response_bytes,
+                list_key="citations",
+            )
         except MeowRAGError as exc:
             raise ToolError(exc.safe_public_message) from None
 
@@ -247,7 +325,8 @@ def build_mcp_server(
         doc = await container.doc_store.get_document(ctx, doc_id)
         if doc is None:
             return f"Document '{doc_id}' not found or access denied."
-        text, _ = truncate_utf8_bytes(doc.content, max_bytes=max_response_bytes)
+        redacted = await _redact(doc.content)
+        text, _ = truncate_utf8_bytes(redacted, max_bytes=max_response_bytes)
         return text
 
     @mcp.prompt()

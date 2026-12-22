@@ -5,6 +5,7 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   BookOpen,
   GitFork,
@@ -24,6 +25,7 @@ import {
   type StreamingRunState,
 } from "@/client/store/stream-reducer";
 import { consumeGaplessSseStream } from "@/client/transport/gapless-sse";
+import { SignInGate } from "@/components/auth/SignInGate";
 import { ApprovalCard } from "@/components/hitl/ApprovalCard";
 import { CitationDrawer } from "@/components/provenance/CitationDrawer";
 import { SafeMarkdown } from "@/components/stream/SafeMarkdown";
@@ -47,8 +49,11 @@ const BACKEND_OPTIONS: Array<{ kind: BackendKind; label: string; portHint: strin
 ];
 
 export default function WorkspacePage() {
+  const router = useRouter();
   const [principal, setPrincipal] = useState<ClientPrincipal | null>(null);
   const [csrfToken, setCsrfToken] = useState("");
+  const [devPersonaSwitchEnabled, setDevPersonaSwitchEnabled] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const { theme, toggleTheme } = useTheme();
   const [backend, setBackend] = useState<BackendKind>("meowrag");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -72,22 +77,35 @@ export default function WorkspacePage() {
   const [feedbackSent, setFeedbackSent] = useState<Record<string, "up" | "down">>({});
 
   const abortCtrlRef = useRef<AbortController | null>(null);
+  const liveRunRef = useRef<StreamingRunState | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
 
   const refreshMetadata = useCallback(async () => {
-    const [authRes, sessRes, provRes, aprRes, opsRes] = await Promise.all([
-      fetch("/api/auth/persona"),
+    const authRes = await fetch("/api/auth/persona");
+    if (authRes.status === 401) {
+      setPrincipal(null);
+      setCsrfToken("");
+      setAuthRequired(true);
+      return;
+    }
+    if (authRes.ok) {
+      const a = (await authRes.json()) as {
+        principal: ClientPrincipal;
+        csrfToken: string;
+        devPersonaSwitchEnabled?: boolean;
+      };
+      setPrincipal(a.principal);
+      setCsrfToken(a.csrfToken);
+      setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
+      setAuthRequired(false);
+    }
+    const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
       fetch("/api/sessions"),
       fetch("/api/provenance"),
       fetch("/api/approvals"),
-      fetch("/api/ops/health"),
+      fetch("/api/ops/health?detail=1"),
     ]);
-    if (authRes.ok) {
-      const a = (await authRes.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(a.principal);
-      setCsrfToken(a.csrfToken);
-    }
     if (sessRes.ok) {
       const s = (await sessRes.json()) as { items: SessionSummary[] };
       setSessions(s.items);
@@ -103,10 +121,12 @@ export default function WorkspacePage() {
     }
     if (opsRes.ok) {
       const op = (await opsRes.json()) as {
-        ops: { killSwitchLevel: string; totalServerCostMicroUsd: string };
+        ops?: { killSwitchLevel: string; totalServerCostMicroUsd: string };
       };
-      setKillSwitchLevel(op.ops.killSwitchLevel);
-      setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+      if (op.ops) {
+        setKillSwitchLevel(op.ops.killSwitchLevel);
+        setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+      }
     }
   }, []);
 
@@ -119,20 +139,123 @@ export default function WorkspacePage() {
   }, []);
 
   useEffect(() => {
-    void refreshMetadata();
-  }, [refreshMetadata]);
+    let active = true;
+    const run = async () => {
+      const authRes = await fetch("/api/auth/persona");
+      if (!active) return;
+      if (authRes.status === 401) {
+        if (active) {
+          setPrincipal(null);
+          setCsrfToken("");
+          setAuthRequired(true);
+        }
+        return;
+      }
+      if (authRes.ok) {
+        const a = (await authRes.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        if (active) {
+          setPrincipal(a.principal);
+          setCsrfToken(a.csrfToken);
+          setDevPersonaSwitchEnabled(Boolean(a.devPersonaSwitchEnabled));
+          setAuthRequired(false);
+        }
+      }
+      const [sessRes, provRes, aprRes, opsRes] = await Promise.all([
+        fetch("/api/sessions"),
+        fetch("/api/provenance"),
+        fetch("/api/approvals"),
+        fetch("/api/ops/health?detail=1"),
+      ]);
+      if (!active) return;
+      if (sessRes.ok) {
+        const s = (await sessRes.json()) as { items: SessionSummary[] };
+        if (active) setSessions(s.items);
+      }
+      if (provRes.ok) {
+        const p = (await provRes.json()) as { conflicts: ConflictRecord[]; memories: MemoryItem[] };
+        if (active) {
+          setConflicts(p.conflicts);
+          setMemories(p.memories);
+        }
+      }
+      if (aprRes.ok) {
+        const ap = (await aprRes.json()) as { tickets: Array<{ status: string }> };
+        if (active) {
+          setPendingApprovals(
+            ap.tickets.filter(
+              (t) => t.status === "PENDING" || t.status === "INDETERMINATE_RECONCILE_REQUIRED",
+            ).length,
+          );
+        }
+      }
+      if (opsRes.ok) {
+        const op = (await opsRes.json()) as {
+          ops?: { killSwitchLevel: string; totalServerCostMicroUsd: string };
+        };
+        if (active && op.ops) {
+          setKillSwitchLevel(op.ops.killSwitchLevel);
+          setTotalCostMicroUsd(op.ops.totalServerCostMicroUsd);
+        }
+      }
+    };
+    void run();
+    return () => {
+      active = false;
+      abortCtrlRef.current?.abort();
+    };
+  }, []);
 
   async function handleSwitchPersona(persona: "engineer" | "approver" | "admin") {
-    const res = await fetch("/api/auth/persona", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ persona }),
-    });
-    if (res.ok) {
-      const d = (await res.json()) as { principal: ClientPrincipal; csrfToken: string };
-      setPrincipal(d.principal);
-      setCsrfToken(d.csrfToken);
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/auth/persona", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(csrfToken ? { "x-csrf-token": csrfToken } : {}),
+        },
+        body: JSON.stringify({ persona }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as {
+          principal: ClientPrincipal;
+          csrfToken: string;
+          devPersonaSwitchEnabled?: boolean;
+        };
+        setPrincipal(d.principal);
+        setCsrfToken(d.csrfToken);
+        setDevPersonaSwitchEnabled(Boolean(d.devPersonaSwitchEnabled));
+        setAuthRequired(false);
+        setActiveSessionId("");
+        setMessages([]);
+        await refreshMetadata();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+        setErrorBanner(
+          `[HTTP ${res.status} ${err.error ?? "PERSONA_SWITCH_FAILED"}] ${err.message ?? "切换登录角色失败。"}`,
+        );
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "切换登录角色时网络异常。");
     }
+  }
+
+  async function handleLogout() {
+    abortCtrlRef.current?.abort();
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken },
+    });
+    setPrincipal(null);
+    setCsrfToken("");
+    setSessions([]);
+    setMessages([]);
+    setActiveSessionId("");
+    setAuthRequired(true);
   }
 
   async function handleStartRun(promptText: string) {
@@ -161,24 +284,34 @@ export default function WorkspacePage() {
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
 
-    const startRes = await fetch("/api/stream/runs", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-csrf-token": csrfToken,
-      },
-      body: JSON.stringify({
-        backend,
-        input: trimmed,
-        sessionId: activeSessionId || undefined,
-      }),
-    });
+    let startRes: Response;
+    try {
+      startRes = await fetch("/api/stream/runs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-csrf-token": csrfToken,
+        },
+        body: JSON.stringify({
+          backend,
+          input: trimmed,
+          sessionId: activeSessionId || undefined,
+        }),
+      });
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      setInput(trimmed);
+      setErrorBanner(err instanceof Error ? err.message : "网络错误，启动流式任务失败");
+      return;
+    }
 
     if (!startRes.ok) {
       const errData = (await startRes.json().catch(() => ({}))) as {
         error?: string;
         message?: string;
       };
+      setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      setInput(trimmed);
       setErrorBanner(`[HTTP ${startRes.status} ${errData.error ?? "ERROR"}] ${errData.message ?? "启动流式任务失败"}`);
       return;
     }
@@ -191,13 +324,14 @@ export default function WorkspacePage() {
     };
     setActiveSessionId(started.sessionId);
 
-    let currentState = createInitialRunState({
+    const initialState = createInitialRunState({
       runId: started.runId,
       sessionId: started.sessionId,
       backend,
       traceId: started.traceId,
     });
-    setLiveRun(currentState);
+    liveRunRef.current = initialState;
+    setLiveRun(initialState);
 
     try {
       await consumeGaplessSseStream({
@@ -205,10 +339,12 @@ export default function WorkspacePage() {
         signal: ctrl.signal,
         onStatusChange: (s) => setSseStatus(s),
         onEvent: (ev) => {
-          currentState = applyCanonicalStreamEvent(currentState, ev);
-          setLiveRun(currentState);
-          if (currentState.message.usage) {
-            setLastCacheRatio(currentState.message.usage.cacheHitRatio);
+          const base = liveRunRef.current ?? initialState;
+          const next = applyCanonicalStreamEvent(base, ev);
+          liveRunRef.current = next;
+          setLiveRun(next);
+          if (next.message.usage) {
+            setLastCacheRatio(next.message.usage.cacheHitRatio);
           }
           if (stickyBottomRef.current) {
             scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -220,16 +356,23 @@ export default function WorkspacePage() {
         setErrorBanner(err instanceof Error ? err.message : "SSE 连接中断");
       }
     } finally {
-      setMessages((prev) => [...prev, currentState.message]);
+      const settled = liveRunRef.current;
+      liveRunRef.current = null;
+      if (settled) {
+        setMessages((prev) => [...prev, settled.message]);
+      }
       setLiveRun(null);
       void refreshMetadata();
     }
   }
 
   async function handleHardAbort() {
-    if (!liveRun) return;
-    setLiveRun((prev) => (prev ? bumpRunRevision(prev) : prev));
-    await fetch(`/api/runs/${encodeURIComponent(liveRun.runId)}/abort`, {
+    const active = liveRunRef.current ?? liveRun;
+    if (!active) return;
+    const bumped = bumpRunRevision(active);
+    liveRunRef.current = bumped;
+    setLiveRun(bumped);
+    await fetch(`/api/runs/${encodeURIComponent(active.runId)}/abort`, {
       method: "POST",
       headers: { "x-csrf-token": csrfToken },
     });
@@ -237,9 +380,12 @@ export default function WorkspacePage() {
   }
 
   async function handleSteer() {
-    if (!liveRun || !steerInput.trim()) return;
-    setLiveRun((prev) => (prev ? bumpRunRevision(prev) : prev));
-    await fetch(`/api/runs/${encodeURIComponent(liveRun.runId)}/steer`, {
+    const active = liveRunRef.current ?? liveRun;
+    if (!active || !steerInput.trim()) return;
+    const bumped = bumpRunRevision(active);
+    liveRunRef.current = bumped;
+    setLiveRun(bumped);
+    await fetch(`/api/runs/${encodeURIComponent(active.runId)}/steer`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-csrf-token": csrfToken },
       body: JSON.stringify({ instruction: steerInput.trim() }),
@@ -262,10 +408,14 @@ export default function WorkspacePage() {
   }
 
   async function handleDeleteSession(sid: string) {
-    await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
       method: "DELETE",
       headers: { "x-csrf-token": csrfToken },
     });
+    if (res.ok && activeSessionId === sid) {
+      setActiveSessionId("");
+      setMessages([]);
+    }
     await refreshMetadata();
   }
 
@@ -313,6 +463,8 @@ export default function WorkspacePage() {
       <TopNavBar
         principal={principal}
         onSwitchPersona={handleSwitchPersona}
+        devPersonaSwitchEnabled={devPersonaSwitchEnabled}
+        onLogout={handleLogout}
         theme={theme}
         onToggleTheme={toggleTheme}
         totalCostMicroUsd={totalCostMicroUsd}
@@ -321,6 +473,16 @@ export default function WorkspacePage() {
         killSwitchLevel={killSwitchLevel}
       />
 
+      {authRequired ? (
+        <SignInGate
+          onAuthenticated={async ({ principal: p, csrfToken: c }) => {
+            setPrincipal(p);
+            setCsrfToken(c);
+            setAuthRequired(false);
+            await refreshMetadata();
+          }}
+        />
+      ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar: Session Browser (5 primitives + Lossless Fork) */}
         <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-950/90 p-3 md:flex">
@@ -545,8 +707,8 @@ export default function WorkspacePage() {
                             setSpillPreview(null);
                             setDrawerOpen(true);
                           }}
-                          onSelectWikilink={() => {
-                            window.location.href = "/wiki";
+                          onSelectWikilink={(slug) => {
+                            router.push(slug ? `/wiki?slug=${encodeURIComponent(slug)}` : "/wiki");
                           }}
                         />
                       );
@@ -647,6 +809,7 @@ export default function WorkspacePage() {
           onRefreshProvenance={() => void refreshMetadata()}
         />
       </div>
+      )}
     </div>
   );
 }

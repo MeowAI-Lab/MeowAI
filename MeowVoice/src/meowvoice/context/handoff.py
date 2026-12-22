@@ -142,6 +142,13 @@ class TwoPhaseVoiceTextHandoff:
 
     def commit(self, handoff_id: str) -> HandoffTicket:
         ticket = self._require(handoff_id, expected_phase="bound")
+        if ticket.watermark_start_ms <= self._committed_watermark_ms:
+            ticket.phase = "aborted"
+            if self._active_reserved_id == handoff_id:
+                self._active_reserved_id = None
+            raise HandoffStateError(
+                f"Handoff {handoff_id} overlaps already committed watermark {self._committed_watermark_ms}"
+            )
         ticket.phase = "committed"
         self._committed_watermark_ms = max(self._committed_watermark_ms, ticket.watermark_end_ms)
         if self._active_reserved_id == handoff_id:

@@ -11,7 +11,11 @@ Zero cross-package imports, zero Token Passthrough (independent `aud=meowwiki` t
 
 from __future__ import annotations
 
+import asyncio
 import io
+import os
+import re
+import stat
 import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -119,10 +123,14 @@ class MeowWikiKnowledgeTool:
         if self._base_url is not None:
             import httpx
 
-            headers: dict[str, str] = {"Accept": "application/json"}
+            headers: dict[str, str] = {
+                "Accept": "application/json",
+                "X-Tenant-Id": principal.tenant_id,
+                "X-User-Id": principal.user_id,
+            }
             if self._service_token:
                 headers["Authorization"] = f"Bearer {self._service_token}"
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/wiki/search",
                     json={"query": query, "top_k": top_k},
@@ -130,19 +138,27 @@ class MeowWikiKnowledgeTool:
                 )
                 resp.raise_for_status()
                 hits = resp.json().get("hits", [])
-            return [
-                EvidenceItem(
-                    evidence_id=f"wiki::{h['slug']}::v{h.get('version', 1)}",
-                    tenant_id=principal.tenant_id,
-                    acl_roles=tuple(principal.roles) or ("public",),
-                    source_uri=f"wiki://{h['slug']}",
-                    locator=f"slug={h['slug']}@v{h.get('version', 1)}",
-                    verbatim_text=str(h.get("snippet") or h.get("title") or ""),
-                    score=max(0.0, float(h.get("score", 0.0))),
+            items: list[EvidenceItem] = []
+            for h in hits:
+                if not isinstance(h, dict) or "slug" not in h:
+                    continue
+                # Fail closed: require remote server to return authoritative tenant_id & acl_roles
+                remote_tenant = str(h.get("tenant_id") or "").strip()
+                raw_acl = h.get("acl_roles")
+                if not remote_tenant or not isinstance(raw_acl, (list, tuple)) or not raw_acl:
+                    continue
+                items.append(
+                    EvidenceItem(
+                        evidence_id=f"wiki::{h['slug']}::v{h.get('version', 1)}",
+                        tenant_id=remote_tenant,
+                        acl_roles=tuple(str(r) for r in raw_acl),
+                        source_uri=f"wiki://{h['slug']}",
+                        locator=f"slug={h['slug']}@v{h.get('version', 1)}",
+                        verbatim_text=str(h.get("snippet") or h.get("title") or ""),
+                        score=max(0.0, float(h.get("score", 0.0))),
+                    )
                 )
-                for h in hits
-                if isinstance(h, dict) and "slug" in h
-            ]
+            return items
         return []
 
 
@@ -174,42 +190,80 @@ class MeowWikiSkillPuller:
         catalog: SkillCatalog | None = None,
     ) -> list[SkillEntry]:
         """Download ZIP, enforce Zip-Slip + Zip-Bomb + YAML Alias-Bomb checks, then mount into SkillCatalog."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", skill_name):
+            raise PolicyDeniedError(
+                f"Invalid skill_name '{skill_name}': must match [A-Za-z0-9_-]+.",
+                rule_id="SKILL_PATH_ESCAPE",
+            )
         zip_bytes = await self._download(principal, skill_name)
         safe_skill_dir = (self._skills_root / skill_name).resolve()
-        if not safe_skill_dir.is_relative_to(self._skills_root):
+        if not safe_skill_dir.is_relative_to(self._skills_root) or safe_skill_dir == self._skills_root:
             raise PolicyDeniedError("Skill directory escapes skills_root.", rule_id="SKILL_PATH_ESCAPE")
 
+        comp_size = max(1, len(zip_bytes))
+        max_entries = 200
+        max_ratio = 50.0
         total_bytes = 0
         staged: list[tuple[Path, bytes]] = []
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-            for info in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise PolicyDeniedError("Skill ZIP exceeds entry count cap.", rule_id="SKILL_ZIP_BOMB")
+            for info in infos:
                 if info.is_dir():
                     continue
+                if "\\" in info.filename or info.filename.startswith("/") or ".." in info.filename.replace("\\", "/").split("/"):
+                    raise PolicyDeniedError(
+                        f"Zip-Slip traversal blocked for entry '{info.filename}'.",
+                        rule_id="SKILL_ZIP_SLIP",
+                    )
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise PolicyDeniedError(
+                        f"ZIP symlink blocked for entry '{info.filename}'.",
+                        rule_id="SKILL_ZIP_SYMLINK",
+                    )
                 target = (safe_skill_dir / info.filename).resolve()
                 if not target.is_relative_to(safe_skill_dir):
                     raise PolicyDeniedError(
                         f"Zip-Slip traversal blocked for entry '{info.filename}'.",
                         rule_id="SKILL_ZIP_SLIP",
                     )
-                data = zf.read(info)
-                total_bytes += len(data)
-                if total_bytes > self._max_bytes:
-                    raise PolicyDeniedError(
-                        "Skill ZIP exceeds uncompressed size cap (Zip-Bomb guard).",
-                        rule_id="SKILL_ZIP_BOMB",
-                    )
+                buf = bytearray()
+                with zf.open(info, "r") as fp:
+                    while True:
+                        chunk = fp.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > self._max_bytes or (total_bytes / comp_size) > max_ratio:
+                            raise PolicyDeniedError(
+                                "Skill ZIP exceeds uncompressed size/ratio cap (Zip-Bomb guard).",
+                                rule_id="SKILL_ZIP_BOMB",
+                            )
+                        buf.extend(chunk)
+                data = bytes(buf)
                 if target.name == "SKILL.md":
                     # Validate frontmatter against YAML Alias-Bombs BEFORE touching disk!
                     _parse_safe_frontmatter(data.decode("utf-8"))
                 staged.append((target, data))
 
-        safe_skill_dir.mkdir(parents=True, exist_ok=True)
-        for dest, data in staged:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+        def _write_staged() -> None:
+            safe_skill_dir.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            for dest, data in staged:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(dest), flags, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(data)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
 
+        await asyncio.to_thread(_write_staged)
         active_catalog = catalog or SkillCatalog(self._skills_root)
-        return active_catalog.discover()
+        return await asyncio.to_thread(active_catalog.discover)
 
     async def _download(self, principal: Principal, skill_name: str) -> bytes:
         if self._fetch_zip_fn is not None:

@@ -3,7 +3,8 @@ kind: Deployment
 metadata:
   name: meowgate
 spec:
-  replicas: 2
+  # SQLite WAL is single-replica; scale horizontally only after migrating batch state to shared PostgreSQL.
+  replicas: 1
   selector:
     matchLabels:
       app: meowgate
@@ -16,14 +17,51 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: meowgate
           image: meowgate:0.1.0
           ports:
             - containerPort: 8095
+          env:
+            - name: MEOWGATE_ENVIRONMENT
+              value: "production"
+            - name: MEOWGATE_SQLITE_PATH
+              value: "/data/meowgate.db"
+            - name: MEOWGATE_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: meowgate-secrets
+                  key: hmac-secret
+            - name: MEOWGATE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowgate-secrets
+                  key: admin-token
+            - name: MEOW_METRICS_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: meowgate-secrets
+                  key: metrics-bearer-token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8095
+            periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /v1/health
+              path: /readyz
               port: 8095
             periodSeconds: 10
           resources:
@@ -33,24 +71,9 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
----
-# Scale on in-flight concurrency / queue depth / P95 latency — NEVER CPU HPA for I/O-bound LLM workers!
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: meowgate-concurrency-hpa
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: meowgate
-  minReplicas: 2
-  maxReplicas: 20
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: meowgate_inflight_requests
-        target:
-          type: AverageValue
-          averageValue: "12"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: meowgate-data-pvc
+        - name: tmp
+          emptyDir: {}

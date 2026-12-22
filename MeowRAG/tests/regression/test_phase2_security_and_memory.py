@@ -292,7 +292,7 @@ async def test_four_scope_bitemporal_memory_and_atomic_physical_forget() -> None
     m1 = await store.upsert_memory(
         ctx,
         scope="user:",
-        key="lighting_pref",
+        key="user_pref",
         content="客户偏好写字楼 4000K NGR<16 方案，联系电话 13900001111",
         valid_from=t1,
     )
@@ -302,7 +302,7 @@ async def test_four_scope_bitemporal_memory_and_atomic_physical_forget() -> None
     m2 = await store.upsert_memory(
         ctx,
         scope="user:",
-        key="lighting_pref",
+        key="user_pref",
         content="升级偏好：商场中庭采用 3000K Ra>=95 防眩接入单元",
         valid_from=t2,
     )

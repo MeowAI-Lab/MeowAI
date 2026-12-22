@@ -7,7 +7,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ContentStatus(StrEnum):
@@ -252,6 +252,17 @@ class QueryRequest(BaseModel):
     top_k: int = Field(default=6, ge=1, le=20)
     category_filter: str | None = Field(default=None)
     metadata_filter: dict[str, Any] | None = Field(default=None)
+
+    @field_validator("metadata_filter")
+    @classmethod
+    def _validate_metadata_filter(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        from meowrag.retrieval.query_intelligence import FilterGroup, _validate_filter_bounds
+
+        parsed = FilterGroup.model_validate(value)
+        _validate_filter_bounds(parsed)
+        return value
 
 
 class QueryResponse(BaseModel):

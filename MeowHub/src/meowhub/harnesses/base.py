@@ -121,6 +121,13 @@ def resolve_native_permission_config(
         raise HarnessCapabilityError(
             "MANAGED_HARD_LOCK: disable_bypass_permissions_mode=True forbids SANDBOXED_AUTO / bypassPermissions"
         )
+    if managed_locks.disable_auto_mode and requested_tier in (
+        UnifiedPermissionTier.SANDBOXED_AUTO,
+        UnifiedPermissionTier.RISKY_CONFIRM,
+    ):
+        raise HarnessCapabilityError(
+            f"MANAGED_HARD_LOCK: disable_auto_mode=True forbids {requested_tier.value}"
+        )
     return dict(PERMISSION_MODE_CROSS_MAP[harness_kind][requested_tier])
 
 

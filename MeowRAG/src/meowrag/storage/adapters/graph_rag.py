@@ -74,10 +74,39 @@ class LightweightGraphRAGRetriever:
         self._edges: dict[str, dict[str, dict[str, int]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(int))
         )
+        # Track per-document edge pairs so re-index and delete never leave stale edges
+        self._doc_edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
         self._entity_chunks: dict[str, dict[str, list[Chunk]]] = defaultdict(
             lambda: defaultdict(list)
         )
         self._communities: dict[str, list[CommunitySummary]] = defaultdict(list)
+
+    def _decrement_doc_edges(self, tenant_id: str, doc_id: str) -> None:
+        old_pairs = self._doc_edges.pop((tenant_id, doc_id), [])
+        if not old_pairs:
+            return
+        tenant_edges = self._edges.get(tenant_id)
+        if not tenant_edges:
+            return
+        for a, b in old_pairs:
+            if b in tenant_edges.get(a, {}):
+                tenant_edges[a][b] -= 1
+                if tenant_edges[a][b] <= 0:
+                    del tenant_edges[a][b]
+            if a in tenant_edges.get(b, {}):
+                tenant_edges[b][a] -= 1
+                if tenant_edges[b][a] <= 0:
+                    del tenant_edges[b][a]
+
+    async def remove_document(self, tenant_id: str, doc_id: str) -> None:
+        self._decrement_doc_edges(tenant_id, doc_id)
+        tenant_chunks = self._entity_chunks.get(tenant_id)
+        if tenant_chunks:
+            for ent in list(tenant_chunks.keys()):
+                tenant_chunks[ent] = [c for c in tenant_chunks[ent] if c.doc_id != doc_id]
+                if not tenant_chunks[ent]:
+                    del tenant_chunks[ent]
+        await self.rebuild_communities(tenant_id)
 
     async def index_document(
         self,
@@ -88,12 +117,14 @@ class LightweightGraphRAGRetriever:
         if doc.tenant_id != ctx.tenant_id:
             raise PermissionError("Cannot index document outside caller tenant.")
 
+        self._decrement_doc_edges(doc.tenant_id, doc.doc_id)
         tenant_edges = self._edges[doc.tenant_id]
         tenant_chunks = self._entity_chunks[doc.tenant_id]
 
         for ent_chunks in tenant_chunks.values():
             ent_chunks[:] = [c for c in ent_chunks if c.doc_id != doc.doc_id]
 
+        new_pairs: list[tuple[str, str]] = []
         for ch in chunks:
             ent_set = extract_domain_entities(f"{ch.title} {ch.content}", extra_patterns=self._extra_patterns)
             if self._llm_entity_extractor is not None:
@@ -106,7 +137,9 @@ class LightweightGraphRAGRetriever:
                 for b in entities[i + 1 :]:
                     tenant_edges[a][b] += 1
                     tenant_edges[b][a] += 1
+                    new_pairs.append((a, b))
 
+        self._doc_edges[(doc.tenant_id, doc.doc_id)] = new_pairs
         await self.rebuild_communities(doc.tenant_id)
 
     def _cluster_entities(self, tenant_id: str) -> list[list[str]]:
@@ -235,11 +268,28 @@ class LightweightGraphRAGRetriever:
         if not tenant_edges or not tenant_chunks:
             return []
 
+        # ACL-filtered edge traversal: only traverse edges backed by chunks authorized for `ctx`
+        auth_chunk_ids_by_ent: dict[str, set[str]] = {}
+        for ent, chs in tenant_chunks.items():
+            allowed_ids = {
+                c.chunk_id for c in chs if c.tenant_id == ctx.tenant_id and ctx.can_access_roles(c.acl_roles)
+            }
+            if allowed_ids:
+                auth_chunk_ids_by_ent[ent] = allowed_ids
+
         entity_weights: dict[str, float] = {}
         for ent in seed_entities:
+            if ent not in auth_chunk_ids_by_ent:
+                continue
             entity_weights[ent] = max(entity_weights.get(ent, 0.0), 1.0)
-            for neighbor, co_count in tenant_edges.get(ent, {}).items():
-                hop_score = min(0.65, 0.40 + 0.05 * co_count)
+            for neighbor in tenant_edges.get(ent, {}):
+                nbr_ids = auth_chunk_ids_by_ent.get(neighbor)
+                if not nbr_ids:
+                    continue
+                shared_auth = len(auth_chunk_ids_by_ent[ent] & nbr_ids)
+                if shared_auth <= 0:
+                    continue
+                hop_score = min(0.65, 0.40 + 0.05 * shared_auth)
                 entity_weights[neighbor] = max(entity_weights.get(neighbor, 0.0), hop_score)
 
         chunk_scores: dict[str, float] = defaultdict(float)

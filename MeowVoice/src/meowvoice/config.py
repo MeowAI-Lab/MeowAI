@@ -109,12 +109,32 @@ class VoiceSettings(MeowBaseSettings):
             "127.0.0.1",
             "localhost",
             "testserver",
+            "host.docker.internal",
             "meowvoice",
             "meowvoice.internal",
         ]
     )
-    auth_bearer_token: str = "meowvoice-dev-token"
-    admin_bearer_token: str = "meowvoice-dev-admin-token"
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
+    ws_allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+            "http://127.0.0.1:8030",
+            "http://localhost:8030",
+        ]
+    )
+    auth_bearer_token: str = Field(
+        default="meowvoice-dev-token",
+        validation_alias=AliasChoices("MEOWVOICE_AUTH_BEARER_TOKEN", "MEOWVOICE_BEARER_TOKEN", "auth_bearer_token"),
+    )
+    admin_bearer_token: str = Field(
+        default="meowvoice-dev-admin-token",
+        validation_alias=AliasChoices("MEOWVOICE_ADMIN_BEARER_TOKEN", "MEOWVOICE_ADMIN_TOKEN", "admin_bearer_token"),
+    )
+    bearer_hmac_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWVOICE_BEARER_HMAC_SECRET", "bearer_hmac_secret"),
+    )
     hitl_hmac_secret: str = "meowconsole-dev-hmac-secret-change-in-prod"
     twilio_auth_token: str = "twilio-dev-auth-token"
     plivo_auth_token: str = "plivo-dev-auth-token"
@@ -206,7 +226,15 @@ class VoiceSettings(MeowBaseSettings):
         validate_production_secret(
             self.plivo_auth_token, field_name="plivo_auth_token", environment=effective_env, min_length=16
         )
+        if self.bearer_hmac_secret is not None:
+            validate_production_secret(
+                self.bearer_hmac_secret, field_name="bearer_hmac_secret", environment=effective_env, min_length=32
+            )
         return self
+
+    @property
+    def effective_bearer_hmac_secret(self) -> str:
+        return self.bearer_hmac_secret or self.hmac_secret or self.hitl_hmac_secret
 
     @property
     def session_budget_fraction(self) -> Fraction:

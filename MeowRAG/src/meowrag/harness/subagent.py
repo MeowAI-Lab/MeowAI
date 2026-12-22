@@ -68,16 +68,12 @@ class ReadOnlySubagentRunner:
         if current_depth >= self._max_depth:
             raise SubagentDepthExceededError(current_depth + 1, self._max_depth)
 
-        # Temporarily enforce disallowed write tools without mutating caller's static tool schema
-        added_shed = self._disallowed_tools - self._harness.shedded_tools
-        self._harness.shedded_tools.update(added_shed)
-        try:
-            resp = await self._harness.run(
-                QueryRequest(question=question, mode="deep"),
-                budget=budget,
-            )
-        finally:
-            self._harness.shedded_tools.difference_update(added_shed)
+        # Pass disallowed write tools per-run without mutating shared harness.shedded_tools (race-free!)
+        resp = await self._harness.run(
+            QueryRequest(question=question, mode="deep"),
+            budget=budget,
+            disallowed_tools=self._disallowed_tools,
+        )
 
         return SubagentReport(
             topic=topic,

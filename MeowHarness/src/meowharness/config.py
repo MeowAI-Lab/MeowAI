@@ -18,3 +18,12 @@ class HarnessSettings(MeowBaseSettings):
         validation_alias=AliasChoices("MEOWHARNESS_SQLITE_PATH", "sqlite_path"),
     )
     workspace_root: str | None = None
+    admin_token: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHARNESS_ADMIN_TOKEN", "admin_token"),
+    )
+    in_isolated_sandbox: bool = False
+    redis_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHARNESS_REDIS_URL", "REDIS_URL", "redis_url"),
+    )

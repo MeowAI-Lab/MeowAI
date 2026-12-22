@@ -75,7 +75,7 @@ export function computeExactCostMicroUsd(
   return numerator === 0n ? 0n : (numerator + denom - 1n) / denom;
 }
 
-/** Parse Python `fractions.Fraction` strings like `"459/125000"` or decimals like `"0.003672"` into exact micro-USD. */
+/** Parse exact rational fraction strings like `"459/125000"` or decimals like `"0.003672"` into exact micro-USD. */
 export function parseFractionOrDecimalToMicroUsd(raw: string): bigint {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "0") return 0n;

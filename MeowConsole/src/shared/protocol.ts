@@ -114,7 +114,7 @@ export const ToolCallViewSchema = z.object({
   riskTier: RiskTierSchema.default("L0_READ"),
   state: ToolInvocationStateSchema,
   /** Redacted arguments safe for browser display */
-  argsRedacted: z.record(z.unknown()).default({}),
+  argsRedacted: z.record(z.string(), z.unknown()).default({}),
   argsPartialRaw: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),
   outputPreview: z.string().optional(),
@@ -129,7 +129,7 @@ export const ToolCallViewSchema = z.object({
       title: z.string(),
       sha256Fingerprint: z.string(),
       allowedTools: z.array(z.string()).default([]),
-      structuredContent: z.record(z.unknown()).default({}),
+      structuredContent: z.record(z.string(), z.unknown()).default({}),
     })
     .optional(),
 });
@@ -282,7 +282,7 @@ export const CanonicalStreamEventSchema = z.object({
   /** Cumulative UTF-8 text byte watermark for SSE gap detection (Dify Builder pattern) */
   textBytes: z.number().int().nonnegative().default(0),
   type: CanonicalEventTypeSchema,
-  payload: z.record(z.unknown()).default({}),
+  payload: z.record(z.string(), z.unknown()).default({}),
 });
 export type CanonicalStreamEvent = z.infer<typeof CanonicalStreamEventSchema>;
 

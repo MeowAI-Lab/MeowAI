@@ -97,8 +97,8 @@ class WikiIngestEngine:
         if source.tenant_id != ctx.tenant_id or not ctx.can_access_roles(source.acl_roles):
             raise PermissionError("Cannot ingest raw source outside caller's tenant/ACL boundary.")
 
-        # Step 1: Store immutable raw source (SHA-256 dedup)
-        saved_raw, changed = await self._store.put_raw_source(source)
+        # Step 1: Store immutable raw source (SHA-256 dedup, ACL-checked against existing row)
+        saved_raw, changed = await self._store.put_raw_source(source, caller_ctx=ctx)
         if not changed and not force_recompile:
             return {
                 "source_id": source.source_id,
@@ -242,6 +242,25 @@ class WikiIngestEngine:
             if len(body_lines) > self._max_lines - 25:
                 merged_body = "\n".join(body_lines[: self._max_lines - 25])
 
+            if existing_ent is not None:
+                existing_acl = set(existing_ent.frontmatter.acl_roles)
+                raw_acl = set(saved_raw.acl_roles)
+                if "public" not in existing_acl or "public" not in raw_acl:
+                    ex_non_pub = existing_acl - {"public"}
+                    rw_non_pub = raw_acl - {"public"}
+                    common_non_pub = ex_non_pub & rw_non_pub
+                    if common_non_pub:
+                        merged_acl = sorted(common_non_pub)
+                    elif ex_non_pub and rw_non_pub:
+                        merged_acl = ["admin"]
+                    else:
+                        merged_acl = sorted(ex_non_pub or rw_non_pub or {"admin"})
+                else:
+                    inter = existing_acl & raw_acl
+                    merged_acl = sorted(inter) if inter else ["public"]
+            else:
+                merged_acl = sorted(saved_raw.acl_roles)
+
             saved_ent = await self._merge_and_save_page(
                 ctx=ctx,
                 existing=existing_ent,
@@ -252,11 +271,7 @@ class WikiIngestEngine:
                 aliases=[ent],
                 tags=[saved_raw.category],
                 new_sources=[saved_raw.rel_path],
-                acl_roles=sorted(
-                    set(existing_ent.frontmatter.acl_roles).intersection(saved_raw.acl_roles)
-                    if existing_ent and (set(existing_ent.frontmatter.acl_roles) & saved_raw.acl_roles)
-                    else saved_raw.acl_roles
-                ),
+                acl_roles=merged_acl,
                 candidate_body=merged_body,
                 raw_source=saved_raw,
                 status_override=page_status,
@@ -339,6 +354,7 @@ class WikiIngestEngine:
                 expected_version=existing.frontmatter.version,
                 reason=f"ingest:{raw_source.source_id}",
                 author_id=ctx.user_id,
+                caller_ctx=ctx,
                 contributions=[
                     WikiContribution(
                         tenant_id=ctx.tenant_id,
@@ -366,6 +382,7 @@ class WikiIngestEngine:
             page,
             reason=f"ingest:{raw_source.source_id}",
             author_id=ctx.user_id,
+            caller_ctx=ctx,
             contributions=[
                 WikiContribution(
                     tenant_id=ctx.tenant_id,
@@ -389,17 +406,18 @@ class WikiIngestEngine:
 
         recompile_pages: list[str] = list(res["recompile_candidates"])
         rebuilt_pages: list[str] = []
-        surviving_sources = await self._store.list_raw_sources(ctx)
+        rebuild_errors: dict[str, str] = {}
         for slug in recompile_pages:
             existing_page = await self._store.get_page(ctx, slug)
             if existing_page is not None:
-                # A-09: Deterministically rebuild affected entity/concept page strictly from surviving raw sources!
+                # Rebuild ONLY from surviving wiki_contributions explicitly linked to THIS page (zero cross-ACL leak!)
+                surviving_sources = await self._store.get_contributing_sources(ctx, slug)
                 entity_tokens = [existing_page.frontmatter.title, *existing_page.frontmatter.aliases]
                 primary_token = existing_page.frontmatter.aliases[0] if existing_page.frontmatter.aliases else slug.rsplit("/", 1)[-1]
                 rebuilt_sections: list[str] = []
                 surviving_rels: list[str] = []
                 surviving_tags: set[str] = set()
-                surviving_acl: set[str] = set()
+                source_acl_sets: list[set[str]] = []
                 for src in surviving_sources:
                     matching = [
                         f"- [src] {ln.strip()} (来源: `{src.rel_path}`)"
@@ -413,9 +431,17 @@ class WikiIngestEngine:
                         )
                         surviving_rels.append(src.rel_path)
                         surviving_tags.add(src.category)
-                        surviving_acl.update(src.acl_roles)
+                        source_acl_sets.append(set(src.acl_roles))
 
                 if rebuilt_sections:
+                    # Conservative ACL: NEVER widen via union; strip "public" if ANY surviving source is non-public!
+                    if any("public" not in s for s in source_acl_sets):
+                        non_pub_sets = [s - {"public"} for s in source_acl_sets if (s - {"public"})]
+                        common_non_pub = set.intersection(*non_pub_sets) if non_pub_sets else set()
+                        rebuilt_acl = sorted(common_non_pub) if common_non_pub else ["admin"]
+                    else:
+                        common_acl = set.intersection(*source_acl_sets) if source_acl_sets else set()
+                        rebuilt_acl = sorted(common_acl) if common_acl else existing_page.frontmatter.acl_roles
                     rebuilt_body = (
                         f"# {primary_token}\n\n"
                         "## 已核验原文事实 ([src])\n\n"
@@ -425,7 +451,7 @@ class WikiIngestEngine:
                         update={
                             "sources": sorted(set(surviving_rels)),
                             "tags": sorted(surviving_tags) or existing_page.frontmatter.tags,
-                            "acl_roles": sorted(surviving_acl) or existing_page.frontmatter.acl_roles,
+                            "acl_roles": rebuilt_acl,
                             "status": "active",
                             "last_verified": datetime.now(UTC),
                         }
@@ -437,10 +463,11 @@ class WikiIngestEngine:
                             reason=f"retract_rebuild:{source_id}",
                             author_id=ctx.user_id,
                             allow_human_override=False,
+                            caller_ctx=ctx,
                         )
                         rebuilt_pages.append(slug)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        rebuild_errors[slug] = type(exc).__name__
 
             await self._store.create_review(
                 WikiReviewItem(
@@ -470,4 +497,5 @@ class WikiIngestEngine:
             "deleted_pages": deleted_pages,
             "recompile_pages": recompile_pages,
             "rebuilt_pages": rebuilt_pages,
+            "rebuild_errors": rebuild_errors,
         }

@@ -26,7 +26,9 @@ services:
       - "8181:8181"
 
   meowflow:
-    build: .
+    build:
+      context: ..
+      dockerfile: MeowFlow/Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
@@ -35,9 +37,14 @@ services:
       opa:
         condition: service_started
     environment:
+      MEOWFLOW_ENVIRONMENT: production
+      MEOWFLOW_SQLITE_PATH: /data/meowflow.db
       MEOWFLOW_PG_DSN: postgresql://meowflow:change-me-in-prod@postgres:5432/meowflow
       MEOWFLOW_REDIS_URL: redis://redis:6379/0
       MEOWFLOW_OPA_URL: http://opa:8181/v1/data/meowflow/authz
       MEOWFLOW_OPA_MODE: shadow
+      MEOWFLOW_HMAC_SECRET: ${MEOWFLOW_HMAC_SECRET}
+      MEOWFLOW_ADMIN_TOKEN: ${MEOWFLOW_ADMIN_TOKEN}
+      MEOW_METRICS_BEARER_TOKEN: ${MEOW_METRICS_BEARER_TOKEN}
     ports:
       - "8010:8010"

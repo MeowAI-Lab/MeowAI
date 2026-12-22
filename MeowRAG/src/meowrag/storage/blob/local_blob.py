@@ -23,13 +23,22 @@ class LocalFileBlobSpillStore:
             raise ValueError(f"Path traversal blocked for key: {key!r}")
         return target
 
+    def _meta_path(self, target: Path) -> Path:
+        return Path(f"{target}.meta.json")
+
     def _put_sync(self, target: Path, content: str, ttl_seconds: int) -> None:
-        meta = target.with_suffix(target.suffix + ".meta.json")
-        target.write_text(content, encoding="utf-8")
-        meta.write_text(json.dumps({"expires_at": time.time() + ttl_seconds}), encoding="utf-8")
+        import os
+
+        meta = self._meta_path(target)
+        tmp_data = Path(f"{target}.tmp.{os.getpid()}")
+        tmp_meta = Path(f"{meta}.tmp.{os.getpid()}")
+        tmp_data.write_text(content, encoding="utf-8")
+        os.replace(tmp_data, target)
+        tmp_meta.write_text(json.dumps({"expires_at": time.time() + ttl_seconds}), encoding="utf-8")
+        os.replace(tmp_meta, meta)
 
     def _get_sync(self, target: Path) -> str | None:
-        meta = target.with_suffix(target.suffix + ".meta.json")
+        meta = self._meta_path(target)
         if not target.exists():
             return None
         if meta.exists():

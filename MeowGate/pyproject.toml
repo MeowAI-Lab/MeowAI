@@ -20,6 +20,7 @@ server = [
     "uvicorn[standard]>=0.30.0",
     "fastmcp>=2.0.0",
     "httpx>=0.27.0",
+    "redis>=5.2.0",
 ]
 security = [
     "cryptography>=43.0.0",
@@ -58,7 +59,7 @@ markers = [
     "contract: cross-provider schema, Batch API, and Stateless MCP conformance tests",
     "security: PII Fail-Closed, EXIF strip, 8-encoding stream redaction, blind gatekeeper, and Nonce tests",
     "integration: CLI, REST/SSE/JSONL, Stateless MCP, A2A, and Sidecar SDK integration tests",
-    "eval_gate: MeowLux 4-in-1 E2E demo, Cohen Kappa calibration, Verifier probes, and eval flywheel",
+    "eval_gate: End-to-end 4-in-1 demo, Cohen Kappa calibration, Verifier probes, and eval flywheel",
 ]
 
 [tool.ruff]

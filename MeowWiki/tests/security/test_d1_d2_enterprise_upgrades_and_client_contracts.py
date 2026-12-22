@@ -157,12 +157,27 @@ async def test_meowwiki_client_sdk_probe_multiview_saga_rollback_rag_fallback_an
     )
     assert ok_sess["accepted"] is True
 
-    # 4. MeowFlow Saga rollback endpoint restores prior revision cleanly!
+    # 4. MeowFlow Saga rollback endpoint requires admin role and restores prior revision cleanly!
     slug = pages[0].frontmatter.slug
     orig_ver = pages[0].frontmatter.version
     updated_page = pages[0].model_copy(update={"body": pages[0].body + "\n- Temp Saga Update\n"})
     await wiki.store.save_page(updated_page, reason="saga_step_update", author_id="meowflow")
-    rb = await client.rollback_revision(slug=slug, version=orig_ver)
+    with pytest.raises(httpx.HTTPStatusError) as rb_denied:
+        await client.rollback_revision(slug=slug, version=orig_ver)
+    assert rb_denied.value.response.status_code == 403
+
+    admin_token = issue_dev_jwt(
+        tenant_id=DEFAULT_TENANT_ID,
+        user_id="svc_admin",
+        acl_roles=["public", "engineer", "support", "admin"],
+        audience=DEFAULT_RESOURCE_AUD,
+    )
+    admin_client = MeowWikiClient(
+        base_url="http://127.0.0.1:8020",
+        bearer_token=admin_token,
+        transport=httpx.ASGITransport(app=app),
+    )
+    rb = await admin_client.rollback_revision(slug=slug, version=orig_ver)
     assert rb["rolled_back"] is True and rb["restored_from_version"] == orig_ver
 
     # 5. RemoteRagFallbackClient (independent aud=meowrag, zero Token Passthrough!)

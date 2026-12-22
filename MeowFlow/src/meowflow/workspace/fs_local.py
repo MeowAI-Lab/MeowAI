@@ -100,10 +100,27 @@ class LocalWorkspaceFilesystem:
                 f"Protected workspace path '{rel_path}' is blocked.",
                 rule_id="WORKSPACE_PROTECTED_PATH",
             )
-        # Reject any symlink component inside the workspace before resolution!
+        # Reject any symlink component inside the workspace before resolution (both relative & absolute)!
         raw_candidate = Path(rel_path)
         if raw_candidate.is_absolute():
             candidate = raw_candidate
+            try:
+                rel_parts = candidate.relative_to(self._root).parts
+            except ValueError:
+                rel_parts = ()
+            walk = self._root
+            for part in rel_parts:
+                if part == "..":
+                    raise PolicyDeniedError(
+                        f"Parent traversal '..' forbidden in workspace path '{rel_path}'.",
+                        rule_id="WORKSPACE_TRAVERSAL_DENY",
+                    )
+                walk = walk / part
+                if walk.is_symlink():
+                    raise PolicyDeniedError(
+                        f"Symlink component blocked in workspace path '{rel_path}'.",
+                        rule_id="WORKSPACE_SYMLINK_DENY",
+                    )
         else:
             candidate = self._root / raw_candidate
             walk = self._root
@@ -200,9 +217,17 @@ class LocalWorkspaceFilesystem:
                 expected_mtime_ms=expected_mtime_ms,
             )
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, target)
+        import tempfile as _tempfile
+
+        fd, tmp_name = _tempfile.mkstemp(prefix=f".{target.name}.tmp.", dir=str(target.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         new_mtime = int(target.stat().st_mtime_ns // 1_000_000)
         self.read_tracker.mark_read(rel, new_mtime)
         return {
@@ -409,12 +434,15 @@ class WorkspaceCheckpointer:
         return (self._root / ".git").exists()
 
     def _capture_snapshot_sync(self, checkpoint_id: str) -> str:
+        if not re.match(r"^[A-Za-z0-9._-]{1,128}$", checkpoint_id) or ".." in checkpoint_id:
+            raise PolicyDeniedError(f"Invalid checkpoint_id '{checkpoint_id}'.", rule_id="INVALID_CHECKPOINT_ID")
         if self._is_git_repo():
             index_file = self._root / ".git" / f"meowflow_idx_{checkpoint_id}"
             env = {**os.environ, "GIT_INDEX_FILE": str(index_file)}
             try:
+                # Exclude protected files (.env, *.pem, id_rsa*) so secrets are never staged into git objects!
                 subprocess.run(
-                    ["git", "add", "-A"],
+                    ["git", "add", "-A", "--", ".", ":(exclude).env", ":(exclude).env.*", ":(exclude)*.pem", ":(exclude)id_rsa*"],
                     cwd=str(self._root),
                     env=env,
                     check=True,
@@ -451,12 +479,19 @@ class WorkspaceCheckpointer:
     def _restore_snapshot_sync(self, checkpoint_id: str) -> None:
         if checkpoint_id in self._git_refs and self._is_git_repo():
             tree = self._git_refs[checkpoint_id]
-            subprocess.run(
-                ["git", "read-tree", "--reset", "-u", tree],
-                cwd=str(self._root),
-                check=True,
-                capture_output=True,
-            )
+            index_file = self._root / ".git" / f"meowflow_restore_idx_{checkpoint_id}"
+            env = {**os.environ, "GIT_INDEX_FILE": str(index_file)}
+            try:
+                subprocess.run(
+                    ["git", "read-tree", "--reset", "-u", tree],
+                    cwd=str(self._root),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                )
+            finally:
+                if index_file.exists():
+                    index_file.unlink()
             return
         if checkpoint_id not in self._snapshots:
             raise KeyError(f"Workspace checkpoint '{checkpoint_id}' not found")

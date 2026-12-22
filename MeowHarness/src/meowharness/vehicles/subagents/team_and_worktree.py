@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -144,7 +145,11 @@ class WorktreeManager:
         self._bindings: dict[str, WorktreeBinding] = {}
 
     def create_binding(self, *, thread_id: str, branch: str) -> WorktreeBinding:
-        wt_path = self._base / f"wt_{thread_id}"
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", thread_id) or ".." in thread_id:
+            raise PolicyDeniedError(f"Invalid thread_id '{thread_id}' (path traversal blocked).", rule_id="WORKTREE_INVALID_ID")
+        wt_path = (self._base / f"wt_{thread_id}").resolve()
+        if not wt_path.is_relative_to(self._base):
+            raise PolicyDeniedError(f"Worktree path escapes base_dir for '{thread_id}'.", rule_id="WORKTREE_INVALID_ID")
         wt_path.mkdir(parents=True, exist_ok=True)
         binding = WorktreeBinding(thread_id=thread_id, branch=branch, path=wt_path, active=True)
         self._bindings[thread_id] = binding

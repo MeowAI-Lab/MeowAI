@@ -15,9 +15,9 @@ from meowflow.domain.ports import ClockPort, SystemClock
 from meowflow.graph.durable.base import CheckpointRecord, PendingWriteRecord
 
 DBOS_PG16_SCHEMA_SQL = """
--- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with RLS + Advisory Locks)
+-- MeowFlow DBOS-compatible PostgreSQL 16 Durable Execution Schema (with FORCE RLS + WITH CHECK + NULLIF)
 CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
     parent_checkpoint_id TEXT,
@@ -29,22 +29,22 @@ CREATE TABLE IF NOT EXISTS meowflow_checkpoints (
     generation BIGINT NOT NULL DEFAULT 1,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     seq BIGSERIAL PRIMARY KEY,
-    UNIQUE(thread_id, checkpoint_id)
+    UNIQUE(tenant_id, thread_id, checkpoint_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_checkpoint_writes (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     checkpoint_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     node_name TEXT NOT NULL,
     writes_json JSONB NOT NULL,
     created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY(thread_id, checkpoint_id, task_id)
+    PRIMARY KEY(tenant_id, thread_id, checkpoint_id, task_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     channel_name TEXT NOT NULL,
     step INTEGER NOT NULL,
@@ -53,35 +53,77 @@ CREATE TABLE IF NOT EXISTS meowflow_delta_logs (
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_outbox_idempotency (
-    tenant_id TEXT NOT NULL DEFAULT current_setting('app.current_tenant_id', true),
-    idempotency_key TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
+    idempotency_key TEXT NOT NULL,
     action_digest TEXT NOT NULL,
     result_json JSONB NOT NULL,
-    committed_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    committed_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY(tenant_id, idempotency_key)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_thread_blocks (
-    thread_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
+    thread_id TEXT NOT NULL,
     reason TEXT NOT NULL,
-    blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    blocked_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY(tenant_id, thread_id)
 );
 
 CREATE TABLE IF NOT EXISTS meowflow_patched_markers (
+    tenant_id TEXT NOT NULL DEFAULT NULLIF(current_setting('app.current_tenant_id', true), ''),
     thread_id TEXT NOT NULL,
     change_id TEXT NOT NULL,
-    PRIMARY KEY(thread_id, change_id)
+    PRIMARY KEY(tenant_id, thread_id, change_id)
 );
 
 ALTER TABLE meowflow_checkpoints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_checkpoints FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints;
 CREATE POLICY meowflow_checkpoints_tenant_isolation ON meowflow_checkpoints
-    USING (tenant_id = current_setting('app.current_tenant_id', true));
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+ALTER TABLE meowflow_checkpoint_writes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_checkpoint_writes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes;
+CREATE POLICY meowflow_checkpoint_writes_tenant_isolation ON meowflow_checkpoint_writes
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+ALTER TABLE meowflow_delta_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_delta_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs;
+CREATE POLICY meowflow_delta_logs_tenant_isolation ON meowflow_delta_logs
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+ALTER TABLE meowflow_outbox_idempotency ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_outbox_idempotency FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency;
+CREATE POLICY meowflow_outbox_idempotency_tenant_isolation ON meowflow_outbox_idempotency
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+ALTER TABLE meowflow_thread_blocks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_thread_blocks FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks;
+CREATE POLICY meowflow_thread_blocks_tenant_isolation ON meowflow_thread_blocks
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
+
+ALTER TABLE meowflow_patched_markers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE meowflow_patched_markers FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers;
+CREATE POLICY meowflow_patched_markers_tenant_isolation ON meowflow_patched_markers
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
 """
 
 
-def pg_advisory_lock_key(thread_id: str) -> int:
+def pg_advisory_lock_key(thread_id: str, *, tenant_id: str = "") -> int:
     """Deterministic signed 64-bit key for PostgreSQL pg_advisory_xact_lock(key)."""
-    digest = hashlib.sha256(thread_id.encode("utf-8")).digest()[:8]
+    scoped = f"{tenant_id}:{thread_id}" if tenant_id else thread_id
+    digest = hashlib.sha256(scoped.encode("utf-8")).digest()[:8]
     return int(struct.unpack(">q", digest)[0])
 
 
@@ -263,6 +305,8 @@ class DBOSPostgresRuntime:
                 self._deltas[(target_thread_id, ch_name)] = [
                     (step, copy.deepcopy(delta)) for step, delta in items if step <= max_step
                 ]
+        if source_thread_id in self._patches:
+            self._patches[target_thread_id] = set(self._patches[source_thread_id])
         return copied[-1].checkpoint_id
 
     async def mark_lineage_blocked(self, *, thread_id: str, reason: str) -> None:

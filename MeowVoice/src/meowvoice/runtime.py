@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from meowvoice.codecs.audio import pcm16_rms_level, synthesize_sine_pcm16
 from meowvoice.codecs.video import VideoFrameSampler
-from meowvoice.config import EngineMode, VoiceSettings
+from meowvoice.config import EngineMode, RuntimeProfile, VoiceSettings
 from meowvoice.context import (
     AntiMuteAudioCompactor,
     ExternalDstStore,
@@ -93,6 +94,11 @@ class VoiceSessionContext:
     )
     turns: list[CompactionTurn] = field(default_factory=list)
     active_webrtc_call_id: str | None = None
+    initiator_id: str | None = None
+    # Per-session isolated engines (NEVER shared as global singletons across concurrent tenants!)
+    s2s_engine: NativeS2SEngine = field(default_factory=lambda: NativeS2SEngine(provider="offline_s2s"))
+    cascade_engine: StreamingCascadeEngine = field(default_factory=StreamingCascadeEngine)
+    scripted_engine: ScriptedRealtimeVoiceModel = field(default_factory=ScriptedRealtimeVoiceModel)
 
 
 class MeowVoiceRuntime:
@@ -102,11 +108,16 @@ class MeowVoiceRuntime:
         self,
         settings: VoiceSettings | None = None,
         *,
-        allow_live_siblings: bool = False,
+        allow_live_siblings: bool | None = None,
         domain_config: VoiceDomainConfig | None = None,
     ) -> None:
         self.settings = settings or VoiceSettings()
         self.domain_config = domain_config or VoiceDomainConfig()
+        effective_live_siblings = (
+            allow_live_siblings
+            if allow_live_siblings is not None
+            else (self.settings.profile == RuntimeProfile.PRODUCTION)
+        )
         self.media_worker = IsolatedMediaWorker(
             max_inflight_packets=self.settings.media_worker_max_inflight_packets,
             max_inflight_bytes=self.settings.media_worker_max_inflight_bytes,
@@ -114,6 +125,14 @@ class MeowVoiceRuntime:
             openblas_threads=self.settings.openblas_num_threads,
         )
         self.session_registry = CrossReplicaSessionRegistry(replica_id=self.settings.replica_id)
+        self.redis_session_store: Any | None = None
+        if self.settings.redis_url:
+            try:
+                from meowvoice.transport.realtime_bridges import RedisVoiceSessionStore
+
+                self.redis_session_store = RedisVoiceSessionStore.from_url(self.settings.redis_url)
+            except Exception:  # noqa: BLE001
+                self.redis_session_store = None
         self.control_bus = AudioStrippedControlBus()
         self.webrtc = WebRtcSidebandGateway()
         self.telnyx_verifier = ReplayProtectedTelnyxVerifier(
@@ -132,6 +151,7 @@ class MeowVoiceRuntime:
             self.dst_store,
             unclassified_silence_settle_ms=self.settings.unclassified_silence_settle_ms,
         )
+        # Keep compatibility references for callers inspecting runtime attributes, while sessions use isolated instances
         self.s2s_engine = NativeS2SEngine(provider="offline_s2s")
         self.cascade_engine = StreamingCascadeEngine()
         self.scripted_engine = ScriptedRealtimeVoiceModel()
@@ -147,8 +167,14 @@ class MeowVoiceRuntime:
             enable_first_turn_prefetch=self.settings.enable_first_turn_heavy_prefetch,
         )
         self.telemetry = VoiceTelemetryCollector(privacy_mode=self.settings.telemetry_privacy_mode)
-        self.siblings = SixSiblingClientHub(self.settings, allow_live_http=allow_live_siblings)
+        self.siblings = SixSiblingClientHub(self.settings, allow_live_http=effective_live_siblings)
         self._sessions: dict[str, VoiceSessionContext] = {}
+
+    async def aclose(self) -> None:
+        self.media_worker.close()
+        if self.redis_session_store is not None:
+            with contextlib.suppress(Exception):
+                await self.redis_session_store.close()
 
     async def create_session(
         self,
@@ -158,6 +184,7 @@ class MeowVoiceRuntime:
         engine_mode: EngineMode | None = None,
         audio_format: AudioFormat | None = None,
         session_id: str | None = None,
+        initiator_id: str | None = None,
     ) -> VoiceSessionContext:
         if not self.kill_switch.state.allow_inbound_ai_voice():
             raise RuntimeError("KILL_SWITCH_GLOBAL_ACTIVE: transfer caller directly to human agent")
@@ -177,6 +204,7 @@ class MeowVoiceRuntime:
             engine_mode=mode,
             audio_format=fmt,
             trace_id=f"tr_{uuid.uuid4().hex[:16]}",
+            initiator_id=initiator_id,
             vad=ProvisionalVadEngine(
                 audio_format=fmt,
                 onset_padding_seconds=self.settings.vad_onset_padding_seconds,
@@ -218,14 +246,23 @@ class MeowVoiceRuntime:
                 session_id=sid, hard_cap_usd=self.settings.session_budget_fraction
             ),
         )
+        if len(self._sessions) >= 5_000:
+            self._sessions.pop(next(iter(self._sessions)), None)
         self._sessions[sid] = ctx
         await self.session_registry.claim_session(sid, replica_id=self.settings.replica_id)
         await self.dst_store.get_or_create(sid, tenant_id=tenant_id)
+        if self.redis_session_store is not None:
+            with contextlib.suppress(Exception):
+                await self.redis_session_store.save_session(
+                    sid,
+                    {"session_id": sid, "tenant_id": tenant_id, "direction": direction, "status": "active"},
+                )
 
         transparency = build_ai_transparency_metadata(
             session_id=sid,
             disclosure_enabled=self.settings.ai_voice_disclosure_enabled,
             watermark_enabled=self.settings.watermark_enabled,
+            watermark_label=self.domain_config.watermark_label,
             inference_geo=self.settings.inference_geo,
             zero_data_retention=self.settings.zero_data_retention,
         )
@@ -268,11 +305,27 @@ class MeowVoiceRuntime:
     ) -> dict[str, Any]:
         """Process one full realtime voice turn across security, PCI, engines, tools, compaction & OTel."""
         ctx = self.get_session(session_id)
+        if ctx.status == "closed":
+            raise PermissionError("SESSION_CLOSED: cannot process turns on a closed voice session")
         if not self.kill_switch.state.allow_inbound_ai_voice():
             return {
                 "blocked": True,
                 "reason": "KILL_SWITCH_GLOBAL_ACTIVE",
                 "spoken_text": "当前语音服务已进入应急保护模式，正在为您转接人工坐席。",
+            }
+        if ctx.direction == "outbound" and not self.kill_switch.state.allow_outbound_or_l2_writes():
+            return {
+                "blocked": True,
+                "reason": "KILL_SWITCH_OUTBOUND_PAUSED",
+                "spoken_text": "外呼业务当前已暂停，请稍后再试。",
+            }
+        # Mute-Toggle Privacy Redline: NEVER retain audio or invoke model while user is muted!
+        if ctx.mute.is_muted:
+            return {
+                "blocked": True,
+                "muted": True,
+                "reason": "MIC_MUTED_PRIVACY_REDLINE",
+                "spoken_text": "",
             }
 
         # 1. Guardian audio prompt injection screen
@@ -324,10 +377,10 @@ class MeowVoiceRuntime:
         # 5. Choose per-message effort (preserves KV cache, avoids disabling Thinking)
         effort = self.sla_governor.choose_message_effort(utterance)
 
-        # 6. Run selected realtime engine
+        # 6. Run per-session isolated realtime engine
         engine_out: EngineTurnOutput
         if use_scripted:
-            engine_out = await self.scripted_engine.process_turn(
+            engine_out = await ctx.scripted_engine.process_turn(
                 session_id=session_id,
                 user_text=utterance,
                 user_audio=raw_audio,
@@ -336,7 +389,7 @@ class MeowVoiceRuntime:
                 revision=revision,
             )
         elif ctx.engine_mode == EngineMode.STREAMING_CASCADE:
-            engine_out = await self.cascade_engine.process_turn(
+            engine_out = await ctx.cascade_engine.process_turn(
                 session_id=session_id,
                 user_text=utterance,
                 user_audio=raw_audio,
@@ -345,7 +398,7 @@ class MeowVoiceRuntime:
                 revision=revision,
             )
         else:
-            engine_out = await self.s2s_engine.process_turn(
+            engine_out = await ctx.s2s_engine.process_turn(
                 session_id=session_id,
                 user_text=utterance,
                 user_audio=raw_audio,
@@ -404,8 +457,12 @@ class MeowVoiceRuntime:
                 for cit in citations:
                     self.control_bus.publish(session_id, "citation_ready", cit, revision=revision)
 
-            # L2 cryptographic approval trigger for high-risk voice actions
-            if requires_l2 and self.kill_switch.state.allow_outbound_or_l2_writes():
+            # L2 cryptographic approval trigger for high-risk voice actions (NEVER create if turn was stale-discarded!)
+            if (
+                not deleg.stale_discarded
+                and requires_l2
+                and self.kill_switch.state.allow_outbound_or_l2_writes()
+            ):
                 pending_approval = self.approval_bridge.create_approval_ticket(
                     session_id=session_id,
                     tenant_id=ctx.tenant_id,
@@ -416,6 +473,7 @@ class MeowVoiceRuntime:
                     voice_prompt="该高危操作已推送审批控制面，等待主管加密审批后执行。",
                 )
                 ctx.status = "awaiting_approval"
+                # NEVER broadcast raw `hmac_challenge` over unprivileged caller SSE!
                 self.control_bus.publish(
                     session_id,
                     "approval_required",
@@ -425,7 +483,6 @@ class MeowVoiceRuntime:
                         "tool_name": pending_approval.tool_name,
                         "plan_hash": pending_approval.plan_hash,
                         "action_digest": pending_approval.action_digest,
-                        "hmac_challenge": pending_approval.hmac_challenge,
                         "args": pending_approval.args,
                     },
                     revision=revision,
@@ -474,7 +531,12 @@ class MeowVoiceRuntime:
         ctx.turns = compact_res.active_turns
 
         # 11. Exact Fraction USD budget charge (SERVER span only) & OTel Waterfall
-        in_sec = ctx.audio_format.ms_for_bytes(len(raw_audio)) / 1000.0
+        # Synthesized `raw_audio` is PCM16 at ctx.audio_format.sample_rate_hz (2 bytes/sample),
+        # so compute PCM16 duration directly when user_audio was not supplied in wire codec!
+        if user_audio is None:
+            in_sec = len(raw_audio) / float(max(1, ctx.audio_format.sample_rate_hz * 2))
+        else:
+            in_sec = ctx.audio_format.ms_for_bytes(len(raw_audio)) / 1000.0
         out_sec = ctx.audio_format.ms_for_bytes(len(out_audio_bytes)) / 1000.0
         ctx.budget.charge_audio_seconds(
             input_seconds=in_sec,
@@ -509,6 +571,19 @@ class MeowVoiceRuntime:
             },
             revision=revision,
         )
+        if pending_approval is None:
+            self.control_bus.publish(
+                session_id,
+                "run_completed",
+                {"reason": "turn_completed", "item_id": engine_out.item_id},
+                revision=revision,
+            )
+
+        safe_pending: dict[str, Any] | None = None
+        if pending_approval is not None:
+            safe_pending = pending_approval.model_dump()
+            # NEVER leak raw `hmac_challenge` to unprivileged requester response!
+            safe_pending.pop("hmac_challenge", None)
 
         return {
             "session_id": session_id,
@@ -520,7 +595,7 @@ class MeowVoiceRuntime:
             "output_level_rms": output_rms,
             "pci_recording_paused": pci_triggered or ctx.pci_gate.paused_for_pci,
             "citations": citations,
-            "pending_approval": pending_approval.model_dump() if pending_approval else None,
+            "pending_approval": safe_pending,
             "waterfall": waterfall.model_dump(),
             "budget": ctx.budget.snapshot(),
         }
@@ -534,6 +609,8 @@ class MeowVoiceRuntime:
     ) -> dict[str, Any]:
         """Handle Provisional VAD noise rollback vs confirmed barge-in with CJK truncation."""
         ctx = self.get_session(session_id)
+        if ctx.status == "closed":
+            raise PermissionError("SESSION_CLOSED: cannot barge-in on a closed session")
         if played_ms is not None and ctx.playback.active_item_id:
             ctx.playback.report_browser_worklet_cursor(
                 item_id=ctx.playback.active_item_id,
@@ -567,11 +644,18 @@ class MeowVoiceRuntime:
         new_rev = await self.dst_store.persist_revision_bump(session_id)
         trunc_record, fade_tail = ctx.playback.commit_barge_in_truncation(revision=new_rev)
         if trunc_record is not None:
-            await self.s2s_engine.cancel_and_truncate(
-                item_id=trunc_record.item_id,
-                content_index=trunc_record.content_index,
-                audio_end_ms=trunc_record.audio_end_ms,
-            )
+            if ctx.engine_mode == EngineMode.STREAMING_CASCADE:
+                await ctx.cascade_engine.cancel_and_truncate(
+                    item_id=trunc_record.item_id,
+                    content_index=trunc_record.content_index,
+                    audio_end_ms=trunc_record.audio_end_ms,
+                )
+            else:
+                await ctx.s2s_engine.cancel_and_truncate(
+                    item_id=trunc_record.item_id,
+                    content_index=trunc_record.content_index,
+                    audio_end_ms=trunc_record.audio_end_ms,
+                )
         ctx.vad.reset_turn()
         self.control_bus.publish(
             session_id,
@@ -598,33 +682,71 @@ class MeowVoiceRuntime:
         decision: Literal["approved", "rejected"],
         hmac_challenge: str,
         expected_plan_hash: str | None = None,
+        approver_id: str | None = None,
+        approver_key_id: str | None = None,
+        ed25519_signature_b64url: str | None = None,
     ) -> dict[str, Any]:
         ctx = self.get_session(session_id)
+        if ctx.status == "closed":
+            return {"ok": False, "code": "SESSION_CLOSED"}
+        if ctx.status != "awaiting_approval":
+            return {"ok": False, "code": f"SESSION_NOT_AWAITING_APPROVAL:{ctx.status}"}
+        if not self.kill_switch.state.allow_inbound_ai_voice():
+            return {"ok": False, "code": "KILL_SWITCH_GLOBAL_ACTIVE"}
+        if decision == "approved" and not self.kill_switch.state.allow_outbound_or_l2_writes():
+            return {"ok": False, "code": "KILL_SWITCH_L2_WRITES_DISABLED"}
+        if approver_id is not None and ctx.initiator_id is not None and approver_id == ctx.initiator_id:
+            return {"ok": False, "code": "SOD_SELF_APPROVAL_DENIED"}
+
         ok, code, ticket = self.approval_bridge.verify_and_resolve(
             ticket_id=ticket_id,
             decision=decision,
             hmac_challenge=hmac_challenge,
             expected_plan_hash=expected_plan_hash,
+            expected_session_id=session_id,
+            approver_key_id=approver_key_id,
+            ed25519_signature_b64url=ed25519_signature_b64url,
         )
         if not ok or ticket is None:
             return {"ok": False, "code": code}
 
         ctx.status = "active"
-        flow_res = await self.siblings.execute_meowflow_sop(
-            session_id=session_id,
-            action=ticket.tool_name,
-            args=ticket.args,
-            approved=(decision == "approved"),
-        )
-        spoken = (
-            str(flow_res.data.get("summary", "审批已通过，操作已完成。"))
-            if decision == "approved"
-            else "值班主管已拒绝本次高危操作审批申请，我将为您转接人工沟通替代方案。"
-        )
+        if decision == "rejected":
+            spoken = "值班主管已拒绝本次高危操作审批申请，我将为您转接人工沟通替代方案。"
+            self.control_bus.publish(
+                session_id,
+                "text_delta",
+                {"delta": spoken, "approval_status": "rejected", "ticket_id": ticket_id},
+            )
+            self.control_bus.publish(
+                session_id,
+                "run_completed",
+                {"reason": "approval_rejected", "ticket_id": ticket_id},
+            )
+            return {"ok": True, "code": code, "spoken_text": spoken, "flow_result": {"status": "rejected"}}
+
+        try:
+            flow_res = await self.siblings.execute_meowflow_sop(
+                session_id=session_id,
+                action=ticket.tool_name,
+                args=ticket.args,
+                approved=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Mark indeterminate so partial/unknown execution is audited cleanly
+            ticket.status = "expired"
+            return {"ok": False, "code": f"SOP_EXECUTION_INDETERMINATE:{type(exc).__name__}"}
+
+        spoken = str(flow_res.data.get("summary", "审批已通过，操作已完成。"))
         self.control_bus.publish(
             session_id,
             "text_delta",
             {"delta": spoken, "approval_status": decision, "ticket_id": ticket_id},
+        )
+        self.control_bus.publish(
+            session_id,
+            "run_completed",
+            {"reason": "approval_approved", "ticket_id": ticket_id},
         )
         return {"ok": True, "code": code, "spoken_text": spoken, "flow_result": flow_res.data}
 
@@ -632,9 +754,14 @@ class MeowVoiceRuntime:
         ctx = self.get_session(session_id)
         ctx.status = "closed"
         ctx.playback.stop_playback()
+        self.approval_bridge.expire_session_tickets(session_id)
         if ctx.active_webrtc_call_id:
             self.webrtc.hang_up(ctx.active_webrtc_call_id, ignore_ended_call=True)
+            ctx.active_webrtc_call_id = None
         await self.session_registry.release_session(session_id, replica_id=self.settings.replica_id)
+        if self.redis_session_store is not None:
+            with contextlib.suppress(Exception):
+                await self.redis_session_store.delete_session(session_id)
         self.control_bus.publish(session_id, "run_completed", {"reason": "closed"})
         self.control_bus.close_session_streams(session_id)
         return await self.summarize_session(session_id)

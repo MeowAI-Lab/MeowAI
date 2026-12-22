@@ -40,7 +40,7 @@ async def test_fraction_exact_pricing_never_double_counts_reasoning_tokens() -> 
 async def test_budget_pre_reservation_settle_and_hard_limit() -> None:
     budget = RunBudgetController(limit_usd="0.02")
     res = await budget.reserve(
-        model_id="mock-lighting-v1",
+        model_id="mock-rag-v1",
         estimated_input_tokens=500,
         max_output_tokens=1_000,
     )
@@ -52,7 +52,7 @@ async def test_budget_pre_reservation_settle_and_hard_limit() -> None:
     # Second concurrent call exceeding remaining must be rejected BEFORE provider call
     with pytest.raises(BudgetExceededError):
         await budget.reserve(
-            model_id="mock-lighting-v1",
+            model_id="mock-rag-v1",
             estimated_input_tokens=500,
             max_output_tokens=1_000,
         )
@@ -77,7 +77,7 @@ async def test_budget_fail_closed_no_refund_on_exception_or_incomplete() -> None
 
     provider = MockLLMProvider(scripted_handler=boom_handler)
     req = LLMRequest(
-        model_id="mock-lighting-v1",
+        model_id="mock-rag-v1",
         messages=[Message(role="user", content="测试超时")],
         max_output_tokens=1000,
     )
@@ -99,10 +99,10 @@ async def test_budget_fail_closed_on_incomplete_status() -> None:
     budget = RunBudgetController(limit_usd="0.10")
 
     def incomplete_handler(_req: LLMRequest, _n: int) -> LLMResponse:
-        return LLMResponse(content="partial...", status="incomplete", model_id="mock-lighting-v1")
+        return LLMResponse(content="partial...", status="incomplete", model_id="mock-rag-v1")
 
     req = LLMRequest(
-        model_id="mock-lighting-v1",
+        model_id="mock-rag-v1",
         messages=[Message(role="user", content="测试未完成响应")],
         max_output_tokens=512,
     )

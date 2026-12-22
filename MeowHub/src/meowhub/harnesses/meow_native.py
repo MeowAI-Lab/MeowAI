@@ -8,6 +8,7 @@ from meowhub.config import ManagedHardLocks
 from meowhub.crypto.bridge_auth import HostBridgeKeyPair
 from meowhub.harnesses.base import (
     BaseHarnessV1Adapter,
+    HarnessCapabilityError,
     HarnessSessionHandle,
     resolve_native_permission_config,
 )
@@ -56,6 +57,8 @@ class MeowHarnessAdapter(BaseHarnessV1Adapter):
         *,
         prompt: str,
     ) -> list[HarnessEventFrame]:
+        if not handle.bridge_hello_received:
+            raise HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello")
         item_id = f"mh_{uuid.uuid4().hex[:10]}"
         return [
             handle.emit("item_started", {"item_id": item_id, "harness": "meowharness"}),
@@ -119,6 +122,8 @@ class MeowFlowAdapter(BaseHarnessV1Adapter):
         *,
         prompt: str,
     ) -> list[HarnessEventFrame]:
+        if not handle.bridge_hello_received:
+            raise HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello")
         item_id = f"mf_{uuid.uuid4().hex[:10]}"
         return [
             handle.emit("item_started", {"item_id": item_id, "harness": "meowflow"}),
@@ -176,6 +181,8 @@ class ScriptedHarnessAdapter(BaseHarnessV1Adapter):
         *,
         prompt: str,
     ) -> list[HarnessEventFrame]:
+        if not handle.bridge_hello_received:
+            raise HarnessCapabilityError("Cannot send prompt before Ed25519 bridge-hello")
         item_id = f"scr_{uuid.uuid4().hex[:10]}"
         return [
             handle.emit("item_started", {"item_id": item_id, "harness": "scripted"}),

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import signal
 import socket
 import sys
 import tarfile
+import tempfile
+import time
 import urllib.parse
 import zipfile
 from collections.abc import Awaitable, Callable, Sequence
@@ -64,11 +68,27 @@ class PendingStartJournal:
     journal_dir: Path
 
     def _path(self, sandbox_id: str) -> Path:
-        return self.journal_dir / f"pending_{sandbox_id}.json"
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", sandbox_id) or ".." in sandbox_id:
+            raise PolicyDeniedError(f"Invalid sandbox_id '{sandbox_id}'.", rule_id="INVALID_SANDBOX_ID")
+        base = self.journal_dir.resolve()
+        cand = (base / f"pending_{sandbox_id}.json").resolve()
+        if not cand.is_relative_to(base):
+            raise PolicyDeniedError(f"Sandbox journal path escape: '{sandbox_id}'.", rule_id="INVALID_SANDBOX_ID")
+        return cand
 
     def record_sync(self, sandbox_id: str, meta: dict[str, Any]) -> None:
         self.journal_dir.mkdir(parents=True, exist_ok=True)
-        self._path(sandbox_id).write_text(json.dumps({"sandbox_id": sandbox_id, **meta}), encoding="utf-8")
+        target = self._path(sandbox_id)
+        payload = json.dumps({"sandbox_id": sandbox_id, **meta})
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     def clear_sync(self, sandbox_id: str) -> None:
         p = self._path(sandbox_id)
@@ -160,20 +180,63 @@ class LocalOSSandboxBackend:
         return "local_os_sandbox"
 
     def build_seatbelt_profile(self) -> str:
+        root_str = str(self._root)
+        if any(ch in root_str for ch in ('"', "\\", "\n", "\r", "\x00", ")")):
+            raise PolicyDeniedError(
+                "Workspace root contains characters forbidden in Seatbelt S-expression profile.",
+                rule_id="SEATBELT_PATH_INJECTION",
+            )
         return (
             "(version 1)\n(deny default)\n(allow process*)\n(allow file-read*)\n(allow sysctl-read)\n"
-            f'(allow file-write* (subpath "{self._root}") (subpath "/tmp") (subpath "/private/tmp"))\n'
+            f'(allow file-write* (subpath "{root_str}") (subpath "/tmp") (subpath "/private/tmp"))\n'
             "(deny network*)\n"
         )
 
-    def build_wrapped_argv(self, argv: Sequence[str], *, target_os: str | None = None) -> list[str]:
+    def _resolve_cwd(self, cwd: str) -> Path:
+        cand = Path(cwd)
+        resolved = (cand if cand.is_absolute() else self._root / cand).resolve()
+        if not resolved.is_relative_to(self._root):
+            raise PolicyDeniedError(
+                f"Sandbox cwd '{cwd}' escapes workspace root.",
+                rule_id="SANDBOX_CWD_ESCAPE",
+            )
+        return resolved
+
+    def build_wrapped_argv(
+        self,
+        argv: Sequence[str],
+        *,
+        target_os: str | None = None,
+        cwd_path: Path | None = None,
+    ) -> list[str]:
         os_name = (target_os or platform.system()).lower()
+        effective_cwd = str(cwd_path or self._root)
         if os_name == "darwin":
             return ["sandbox-exec", "-p", self.build_seatbelt_profile(), "--", *argv]
         if os_name == "linux":
+            ro_binds: list[str] = []
+            for sys_dir in ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives"):
+                if Path(sys_dir).exists():
+                    ro_binds.extend(["--ro-bind", sys_dir, sys_dir])
             return [
-                "bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent",
-                "--bind", str(self._root), str(self._root), "--", *argv,
+                "bwrap",
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+                *ro_binds,
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--bind",
+                str(self._root),
+                str(self._root),
+                "--chdir",
+                effective_cwd,
+                "--",
+                *argv,
             ]
         if self._allow_unsandboxed_dev:
             return list(argv)
@@ -209,13 +272,13 @@ class LocalOSSandboxBackend:
     async def exec_shell(
         self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
-        del cwd
         if self._closed:
             raise RuntimeError("LocalOSSandboxBackend closed")
         if not self._probed:
             await self.reset()
+        resolved_cwd = self._resolve_cwd(cwd)
         env = build_minimal_sandbox_env(str(self._root))
-        wrapped = self.build_wrapped_argv(argv)
+        wrapped = self.build_wrapped_argv(argv, cwd_path=resolved_cwd)
         self.last_wrapped_argv = tuple(wrapped)
         if self._runner is not None:
             return await self._runner(wrapped, env, timeout_seconds)
@@ -226,7 +289,7 @@ class LocalOSSandboxBackend:
         )
         proc = await asyncio.create_subprocess_exec(
             *exec_argv,
-            cwd=str(self._root),
+            cwd=str(resolved_cwd),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -236,7 +299,8 @@ class LocalOSSandboxBackend:
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
         except TimeoutError:
             if sys.platform != "win32":
-                os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             else:
                 proc.kill()
             await proc.wait()
@@ -293,7 +357,8 @@ class DockerCliSandboxRunner:
             out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
         except TimeoutError:
             if sys.platform != "win32":
-                os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             else:
                 proc.kill()
             await proc.wait()
@@ -348,12 +413,17 @@ class HardenedDockerSandboxBackend:
     def backend_name(self) -> str:
         return "hardened_docker_sandbox"
 
-    def build_docker_argv(self, inner_argv: Sequence[str]) -> list[str]:
+    def build_docker_argv(self, inner_argv: Sequence[str], *, cwd: str = ".") -> list[str]:
         mount_args: list[str] = []
         if self.workspace_mount is not None:
-            mount_args = ["-v", f"{self.workspace_mount}:/workspace:rw", "-w", "/workspace"]
+            norm_cwd = cwd.strip().lstrip("/")
+            if ".." in Path(norm_cwd).parts:
+                raise PolicyDeniedError(f"Docker sandbox cwd '{cwd}' escapes workspace.", rule_id="SANDBOX_CWD_ESCAPE")
+            container_wd = "/workspace" if norm_cwd in ("", ".") else f"/workspace/{norm_cwd}"
+            mount_args = ["-v", f"{self.workspace_mount}:/workspace:rw", "-w", container_wd]
+        unique_name = f"mh_{re.sub(r'[^A-Za-z0-9_.-]', '_', self.sandbox_id)}_{secrets.token_hex(4)}"
         return [
-            "docker", "run", "--rm", "--name", f"mh_{self.sandbox_id}",
+            "docker", "run", "--rm", "--name", unique_name,
             *MANDATORY_DOCKER_HARDENING_FLAGS,
             "--user", "10001:10001", "--cpus", "1.0", "--memory", "512m",
             *mount_args,
@@ -391,10 +461,9 @@ class HardenedDockerSandboxBackend:
     async def exec_shell(
         self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
     ) -> dict[str, Any]:
-        del cwd
         if self._closed:
             raise RuntimeError("HardenedDockerSandboxBackend closed")
-        docker_argv = self.build_docker_argv(argv)
+        docker_argv = self.build_docker_argv(argv, cwd=cwd)
         env = build_minimal_sandbox_env()
         if self._runner is not None:
             return await self._runner(docker_argv, env, timeout_seconds)
@@ -408,9 +477,17 @@ class HardenedDockerSandboxBackend:
 class StandbyPrewarmPool:
     available_ids: list[str] = field(default_factory=lambda: ["warm_vm_1", "warm_vm_2"])
     leased_ids: set[str] = field(default_factory=set)
+    _seq: int = 0
 
     def acquire(self, prefix: str = "vm") -> str:
-        vm_id = self.available_ids.pop(0) if self.available_ids else f"{prefix}_{len(self.leased_ids) + 1}"
+        if self.available_ids:
+            vm_id = self.available_ids.pop(0)
+        else:
+            self._seq += 1
+            vm_id = f"{prefix}_{self._seq}"
+            while vm_id in self.leased_ids:
+                self._seq += 1
+                vm_id = f"{prefix}_{self._seq}"
         self.leased_ids.add(vm_id)
         return vm_id
 
@@ -442,6 +519,11 @@ class MicroVMSandboxBackend:
         return f"microvm_{self.provider}"
 
     async def reset(self) -> dict[str, Any]:
+        if self.leased_vm_id is not None:
+            self.pool.destroy(self.leased_vm_id)
+            if self._journal is not None:
+                await self._journal.clear(self.leased_vm_id)
+            self.leased_vm_id = None
         self._closed = False
         self._steps = 0
         self.leased_vm_id = self.pool.acquire(self.provider)
@@ -556,27 +638,53 @@ class DnsPinningSsrfGuard:
         return host, ips[0], port
 
 
+    async def validate_and_pin_async(self, url: str) -> tuple[str, str, int]:
+        return await asyncio.to_thread(self.validate_and_pin, url)
+
+
 class ZeroCredentialEgressProxy:
-    """Host-only credential injection proxy via 256-bit single-job tunnel token."""
+    """Host-only credential injection proxy via 256-bit single-job tunnel token with TTL & revocation."""
 
     def __init__(
         self,
         *,
         ssrf_guard: DnsPinningSsrfGuard,
         host_credentials: dict[str, dict[str, str]] | None = None,
+        token_ttl_seconds: float = 3600.0,
+        max_tokens: int = 10_000,
     ) -> None:
         self.ssrf_guard = ssrf_guard
         self._creds = {k.lower(): dict(v) for k, v in (host_credentials or {}).items()}
-        self._tokens: dict[str, str] = {}
+        self._tokens: dict[str, tuple[str, float]] = {}
+        self._token_ttl = token_ttl_seconds
+        self._max_tokens = max_tokens
 
-    def open_tunnel(self, job_id: str) -> str:
+    def _prune_expired(self, now: float) -> None:
+        expired = [k for k, (_, exp) in self._tokens.items() if now >= exp]
+        for k in expired:
+            self._tokens.pop(k, None)
+
+    def open_tunnel(self, job_id: str, *, ttl_seconds: float | None = None) -> str:
+        now = time.monotonic()
+        self._prune_expired(now)
+        if len(self._tokens) >= self._max_tokens and job_id not in self._tokens:
+            self._tokens.pop(next(iter(self._tokens)))
         tok = secrets.token_hex(32)
-        self._tokens[job_id] = tok
+        self._tokens[job_id] = (tok, now + (ttl_seconds if ttl_seconds is not None else self._token_ttl))
         return tok
 
+    def close_tunnel(self, job_id: str) -> bool:
+        return self._tokens.pop(job_id, None) is not None
+
     def prepare_request(self, *, job_id: str, tunnel_token: str, url: str) -> tuple[str, dict[str, str]]:
-        expected = self._tokens.get(job_id)
-        if expected is None or not secrets.compare_digest(expected, tunnel_token):
+        entry = self._tokens.get(job_id)
+        if entry is None:
+            raise PolicyDeniedError("Invalid tunnel token.", rule_id="TUNNEL_AUTH_DENY")
+        expected, exp = entry
+        if time.monotonic() >= exp:
+            self._tokens.pop(job_id, None)
+            raise PolicyDeniedError("Tunnel token expired.", rule_id="TUNNEL_AUTH_EXPIRED")
+        if not secrets.compare_digest(expected, tunnel_token):
             raise PolicyDeniedError("Invalid tunnel token.", rule_id="TUNNEL_AUTH_DENY")
         host, pinned_ip, _ = self.ssrf_guard.validate_and_pin(url)
         return pinned_ip, dict(self._creds.get(host, {}))
@@ -597,28 +705,48 @@ class SafeArchiveGuard:
             if len(infos) > self.max_entries:
                 raise PolicyDeniedError("ZIP entry cap exceeded", rule_id="ZIP_ENTRY_CAP")
             for info in infos:
-                if info.filename.startswith("/") or ".." in info.filename.split("/"):
+                norm_name = info.filename.replace("\\", "/")
+                if "\\" in info.filename or norm_name.startswith("/") or ".." in norm_name.split("/"):
                     raise PolicyDeniedError(f"Zip-Slip blocked: {info.filename}", rule_id="ZIP_SLIP_DENY")
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     raise PolicyDeniedError(f"ZIP symlink blocked: {info.filename}", rule_id="ZIP_SYMLINK_DENY")
-                total += info.file_size
-                if total > self.max_uncompressed_bytes or (total / comp) > self.max_expansion_ratio:
-                    raise PolicyDeniedError("ZIP bomb blocked", rule_id="ZIP_BOMB_DENY")
+                with zf.open(info, "r") as member_fp:
+                    while True:
+                        chunk = member_fp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > self.max_uncompressed_bytes or (total / comp) > self.max_expansion_ratio:
+                            raise PolicyDeniedError("ZIP bomb blocked", rule_id="ZIP_BOMB_DENY")
                 names.append(info.filename)
         return names
 
     def validate_tar_bytes(self, raw_tar: bytes) -> list[str]:
+        comp = max(1, len(raw_tar))
         names: list[str] = []
         total = 0
         with tarfile.open(fileobj=BytesIO(raw_tar), mode="r:*") as tf:
-            for m in tf.getmembers():
-                if m.name.startswith("/") or ".." in m.name.split("/"):
+            members = tf.getmembers()
+            if len(members) > self.max_entries:
+                raise PolicyDeniedError("TAR entry cap exceeded", rule_id="TAR_ENTRY_CAP")
+            for m in members:
+                norm_name = m.name.replace("\\", "/")
+                if "\\" in m.name or norm_name.startswith("/") or ".." in norm_name.split("/"):
                     raise PolicyDeniedError(f"TAR traversal blocked: {m.name}", rule_id="TAR_TRAVERSAL_DENY")
                 if m.issym() or m.islnk():
                     raise PolicyDeniedError(f"TAR link smuggling blocked: {m.name}", rule_id="TAR_LINK_DENY")
-                total += m.size
-                if total > self.max_uncompressed_bytes:
-                    raise PolicyDeniedError("TAR byte cap exceeded", rule_id="TAR_BOMB_DENY")
+                if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                    raise PolicyDeniedError(f"TAR special device/FIFO blocked: {m.name}", rule_id="TAR_SPECIAL_DENY")
+                if m.isfile():
+                    extracted = tf.extractfile(m)
+                    if extracted is not None:
+                        while True:
+                            chunk = extracted.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > self.max_uncompressed_bytes or (total / comp) > self.max_expansion_ratio:
+                                raise PolicyDeniedError("TAR bomb blocked", rule_id="TAR_BOMB_DENY")
                 names.append(m.name)
         return names
 

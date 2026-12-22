@@ -40,8 +40,9 @@ class SqliteTeamFinOpsStore:
         path_str = str(sqlite_path)
         if path_str != ":memory:":
             Path(path_str).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path_str, check_same_thread=False)
+        self._conn = sqlite3.connect(path_str, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
         if path_str != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL;")
         self._conn.executescript(
@@ -90,29 +91,34 @@ class SqliteTeamFinOpsStore:
 
     def set_team_budget(self, policy: TeamBudgetPolicy) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO team_budget_policies (
-                    org_id, team_id, cap_num, cap_den, warn_num, warn_den, downgrade_model_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(org_id, team_id) DO UPDATE SET
-                    cap_num = excluded.cap_num,
-                    cap_den = excluded.cap_den,
-                    warn_num = excluded.warn_num,
-                    warn_den = excluded.warn_den,
-                    downgrade_model_id = excluded.downgrade_model_id
-                """,
-                (
-                    policy.org_id,
-                    policy.team_id,
-                    str(policy.monthly_hard_cap_usd.numerator),
-                    str(policy.monthly_hard_cap_usd.denominator),
-                    str(policy.soft_warn_ratio.numerator),
-                    str(policy.soft_warn_ratio.denominator),
-                    policy.downgrade_model_id,
-                ),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO team_budget_policies (
+                        org_id, team_id, cap_num, cap_den, warn_num, warn_den, downgrade_model_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(org_id, team_id) DO UPDATE SET
+                        cap_num = excluded.cap_num,
+                        cap_den = excluded.cap_den,
+                        warn_num = excluded.warn_num,
+                        warn_den = excluded.warn_den,
+                        downgrade_model_id = excluded.downgrade_model_id
+                    """,
+                    (
+                        policy.org_id,
+                        policy.team_id,
+                        str(policy.monthly_hard_cap_usd.numerator),
+                        str(policy.monthly_hard_cap_usd.denominator),
+                        str(policy.soft_warn_ratio.numerator),
+                        str(policy.soft_warn_ratio.denominator),
+                        policy.downgrade_model_id,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def get_team_budget(self, org_id: str, team_id: str) -> TeamBudgetPolicy | None:
         with self._lock:
@@ -171,80 +177,89 @@ class SqliteTeamFinOpsStore:
         token = dedup_token or f"ddp_{uuid.uuid4().hex[:12]}"
 
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM finops_ledger_entries WHERE dedup_token = ?", (token,)
-            ).fetchone()
-            if existing is not None:
-                return self._row_to_entry(existing), False, None
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM finops_ledger_entries WHERE dedup_token = ?", (token,)
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return self._row_to_entry(existing), False, None
 
-            pol_row = self._conn.execute(
-                "SELECT * FROM team_budget_policies WHERE org_id = ? AND team_id = ?",
-                (attribution.org_id, attribution.team_id),
-            ).fetchone()
-            soft_warn = False
-            downgrade_to: str | None = None
-            if pol_row is not None and enforce_budget:
-                cap = Fraction(int(pol_row["cap_num"]), int(pol_row["cap_den"]))
-                warn_ratio = Fraction(int(pol_row["warn_num"]), int(pol_row["warn_den"]))
-                rows = self._conn.execute(
-                    "SELECT cost_num, cost_den FROM finops_ledger_entries WHERE org_id = ? AND team_id = ?",
+                now_iso = utc_now_iso()
+                month_prefix = f"{now_iso[:7]}%"
+                pol_row = self._conn.execute(
+                    "SELECT * FROM team_budget_policies WHERE org_id = ? AND team_id = ?",
                     (attribution.org_id, attribution.team_id),
-                ).fetchall()
-                current = sum((Fraction(int(r["cost_num"]), int(r["cost_den"])) for r in rows), Fraction(0))
-                projected = current + cost
-                if projected > cap:
-                    raise BudgetExceededError(
-                        f"TEAM_BUDGET_100PCT_BLOCKED:{attribution.org_id}/{attribution.team_id} "
-                        f"projected=${float(projected):.4f} > cap=${float(cap):.4f}"
-                    )
-                if projected >= (cap * warn_ratio):
-                    soft_warn = True
-                    downgrade_to = str(pol_row["downgrade_model_id"])
+                ).fetchone()
+                soft_warn = False
+                downgrade_to: str | None = None
+                if pol_row is not None and enforce_budget:
+                    cap = Fraction(int(pol_row["cap_num"]), int(pol_row["cap_den"]))
+                    warn_ratio = Fraction(int(pol_row["warn_num"]), int(pol_row["warn_den"]))
+                    rows = self._conn.execute(
+                        "SELECT cost_num, cost_den FROM finops_ledger_entries "
+                        "WHERE org_id = ? AND team_id = ? AND recorded_at LIKE ?",
+                        (attribution.org_id, attribution.team_id, month_prefix),
+                    ).fetchall()
+                    current = sum((Fraction(int(r["cost_num"]), int(r["cost_den"])) for r in rows), Fraction(0))
+                    projected = current + cost
+                    if projected > cap:
+                        raise BudgetExceededError(
+                            f"TEAM_BUDGET_100PCT_BLOCKED:{attribution.org_id}/{attribution.team_id} "
+                            f"projected=${float(projected):.4f} > cap=${float(cap):.4f}"
+                        )
+                    if projected >= (cap * warn_ratio):
+                        soft_warn = True
+                        downgrade_to = str(pol_row["downgrade_model_id"])
 
-            entry = LedgerEntry(
-                entry_id=f"led_{uuid.uuid4().hex[:10]}",
-                category="llm_tokens",
-                attribution=attribution,
-                cost_usd=cost,
-                input_tokens=input_uncached_tokens,
-                cache_read_tokens=cache_read_tokens,
-                cache_write_tokens=cache_write_tokens,
-                output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
-                recorded_at=utc_now_iso(),
-            )
-            self._conn.execute(
-                """
-                INSERT INTO finops_ledger_entries (
-                    entry_id, dedup_token, category, org_id, cost_center, team_id,
-                    project_id, user_id, harness_id, model_id, cost_num, cost_den,
-                    input_tokens, cache_read_tokens, cache_write_tokens,
-                    output_tokens, reasoning_tokens, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry.entry_id,
-                    token,
-                    entry.category,
-                    attribution.org_id,
-                    attribution.cost_center,
-                    attribution.team_id,
-                    attribution.project_id,
-                    attribution.user_id,
-                    attribution.harness_id,
-                    attribution.model_id,
-                    str(cost.numerator),
-                    str(cost.denominator),
-                    input_uncached_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens,
-                    output_tokens,
-                    reasoning_tokens,
-                    entry.recorded_at,
-                ),
-            )
-            self._conn.commit()
-            return entry, soft_warn, downgrade_to
+                entry = LedgerEntry(
+                    entry_id=f"led_{uuid.uuid4().hex[:10]}",
+                    category="llm_tokens",
+                    attribution=attribution,
+                    cost_usd=cost,
+                    input_tokens=input_uncached_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    recorded_at=now_iso,
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO finops_ledger_entries (
+                        entry_id, dedup_token, category, org_id, cost_center, team_id,
+                        project_id, user_id, harness_id, model_id, cost_num, cost_den,
+                        input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry.entry_id,
+                        token,
+                        entry.category,
+                        attribution.org_id,
+                        attribution.cost_center,
+                        attribution.team_id,
+                        attribution.project_id,
+                        attribution.user_id,
+                        attribution.harness_id,
+                        attribution.model_id,
+                        str(cost.numerator),
+                        str(cost.denominator),
+                        input_uncached_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        entry.recorded_at,
+                    ),
+                )
+                self._conn.execute("COMMIT")
+                return entry, soft_warn, downgrade_to
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def chargeback_report(self, *, org_id: str | None = None) -> dict[str, Any]:
         with self._lock:

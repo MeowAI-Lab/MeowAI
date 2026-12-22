@@ -91,7 +91,7 @@ async def test_w1_07_binary_pdf_fails_closed_without_fitz_and_acl_update_not_ski
     container.ingestion_queue.enqueue(other_job)
 
     app = create_app(container)
-    tok = issue_dev_jwt(tenant_id="tenant_a", user_id="u_a", acl_roles=["public", "engineer"])
+    tok = issue_dev_jwt(tenant_id="tenant_a", user_id="u_a", acl_roles=["public", "engineer", "finance"])
     hdrs = {"Authorization": f"Bearer {tok}"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         up1 = await client.post(
@@ -219,7 +219,7 @@ async def test_w1_01_openai_compatible_rag_providers() -> None:
     assert resp.usage.cache_read_input_tokens == 40
     assert resp.usage.output_tokens == 20
 
-    emb = OpenAICompatibleRAGEmbedding(cfg, transport=transport)
+    emb = OpenAICompatibleRAGEmbedding(cfg, dimension=4, transport=transport)
     vecs = await emb.embed(["hello", "world"], role="document")
     assert len(vecs) == 2
     assert emb.dimension == 4

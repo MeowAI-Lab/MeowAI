@@ -324,18 +324,32 @@ class SQLiteWikiStore:
     # ------------------------------------------------------------------
     # Immutable `raw/` Sources
     # ------------------------------------------------------------------
-    async def put_raw_source(self, source: RawSource) -> tuple[RawSource, bool]:
-        """Store immutable raw source; returns `(source, changed)` using SHA-256 dedup."""
+    async def put_raw_source(
+        self,
+        source: RawSource,
+        *,
+        caller_ctx: RequestContext | None = None,
+    ) -> tuple[RawSource, bool]:
+        """Store immutable raw source; returns `(source, changed)` using SHA-256 dedup & ACL overwrite guard."""
         if is_sensitive_or_excluded_path(source.rel_path):
             raise RawPathSecurityError(f"Sensitive/excluded raw path rejected: {source.rel_path!r}")
 
         def _put_sync() -> tuple[RawSource, bool]:
+            from meowwiki.domain.errors import TenantAccessDeniedError
+
             existing = self._conn.execute(
-                "SELECT content_hash FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
+                "SELECT content_hash, acl_roles FROM wiki_raw_sources WHERE tenant_id = ? AND source_id = ?",
                 (source.tenant_id, source.source_id),
             ).fetchone()
-            if existing is not None and existing["content_hash"] == source.content_hash:
-                return source, False
+            if existing is not None:
+                if caller_ctx is not None and "admin" not in caller_ctx.acl_roles:
+                    existing_acl = frozenset(json.loads(existing["acl_roles"]))
+                    if not caller_ctx.can_access_roles(existing_acl):
+                        raise TenantAccessDeniedError(
+                            "Cannot overwrite restricted raw source outside caller ACL roles."
+                        )
+                if existing["content_hash"] == source.content_hash:
+                    return source, False
 
             self._conn.execute(
                 """
@@ -420,18 +434,88 @@ class SQLiteWikiStore:
         )
         return formatted, (f"{source_id}:{next_line}" if next_line is not None else None)
 
+    async def get_contributing_sources(self, ctx: RequestContext, page_slug: str) -> list[RawSource]:
+        """Return ONLY surviving raw sources explicitly linked via `wiki_contributions` and authorized for `ctx`."""
+        async with self._global_lock:
+            rows = await self._run_db(
+                lambda: self._conn.execute(
+                    """
+                    SELECT r.* FROM wiki_contributions c
+                    JOIN wiki_raw_sources r ON r.tenant_id = c.tenant_id AND r.source_id = c.source_id
+                    WHERE c.tenant_id = ? AND c.page_slug = ?
+                    ORDER BY r.source_id
+                    """,
+                    (ctx.tenant_id, page_slug),
+                ).fetchall()
+            )
+        sources = [self._row_to_raw(r) for r in rows]
+        return [s for s in sources if ctx.can_access_roles(s.acl_roles)]
+
+    async def has_completed_dream_window(self, tenant_id: str, biz_date: str) -> bool:
+        def _check() -> bool:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS wiki_dream_windows (
+                    tenant_id TEXT NOT NULL,
+                    biz_date  TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, biz_date)
+                )
+                """
+            )
+            row = self._conn.execute(
+                "SELECT 1 FROM wiki_dream_windows WHERE tenant_id = ? AND biz_date = ?",
+                (tenant_id, biz_date),
+            ).fetchone()
+            return row is not None
+
+        async with self._global_lock:
+            return await self._run_db(_check)
+
+    async def mark_dream_window_completed(self, tenant_id: str, biz_date: str) -> bool:
+        """Atomically record a completed dream window; returns False if already claimed."""
+        def _mark() -> bool:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS wiki_dream_windows (
+                    tenant_id TEXT NOT NULL,
+                    biz_date  TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, biz_date)
+                )
+                """
+            )
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO wiki_dream_windows (tenant_id, biz_date, created_at) VALUES (?, ?, ?)",
+                (tenant_id, biz_date, datetime.now(UTC).isoformat()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+        async with self._lock_for(tenant_id), self._global_lock:
+            return await self._run_db(_mark)
+
     async def decide_page_fate(self, ctx: RequestContext, source_id: str) -> dict[str, list[str]]:
-        """Determine which Wiki pages lose ALL sources vs partial sources if `source_id` is deleted."""
+        """Determine which ACL-accessible Wiki pages lose ALL sources vs partial sources if `source_id` is deleted."""
 
         def _decide_sync() -> dict[str, list[str]]:
             affected_rows = self._conn.execute(
-                "SELECT page_slug FROM wiki_contributions WHERE tenant_id = ? AND source_id = ?",
+                """
+                SELECT c.page_slug, p.acl_roles
+                FROM wiki_contributions c
+                LEFT JOIN wiki_pages p ON p.tenant_id = c.tenant_id AND p.slug = c.page_slug
+                WHERE c.tenant_id = ? AND c.source_id = ?
+                """,
                 (ctx.tenant_id, source_id),
             ).fetchall()
             delete_candidates: list[str] = []
             recompile_candidates: list[str] = []
             for r in affected_rows:
                 slug = str(r["page_slug"])
+                if r["acl_roles"] is not None:
+                    page_acl = frozenset(json.loads(r["acl_roles"]))
+                    if not ctx.can_access_roles(page_acl):
+                        continue
                 others = self._conn.execute(
                     "SELECT COUNT(*) AS cnt FROM wiki_contributions WHERE tenant_id = ? AND page_slug = ? AND source_id != ?",
                     (ctx.tenant_id, slug, source_id),
@@ -482,16 +566,25 @@ class SQLiteWikiStore:
         author_id: str = "system",
         allow_human_override: bool = False,
         contributions: list[WikiContribution] | None = None,
+        caller_ctx: RequestContext | None = None,
     ) -> WikiPageRecord:
         """Atomically save Wiki page, update FTS5 + links + contributions, and write immutable revision."""
         fm = page.frontmatter
         def _save_sync() -> WikiPageRecord:
+            from meowwiki.domain.errors import TenantAccessDeniedError
+
             existing_row = self._conn.execute(
-                "SELECT version, markdown, locked_by_human FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
+                "SELECT version, markdown, locked_by_human, acl_roles FROM wiki_pages WHERE tenant_id = ? AND slug = ?",
                 (fm.tenant_id, fm.slug),
             ).fetchone()
 
             if existing_row is not None:
+                if caller_ctx is not None and "admin" not in caller_ctx.acl_roles:
+                    existing_acl = frozenset(json.loads(existing_row["acl_roles"]))
+                    if not caller_ctx.can_access_roles(existing_acl):
+                        raise TenantAccessDeniedError(
+                            f"Cannot overwrite restricted Wiki page '{fm.slug}' outside caller ACL roles."
+                        )
                 cur_ver = int(existing_row["version"])
                 if expected_version is not None and cur_ver != expected_version:
                     raise OptimisticLockConflictError(
@@ -501,12 +594,6 @@ class SQLiteWikiStore:
                     raise OptimisticLockConflictError(
                         f"Wiki page '{fm.slug}' is locked_by_human=true; human override required."
                     )
-                assert_human_locked_blocks_intact(
-                    slug=fm.slug,
-                    existing_markdown=str(existing_row["markdown"]),
-                    candidate_markdown=page.markdown,
-                    allow_human_override=allow_human_override,
-                )
                 next_version = cur_ver + 1
             else:
                 if expected_version is not None and expected_version != 0:
@@ -517,7 +604,15 @@ class SQLiteWikiStore:
 
             now = datetime.now(UTC)
             updated_fm = fm.model_copy(update={"version": next_version, "updated_at": now})
+            # Render candidate markdown BEFORE asserting human-locked blocks intact (fixes P0-17 Saga wipe!)
             rendered_md = render_wiki_markdown(updated_fm, page.body)
+            if existing_row is not None:
+                assert_human_locked_blocks_intact(
+                    slug=fm.slug,
+                    existing_markdown=str(existing_row["markdown"]),
+                    candidate_markdown=rendered_md,
+                    allow_human_override=allow_human_override,
+                )
             final_page = WikiPageRecord(
                 frontmatter=updated_fm,
                 body=page.body,
@@ -810,19 +905,28 @@ class SQLiteWikiStore:
                     (ctx.tenant_id, slug),
                 ).fetchall()
             )
-        return [
-            WikiPageRevision(
-                revision_id=r["revision_id"],
-                tenant_id=r["tenant_id"],
-                slug=r["slug"],
-                version=int(r["version"]),
-                markdown=r["markdown"],
-                reason=r["reason"],
-                author_id=r["author_id"],
-                created_at=datetime.fromisoformat(r["created_at"]),
+        authorized_revs: list[WikiPageRevision] = []
+        for r in rows:
+            raw_md = str(r["markdown"])
+            try:
+                rev_fm, _ = parse_wiki_markdown(raw_md)
+            except Exception:
+                continue
+            if not ctx.can_access_roles(frozenset(rev_fm.acl_roles)):
+                continue
+            authorized_revs.append(
+                WikiPageRevision(
+                    revision_id=r["revision_id"],
+                    tenant_id=r["tenant_id"],
+                    slug=r["slug"],
+                    version=int(r["version"]),
+                    markdown=raw_md,
+                    reason=r["reason"],
+                    author_id=r["author_id"],
+                    created_at=datetime.fromisoformat(r["created_at"]),
+                )
             )
-            for r in rows
-        ]
+        return authorized_revs
 
     async def rollback_page(
         self,
@@ -831,19 +935,27 @@ class SQLiteWikiStore:
         *,
         target_version: int,
         author_id: str | None = None,
+        allow_human_override: bool = False,
     ) -> WikiPageRecord:
-        """1-click rollback to a prior immutable revision snapshot."""
+        """1-click rollback to a prior authorized immutable revision snapshot (never downgrades ACL)."""
+        from meowwiki.domain.errors import TenantAccessDeniedError
+
+        if allow_human_override and "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required for human override rollback.")
         revs = await self.list_revisions(ctx, slug)
         chosen = next((r for r in revs if r.version == target_version), None)
         if chosen is None:
             raise ValueError(f"Revision v{target_version} not found for wiki page '{slug}'.")
         fm, body = parse_wiki_markdown(chosen.markdown)
+        if not ctx.can_access_roles(frozenset(fm.acl_roles)):
+            raise TenantAccessDeniedError("Cannot rollback to a revision outside caller ACL roles.")
         restored = WikiPageRecord(frontmatter=fm, body=body)
         return await self.save_page(
             restored,
             reason=f"rollback_to_v{target_version}",
             author_id=author_id or ctx.user_id,
-            allow_human_override=True,
+            allow_human_override=allow_human_override,
+            caller_ctx=ctx,
         )
 
     # ------------------------------------------------------------------
@@ -869,8 +981,8 @@ class SQLiteWikiStore:
             "f.tenant_id = ?",
             "wiki_pages_fts MATCH ?",
             (
-                f"(json_array_length(p.acl_roles) = 0 "
-                f"OR EXISTS (SELECT 1 FROM json_each(p.acl_roles) AS r WHERE r.value IN ({role_placeholders})))"
+                f"(json_valid(p.acl_roles) AND json_type(p.acl_roles) = 'array' "
+                f"AND EXISTS (SELECT 1 FROM json_each(p.acl_roles) AS r WHERE r.value IN ({role_placeholders})))"
             ),
         ]
         sql_params: list[Any] = [ctx.tenant_id, match_expr, *allowed_roles]
@@ -1003,28 +1115,49 @@ class SQLiteWikiStore:
         return entry
 
     async def list_logs(self, ctx: RequestContext, *, limit: int = 50) -> list[WikiLogEntry]:
-        async with self._global_lock:
-            rows = await self._run_db(
-                lambda: self._conn.execute(
-                    """
-                    SELECT * FROM wiki_log_entries
-                    WHERE tenant_id = ?
-                    ORDER BY created_at DESC LIMIT ?
-                    """,
-                    (ctx.tenant_id, limit),
+        safe_limit = max(1, min(int(limit), 500))
+
+        def _query() -> tuple[list[sqlite3.Row], dict[str, frozenset[str]]]:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM wiki_log_entries
+                WHERE tenant_id = ?
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (ctx.tenant_id, safe_limit * 2),
+            ).fetchall()
+            page_acls = {
+                str(r["slug"]): frozenset(json.loads(r["acl_roles"]))
+                for r in self._conn.execute(
+                    "SELECT slug, acl_roles FROM wiki_pages WHERE tenant_id = ?",
+                    (ctx.tenant_id,),
                 ).fetchall()
+            }
+            return rows, page_acls
+
+        async with self._global_lock:
+            rows, page_acls = await self._run_db(_query)
+
+        out: list[WikiLogEntry] = []
+        for r in rows:
+            slugs = json.loads(r["affected_slugs"])
+            if "admin" not in ctx.acl_roles and any(
+                (s in page_acls and not ctx.can_access_roles(page_acls[s])) for s in slugs
+            ):
+                continue
+            out.append(
+                WikiLogEntry(
+                    entry_id=r["entry_id"],
+                    tenant_id=r["tenant_id"],
+                    operation=r["operation"],
+                    summary=r["summary"],
+                    affected_slugs=slugs,
+                    created_at=datetime.fromisoformat(r["created_at"]),
+                )
             )
-        return [
-            WikiLogEntry(
-                entry_id=r["entry_id"],
-                tenant_id=r["tenant_id"],
-                operation=r["operation"],
-                summary=r["summary"],
-                affected_slugs=json.loads(r["affected_slugs"]),
-                created_at=datetime.fromisoformat(r["created_at"]),
-            )
-            for r in rows
-        ]
+            if len(out) >= safe_limit:
+                break
+        return out
 
     async def render_log_md(self, ctx: RequestContext, *, limit: int = 100) -> str:
         logs = await self.list_logs(ctx, limit=limit)
@@ -1075,29 +1208,40 @@ class SQLiteWikiStore:
         *,
         status: str | None = "open",
     ) -> list[WikiReviewItem]:
-        sql = "SELECT * FROM wiki_review_queue WHERE tenant_id = ?"
+        sql = """
+            SELECT q.*, p.acl_roles AS page_acl_roles
+            FROM wiki_review_queue q
+            LEFT JOIN wiki_pages p ON p.tenant_id = q.tenant_id AND p.slug = q.slug
+            WHERE q.tenant_id = ?
+        """
         params: list[Any] = [ctx.tenant_id]
         if status is not None:
-            sql += " AND status = ?"
+            sql += " AND q.status = ?"
             params.append(status)
-        sql += " ORDER BY created_at DESC"
+        sql += " ORDER BY q.created_at DESC"
         async with self._global_lock:
             rows = await self._run_db(lambda: self._conn.execute(sql, tuple(params)).fetchall())
-        return [
-            WikiReviewItem(
-                review_id=r["review_id"],
-                tenant_id=r["tenant_id"],
-                kind=r["kind"],
-                slug=r["slug"],
-                severity=r["severity"],
-                summary=r["summary"],
-                diff_preview=r["diff_preview"],
-                status=r["status"],
-                created_at=datetime.fromisoformat(r["created_at"]),
-                resolved_at=datetime.fromisoformat(r["resolved_at"]) if r["resolved_at"] else None,
+        out: list[WikiReviewItem] = []
+        for r in rows:
+            if "admin" not in ctx.acl_roles and r["page_acl_roles"] is not None:
+                page_acl = frozenset(json.loads(r["page_acl_roles"]))
+                if not ctx.can_access_roles(page_acl):
+                    continue
+            out.append(
+                WikiReviewItem(
+                    review_id=r["review_id"],
+                    tenant_id=r["tenant_id"],
+                    kind=r["kind"],
+                    slug=r["slug"],
+                    severity=r["severity"],
+                    summary=r["summary"],
+                    diff_preview=r["diff_preview"],
+                    status=r["status"],
+                    created_at=datetime.fromisoformat(r["created_at"]),
+                    resolved_at=datetime.fromisoformat(r["resolved_at"]) if r["resolved_at"] else None,
+                )
             )
-            for r in rows
-        ]
+        return out
 
     async def resolve_review(self, ctx: RequestContext, review_id: str, *, status: str = "resolved") -> bool:
         now = datetime.now(UTC).isoformat()

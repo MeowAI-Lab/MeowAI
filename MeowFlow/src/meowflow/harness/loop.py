@@ -212,16 +212,21 @@ class BoundedAgentLoop:
                     last_response=last_response,
                 )
 
-            # Interactive steering: inject queued user instructions at tail without losing completed tool outputs.
-            for steer_text in ctx.scope.drain_steers():
-                messages.append(
+            # Interactive steering: inject queued user instructions via input guardrails!
+            steers = ctx.scope.drain_steers()
+            if steers:
+                steer_msgs = [
                     Message(
                         message_id=ctx.env.id_gen.next_id("steer"),
                         role="user",
-                        content=f"<steer_instruction>{steer_text}</steer_instruction>",
+                        content=f"<steer_instruction>{st}</steer_instruction>",
                     )
-                )
-                ctx.emit_event("steer_injected", {"text": steer_text})
+                    for st in steers
+                ]
+                sanitized_steers = await self._bus.run_input(ctx, steer_msgs)
+                messages.extend(sanitized_steers)
+                for st in steers:
+                    ctx.emit_event("steer_injected", {"text": st})
 
             ctx.step = steps_used
             req = ModelRequest(
@@ -288,6 +293,19 @@ class BoundedAgentLoop:
 
             # No tool calls -> evaluate stop gates (with stop_hook_block_cap anti-loop guard!)
             gate_decision = await self._bus.evaluate_stop_gates(ctx, messages, response)
+            if gate_decision.action == "limit":
+                return AgentRunOutcome(
+                    run_id=ctx.run_id,
+                    thread_id=ctx.thread_id,
+                    stop_reason=StopReason.BUDGET_EXCEEDED,
+                    steps_used=steps_used,
+                    final_message=response.message,
+                    messages=messages,
+                    total_usage=total_usage,
+                    events=list(ctx.scope.events),
+                    metadata={**ctx.metadata, "stop_gate_status": "limit"},
+                    last_response=response,
+                )
             if gate_decision.action == "continue":
                 stop_gate_blocks += 1
                 if stop_gate_blocks > ctx.options.stop_hook_block_cap:

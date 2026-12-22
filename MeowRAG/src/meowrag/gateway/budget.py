@@ -212,7 +212,10 @@ class RunBudgetController:
         )
         try:
             response = await provider.generate(request)
-        except Exception as exc:
+        except asyncio.CancelledError:
+            await self.block("cancelled_fail_closed", active_reservation=reservation)
+            raise
+        except BaseException as exc:
             await self.block(f"upstream_exception:{type(exc).__name__}", active_reservation=reservation)
             raise
 

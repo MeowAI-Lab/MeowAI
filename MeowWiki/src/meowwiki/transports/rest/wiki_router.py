@@ -6,19 +6,21 @@ propose L2 edits, lint/autofix, run nightly dreaming, and export `SKILL.md` ZIP 
 Obsidian vaults without initializing any Vector DB or Embedding model.
 """
 
+import logging
 import os
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from meowcore.security import SandboxSecurityError, resolve_contained_path
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from meowwiki.domain.context import RequestContext
+from meowwiki.domain.errors import TenantAccessDeniedError
 from meowwiki.security.approval import SignedReceipt
 from meowwiki.transports.auth import BearerAuthVerifier
-from meowwiki.wiki.models import RawSource, parse_wiki_markdown
+from meowwiki.wiki.models import RawSource, WikiPageRecord, parse_wiki_markdown
 from meowwiki.wiki.multi_view import (
     WikiMultiViewCompiler,
     WikiViewKind,
@@ -27,6 +29,11 @@ from meowwiki.wiki.multi_view import (
 from meowwiki.wiki.raw_store import safe_utf8_filename
 from meowwiki.wiki.service import WikiService
 from meowwiki.wiki.skill_exporter import export_wiki_skill_zip
+
+_LOGGER = logging.getLogger(__name__)
+_WIKI_WRITE_ROLES: frozenset[str] = frozenset(
+    {"admin", "wiki:write", "writer", "editor", "steward", "engineer", "ops"}
+)
 
 
 class WikiRawSourcePayload(BaseModel):
@@ -108,7 +115,12 @@ class WikiDreamPayload(BaseModel):
 class WikiSkillExportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    skill_name: str = Field(default="enterprise-wiki-kb", min_length=1, max_length=64)
+    skill_name: str = Field(
+        default="enterprise-wiki-kb",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]{1,64}$",
+    )
     description_scope: str = Field(
         default="Querying compiled enterprise Wiki pages, product entities, SOPs, and verified raw sources.",
         max_length=512,
@@ -119,6 +131,23 @@ class WikiVaultExportPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     vault_dir: str = Field(min_length=1, max_length=512)
+
+
+class SessionTracePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=128)
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    content: str = Field(min_length=1)
+    thread_polluted: StrictBool = False
+    verifier_passed: StrictBool = False
+    origin: str = Field(default="external_agent", min_length=1, max_length=64)
+
+
+class SagaRollbackPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=200)
 
 
 def build_wiki_rest_router(
@@ -141,7 +170,19 @@ def build_wiki_rest_router(
     def get_auth_ctx(authorization: Annotated[str | None, Header()] = None) -> RequestContext:
         return auth_verifier.verify_authorization_header(authorization)
 
+    def require_writer(ctx: Annotated[RequestContext, Depends(get_auth_ctx)]) -> RequestContext:
+        if not (ctx.acl_roles & _WIKI_WRITE_ROLES):
+            raise TenantAccessDeniedError("Write role required for Wiki mutation.")
+        return ctx
+
+    def require_admin(ctx: Annotated[RequestContext, Depends(get_auth_ctx)]) -> RequestContext:
+        if "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required.")
+        return ctx
+
     AuthCtx = Annotated[RequestContext, Depends(get_auth_ctx)]
+    WriterCtx = Annotated[RequestContext, Depends(require_writer)]
+    AdminCtx = Annotated[RequestContext, Depends(require_admin)]
 
     # ------------------------------------------------------------------
     # Immutable `raw/` Sources & Fan-Out Compilation
@@ -150,9 +191,15 @@ def build_wiki_rest_router(
     async def upload_raw_source(
         body: WikiRawSourcePayload,
         response: Response,
-        ctx: AuthCtx,
+        ctx: WriterCtx,
     ) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
+        requested_roles = frozenset(r.strip() for r in body.acl_roles if r.strip())
+        if not requested_roles:
+            raise HTTPException(status_code=400, detail="acl_roles must not be empty.")
+        if "admin" not in ctx.acl_roles and not requested_roles.issubset(ctx.acl_roles):
+            raise TenantAccessDeniedError("Cannot assign ACL roles not held by caller.")
+
         response.headers["Cache-Control"] = "private, no-store"
         fname = safe_utf8_filename(body.source_id, suffix=".md")
         raw = RawSource(
@@ -162,12 +209,12 @@ def build_wiki_rest_router(
             rel_path=f"raw/sources/{fname}",
             category=body.category,
             content=body.content,
-            acl_roles=frozenset(body.acl_roles),
+            acl_roles=requested_roles,
         )
         if body.auto_compile:
             compiled = await wiki_service.ingest_engine.ingest_source(ctx, raw)
             return {"source_id": raw.source_id, "rel_path": raw.rel_path, "compile": compiled}
-        _, changed = await wiki_service.store.put_raw_source(raw)
+        _, changed = await wiki_service.store.put_raw_source(raw, caller_ctx=ctx)
         return {"source_id": raw.source_id, "rel_path": raw.rel_path, "changed": changed}
 
     @router.get("/sources")
@@ -208,7 +255,7 @@ def build_wiki_rest_router(
         }
 
     @router.delete("/sources/{source_id}")
-    async def retract_raw_source(source_id: str, ctx: AuthCtx) -> dict[str, Any]:
+    async def retract_raw_source(source_id: str, ctx: WriterCtx) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
         res = await wiki_service.ingest_engine.retract_source(ctx, source_id)
         if not res["retracted"]:
@@ -218,7 +265,7 @@ def build_wiki_rest_router(
     @router.post("/compile/{source_id}")
     async def compile_raw_source(
         source_id: str,
-        ctx: AuthCtx,
+        ctx: WriterCtx,
         force: bool = True,
     ) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
@@ -243,7 +290,10 @@ def build_wiki_rest_router(
         return await wiki_service.search_engine.build_docmap(ctx)
 
     @router.get("/log")
-    async def get_wiki_log(ctx: AuthCtx, limit: int = 50) -> dict[str, Any]:
+    async def get_wiki_log(
+        ctx: AuthCtx,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
         return {"log_markdown": await wiki_service.store.render_log_md(ctx, limit=limit)}
 
     # ------------------------------------------------------------------
@@ -295,15 +345,19 @@ def build_wiki_rest_router(
     async def rollback_wiki_page(
         slug: str,
         body: WikiRollbackPayload,
-        ctx: AuthCtx,
+        ctx: AdminCtx,
     ) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
         try:
             restored = await wiki_service.store.rollback_page(
-                ctx, slug, target_version=body.target_version
+                ctx,
+                slug,
+                target_version=body.target_version,
+                allow_human_override=False,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError:
+            _LOGGER.warning("Rollback revision not found slug=%s target=%s", slug, body.target_version)
+            raise HTTPException(status_code=404, detail="Target revision not found or access denied.") from None
         return {
             "slug": restored.frontmatter.slug,
             "new_version": restored.frontmatter.version,
@@ -329,8 +383,12 @@ def build_wiki_rest_router(
         )
         backlinks = await wiki_service.store.get_backlinks(ctx, slug)
         return {
+            "slug": page.frontmatter.slug,
             "frontmatter": page.frontmatter.to_yaml_dict(),
+            "body": page.body,
+            "markdown": page.markdown,
             "content": numbered,
+            "numbered_content": numbered,
             "next_cursor": next_cursor,
             "outlinks": page.wikilinks,
             "backlinks": backlinks,
@@ -379,8 +437,10 @@ def build_wiki_rest_router(
         return res.model_dump(mode="json")
 
     @router.post("/file-back")
-    async def file_back_wiki(body: WikiFileBackPayload, ctx: AuthCtx) -> dict[str, Any]:
+    async def file_back_wiki(body: WikiFileBackPayload, ctx: WriterCtx) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
+        if body.auto_publish and "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required for auto_publish=True.")
         return await wiki_service.query_engine.file_back(
             ctx,
             title=body.title,
@@ -394,7 +454,7 @@ def build_wiki_rest_router(
     # L2 Edit Proposals, HITL Reviews, Linter, AutoFix & Dreaming
     # ------------------------------------------------------------------
     @router.post("/propose-edit")
-    async def propose_wiki_edit(body: WikiProposeEditPayload, ctx: AuthCtx) -> dict[str, Any]:
+    async def propose_wiki_edit(body: WikiProposeEditPayload, ctx: WriterCtx) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
         try:
             return await wiki_service.propose_edit(
@@ -405,14 +465,15 @@ def build_wiki_rest_router(
                 reason=body.reason,
                 idempotency_key=body.idempotency_key,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError:
+            _LOGGER.warning("Propose-edit target not found slug=%s", body.slug)
+            raise HTTPException(status_code=404, detail="Wiki page not found or access denied.") from None
 
     @router.post("/approvals/{ticket_id}/resume")
     async def resume_wiki_approval(
         ticket_id: str,
         body: WikiResumeApprovalPayload,
-        ctx: AuthCtx,
+        ctx: WriterCtx,
     ) -> dict[str, Any]:
         """5-check atomic L2 approval resume (Kill Switch, Shedding, JCS+Ed25519, Optimistic Lock, Idempotency)."""
         return await wiki_service.resume_approved_edit(
@@ -435,14 +496,14 @@ def build_wiki_rest_router(
         return data
 
     @router.post("/lint/autofix")
-    async def autofix_wiki(body: WikiAutoFixPayload, ctx: AuthCtx) -> dict[str, Any]:
+    async def autofix_wiki(body: WikiAutoFixPayload, ctx: WriterCtx) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
         return await wiki_service.linter.auto_fix(
             ctx, create_stubs_for_broken_links=body.create_stubs_for_broken_links
         )
 
     @router.post("/dream")
-    async def run_wiki_dream(body: WikiDreamPayload, ctx: AuthCtx) -> dict[str, Any]:
+    async def run_wiki_dream(body: WikiDreamPayload, ctx: WriterCtx) -> dict[str, Any]:
         wiki_service.control_plane.assert_service_available()
         return await wiki_service.dreamer.run_nightly_dream(
             ctx,
@@ -507,54 +568,74 @@ def build_wiki_rest_router(
         return WikiMultiViewCompiler().compile_view(view_kind=view_kind, pages=pages)
 
     @router.post("/raw/sessions")
-    async def ingest_agent_session_trace(body: dict[str, Any], ctx: AuthCtx) -> dict[str, Any]:
-        """Pollution-guarded write-back endpoint for MeowHarness / external Agents (anti-ASI06)."""
+    async def ingest_agent_session_trace(body: SessionTracePayload, ctx: WriterCtx) -> dict[str, Any]:
+        """Pollution-guarded write-back endpoint for MeowHarness / external Agents (anti-ASI06, StrictBool)."""
         wiki_service.control_plane.assert_service_available()
         assert_clean_writeback_session(
-            thread_polluted=bool(body.get("thread_polluted", False)),
-            verifier_passed=bool(body.get("verifier_passed", False)),
-            origin=str(body.get("origin", "external_agent")),
+            thread_polluted=body.thread_polluted,
+            verifier_passed=body.verifier_passed,
+            origin=body.origin,
         )
-        session_id = str(body.get("session_id", "sess_unknown"))
-        title = str(body.get("title", f"Postmortem {session_id}"))
-        content = str(body.get("content", ""))
+        non_pub_caller = ctx.acl_roles - {"public"}
+        safe_acl = frozenset(non_pub_caller) if non_pub_caller else frozenset({"public"})
         raw = RawSource(
-            source_id=f"session_{session_id}",
+            source_id=f"session_{body.session_id}",
             tenant_id=ctx.tenant_id,
-            title=title,
-            rel_path=f"raw/sessions/{safe_utf8_filename(session_id)}.md",
+            title=body.title or f"Postmortem {body.session_id}",
+            rel_path=f"raw/sessions/{safe_utf8_filename(body.session_id)}.md",
             category="postmortem",
-            content=content,
-            acl_roles=ctx.acl_roles,
+            content=body.content,
+            acl_roles=safe_acl,
         )
         res = await wiki_service.ingest_engine.ingest_source(ctx, raw)
-        return {"accepted": True, "session_id": session_id, "ingest": res}
+        return {"accepted": True, "session_id": body.session_id, "ingest": res}
 
     @router.post("/revisions/{version}/rollback")
-    async def rollback_page_revision(version: int, body: dict[str, Any], ctx: AuthCtx) -> dict[str, Any]:
-        """Idempotent LIFO Saga rollback endpoint for MeowFlow compensation (supports nested slugs)."""
+    async def rollback_page_revision(
+        version: int,
+        body: SagaRollbackPayload,
+        ctx: AdminCtx,
+    ) -> dict[str, Any]:
+        """Idempotent LIFO Saga rollback endpoint for MeowFlow compensation (never downgrades ACL or wipes locked blocks)."""
         wiki_service.control_plane.assert_service_available()
-        slug = str(body.get("slug", "")).strip()
+        slug = body.slug.strip()
         revs = await wiki_service.store.list_revisions(ctx, slug)
         target = next((r for r in revs if r.version == version), None)
         if target is None:
-            raise HTTPException(status_code=404, detail=f"Revision v{version} not found for '{slug}'.")
+            raise HTTPException(status_code=404, detail="Target revision not found or access denied.")
         current = await wiki_service.store.get_page(ctx, slug)
         if current is None:
-            raise HTTPException(status_code=404, detail=f"Wiki page '{slug}' not found.")
+            raise HTTPException(status_code=404, detail="Wiki page not found or access denied.")
         target_fm, target_body = parse_wiki_markdown(target.markdown)
-        restored = current.model_copy(
-            update={
-                "body": target_body,
-                "frontmatter": current.frontmatter.model_copy(update={"summary": target_fm.summary}),
-            }
+        if not ctx.can_access_roles(frozenset(target_fm.acl_roles)):
+            raise TenantAccessDeniedError("Cannot rollback to a revision outside caller ACL roles.")
+        # Never downgrade ACL: preserve target revision's ACL (or restrict if either side is non-public)
+        cur_acl = set(current.frontmatter.acl_roles)
+        tgt_acl = set(target_fm.acl_roles)
+        if "public" not in tgt_acl:
+            restored_acl = sorted(tgt_acl)
+        elif "public" not in cur_acl:
+            restored_acl = sorted(cur_acl)
+        else:
+            restored_acl = sorted(tgt_acl)
+        restored_fm = current.frontmatter.model_copy(
+            update={"summary": target_fm.summary, "acl_roles": restored_acl}
         )
+        # Construct fresh WikiPageRecord so `markdown` is rendered from `target_body` BEFORE locked-block check!
+        restored = WikiPageRecord(frontmatter=restored_fm, body=target_body)
         saved = await wiki_service.store.save_page(
             restored,
             reason=f"saga_rollback_to_v{version}",
             author_id=ctx.user_id,
             expected_version=current.frontmatter.version,
+            allow_human_override=False,
+            caller_ctx=ctx,
         )
-        return {"rolled_back": True, "slug": slug, "restored_from_version": version, "new_version": saved.frontmatter.version}
+        return {
+            "rolled_back": True,
+            "slug": slug,
+            "restored_from_version": version,
+            "new_version": saved.frontmatter.version,
+        }
 
     return router

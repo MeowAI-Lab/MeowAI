@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help bootstrap bootstrap-clean verify verify-all verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e eval-gate up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
+.PHONY: help bootstrap bootstrap-clean verify verify-all verify-kb verify-sop verify-gate verify-harness verify-voice verify-hub verify-e2e eval-gate smoke-live up-kb up-sop up-gate up-harness up-voice up-hub up-all down status clean
 
 help:
 	@echo "MeowAI Enterprise AI Template Suite — Root Commands"
@@ -11,17 +11,18 @@ help:
 	@echo "  make verify-sop       Verify SOP Kit only (Core + Gate + Flow + RAG + Wiki + Console)"
 	@echo "  make verify-gate      Verify System-1 Kit only (Core + Gate + Console)"
 	@echo "  make verify-harness   Verify Pure Harness Kit only (Core + Harness + Gate + Wiki + Console)"
-	@echo "  make verify-voice     Verify Realtime Voice Kit only (Core + Voice + RAG + Wiki + Flow + Console)"
+	@echo "  make verify-voice     Verify Realtime Voice Kit only (Core + Voice + Gate + RAG + Wiki + Flow + Console)"
 	@echo "  make verify-hub       Verify Platform Hub Kit only (Core + Hub + Harness + Console)"
 	@echo "  make verify-e2e       Run full 9-repo CI + live Playwright E2E in MeowConsole"
 	@echo "  make eval-gate        Run domain-agnostic GoldenEvalRunner + Four Verifier Probes CI gate"
-	@echo "  make up-kb            Start Knowledge Kit (MeowRAG :8000 + MeowWiki :8020 + MeowConsole :3000)"
-	@echo "  make up-sop           Start SOP Kit (Gate :8095 + Flow :8010 + RAG :8000 + Wiki :8020 + Console :3000)"
-	@echo "  make up-gate          Start System-1 Kit (MeowGate :8095 + MeowConsole :3000)"
-	@echo "  make up-harness       Start Pure Harness Kit (Harness :8090 + Gate :8095 + Wiki :8020 + Console :3000)"
-	@echo "  make up-voice         Start Realtime Voice Kit (Voice :8030 + RAG + Wiki + Flow + Console :3000)"
-	@echo "  make up-hub           Start Multi-Harness Platform Kit (Hub :8040/:8041 + Harness :8090 + Console :3000)"
-	@echo "  make up-all           Start all 7 Python backends + Hub Proxy + MeowConsole (:3000)"
+	@echo "  make smoke-live       Run read-only live cross-service health & host-guard smoke probe"
+	@echo "  make up-kb            Start Knowledge Kit (MeowRAG :8000 + MeowWiki :8020 + MeowConsole :3000/:3001)"
+	@echo "  make up-sop           Start SOP Kit (Gate :8095 + Flow :8010 + RAG :8000 + Wiki :8020 + Console :3000/:3001)"
+	@echo "  make up-gate          Start System-1 Kit (MeowGate :8095 + MeowConsole :3000/:3001)"
+	@echo "  make up-harness       Start Pure Harness Kit (Harness :8090 + Gate :8095 + Wiki :8020 + Console :3000/:3001)"
+	@echo "  make up-voice         Start Realtime Voice Kit (Voice :8030 + Gate + RAG + Wiki + Flow + Console :3000/:3001)"
+	@echo "  make up-hub           Start Multi-Harness Platform Kit (Hub :8040/:8041 + Harness :8090 + Console :3000/:3001)"
+	@echo "  make up-all           Start all 7 Python backends + Hub Proxy + MeowConsole (:3000/:3001)"
 	@echo "  make down             Stop all locally launched MeowAI background services"
 	@echo "  make status           Probe /healthz across all canonical MeowAI service ports"
 	@echo "  make clean            Remove local .meow-runtime logs/PIDs"
@@ -62,6 +63,9 @@ verify-e2e:
 eval-gate:
 	@uv run --project MeowCore python scripts/run_eval_gate.py
 
+smoke-live:
+	@python3 scripts/smoke_live.py
+
 up-kb:
 	@./scripts/dev_up.sh kb
 
@@ -87,7 +91,7 @@ down:
 	@./scripts/dev_down.sh
 
 status:
-	@for item in "MeowRAG:8000:/healthz" "MeowWiki:8020:/healthz" "MeowFlow:8010:/healthz" "MeowHarness:8090:/healthz" "MeowGate:8095:/healthz" "MeowVoice:8030:/healthz" "MeowHub:8040:/healthz" "MeowHub-Proxy:8041:/healthz" "MeowConsole:3000:/api/ops/health"; do \
+	@for item in "MeowRAG:8000:/healthz" "MeowWiki:8020:/healthz" "MeowFlow:8010:/healthz" "MeowHarness:8090:/healthz" "MeowGate:8095:/healthz" "MeowVoice:8030:/healthz" "MeowHub:8040:/healthz" "MeowHub-Proxy:8041:/healthz" "Sandbox-Proxy:3001:/healthz" "MeowConsole:3000:/api/ops/health"; do \
 		IFS=: read -r name port path <<< "$$item"; \
 		if curl -fsS --max-time 1 "http://127.0.0.1:$${port}$${path}" >/dev/null 2>&1; then \
 			printf "  [UP]   %-15s http://127.0.0.1:%s%s\n" "$$name" "$$port" "$$path"; \

@@ -14,10 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev --extra security --extra server
+      - run: uv sync --locked --extra dev --extra security --extra server
+        working-directory: MeowGate
       - run: uv run ruff check src tests
+        working-directory: MeowGate
       - run: uv run mypy src
+        working-directory: MeowGate
       - run: uv run pytest -v -m "unit or contract or security or integration"
+        working-directory: MeowGate
 
   # Job 2: Eval gate runs isolated golden regressions & verifier probes (0 live API keys)
   eval_gate:
@@ -28,6 +32,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --extra dev --extra security --extra server
+      - run: uv sync --locked --extra dev --extra security --extra server
+        working-directory: MeowGate
       - run: uv run pytest -v -m eval_gate
+        working-directory: MeowGate
       - run: uv run meowgate info
+        working-directory: MeowGate

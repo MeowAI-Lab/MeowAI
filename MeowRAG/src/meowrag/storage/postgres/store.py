@@ -109,7 +109,13 @@ class PostgresKnowledgeStore:
 
         pool = self._require_pool()
         lock_id = _advisory_lock_key(doc.tenant_id, doc.doc_id)
+        write_ctx = RequestContext(
+            tenant_id=doc.tenant_id,
+            user_id="pg_writer",
+            acl_roles=doc.acl_roles | {"admin"},
+        )
         async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            await self._bind_rls(cur, write_ctx)
             await cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
             await cur.execute(
                 """
@@ -198,6 +204,21 @@ class PostgresKnowledgeStore:
             for ch in chunks:
                 if ch.embedding is not None and not all(math.isfinite(v) for v in ch.embedding):
                     raise ValueError(f"Non-finite embedding detected in chunk {ch.chunk_id}.")
+                write_ctx = RequestContext(
+                    tenant_id=ch.tenant_id,
+                    user_id="pg_writer",
+                    acl_roles=ch.acl_roles | {"admin"},
+                )
+                await self._bind_rls(cur, write_ctx)
+                await cur.execute(
+                    "SELECT doc_id FROM chunks WHERE tenant_id = %s AND chunk_id = %s",
+                    (ch.tenant_id, ch.chunk_id),
+                )
+                existing_owner = await cur.fetchone()
+                if existing_owner is not None and str(existing_owner[0]) != ch.doc_id:
+                    raise ValueError(
+                        f"Cross-document chunk_id collision rejected for chunk_id={ch.chunk_id!r}."
+                    )
                 vec_lit = (
                     "[" + ",".join(f"{v:.8f}" for v in ch.embedding) + "]"
                     if ch.embedding is not None
@@ -218,11 +239,19 @@ class PostgresKnowledgeStore:
                         %s, %s::vector, %s, %s::jsonb
                     )
                     ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
+                        title = EXCLUDED.title,
+                        section_path = EXCLUDED.section_path,
                         content = EXCLUDED.content,
                         index_text = EXCLUDED.index_text,
                         search_tokens = EXCLUDED.search_tokens,
+                        start_line = EXCLUDED.start_line,
+                        end_line = EXCLUDED.end_line,
+                        page_no = EXCLUDED.page_no,
+                        acl_roles = EXCLUDED.acl_roles,
                         content_hash = EXCLUDED.content_hash,
                         embedding = EXCLUDED.embedding,
+                        taint_level = EXCLUDED.taint_level,
+                        metadata = EXCLUDED.metadata,
                         updated_at = EXCLUDED.updated_at
                     """,
                     (
@@ -380,21 +409,44 @@ class PostgresKnowledgeStore:
         doc_ids: list[str] | None = None,
         limit: int = 20,
     ) -> list[GrepMatch]:
+        import time
+
+        from meowrag.retrieval.explorer import validate_safe_regex
+
+        validate_safe_regex(pattern)
+        compiled = re.compile(pattern, re.IGNORECASE)
+        safe_limit = max(1, min(int(limit), 100))
         docs = await self.list_documents(ctx)
         doc_filter = set(doc_ids) if doc_ids else None
-        compiled = re.compile(pattern, re.IGNORECASE)
-        matches: list[GrepMatch] = []
-        for doc in docs:
-            if doc_filter is not None and doc.doc_id not in doc_filter:
-                continue
-            for line_no, line in enumerate(doc.content.splitlines(), start=1):
-                if compiled.search(line):
-                    matches.append(
-                        GrepMatch(doc_id=doc.doc_id, title=doc.title, line_no=line_no, line_text=line.strip())
-                    )
-                    if len(matches) >= limit:
+
+        def _scan() -> list[GrepMatch]:
+            matches: list[GrepMatch] = []
+            scanned_bytes = 0
+            deadline = time.monotonic() + 2.0
+            for doc in docs:
+                if doc_filter is not None and doc.doc_id not in doc_filter:
+                    continue
+                for line_no, line in enumerate(doc.content.splitlines(), start=1):
+                    if time.monotonic() > deadline:
                         return matches
-        return matches
+                    bounded_line = line[:65536]
+                    scanned_bytes += len(bounded_line.encode("utf-8"))
+                    if scanned_bytes > 1_048_576:
+                        return matches
+                    if compiled.search(bounded_line):
+                        matches.append(
+                            GrepMatch(
+                                doc_id=doc.doc_id,
+                                title=doc.title,
+                                line_no=line_no,
+                                line_text=bounded_line.strip(),
+                            )
+                        )
+                        if len(matches) >= safe_limit:
+                            return matches
+            return matches
+
+        return await asyncio.to_thread(_scan)
 
     async def search_hybrid(
         self,

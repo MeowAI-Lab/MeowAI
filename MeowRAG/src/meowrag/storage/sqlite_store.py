@@ -300,6 +300,14 @@ class SQLiteKnowledgeStore:
             try:
                 cur.execute("BEGIN IMMEDIATE")
                 for ch in chunks:
+                    existing_owner = cur.execute(
+                        "SELECT doc_id FROM chunks WHERE tenant_id = ? AND chunk_id = ?",
+                        (ch.tenant_id, ch.chunk_id),
+                    ).fetchone()
+                    if existing_owner is not None and str(existing_owner["doc_id"]) != ch.doc_id:
+                        raise ValueError(
+                            f"Cross-document chunk_id collision rejected for chunk_id={ch.chunk_id!r}."
+                        )
                     toks = build_cjk_search_tokens(
                         ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
                     )
@@ -311,11 +319,19 @@ class SQLiteKnowledgeStore:
                             content_hash, embedding, taint_level, metadata
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (tenant_id, chunk_id) DO UPDATE SET
+                            title = excluded.title,
+                            section_path = excluded.section_path,
                             content = excluded.content,
                             index_text = excluded.index_text,
                             search_tokens = excluded.search_tokens,
+                            start_line = excluded.start_line,
+                            end_line = excluded.end_line,
+                            page_no = excluded.page_no,
+                            acl_roles = excluded.acl_roles,
                             content_hash = excluded.content_hash,
                             embedding = excluded.embedding,
+                            taint_level = excluded.taint_level,
+                            metadata = excluded.metadata,
                             updated_at = excluded.updated_at
                         """,
                         (
@@ -366,6 +382,10 @@ class SQLiteKnowledgeStore:
                 (tenant_id, doc_id),
             ).fetchone()
         return self._row_to_doc(row) if row is not None else None
+
+    async def get_document_unfiltered(self, tenant_id: str, doc_id: str) -> Document | None:
+        """Internal unfiltered lookup for pre-write ACL verification."""
+        return await asyncio.to_thread(self._get_document_sync, tenant_id, doc_id)
 
     async def get_document(self, ctx: RequestContext, doc_id: str) -> Document | None:
         doc = await asyncio.to_thread(self._get_document_sync, ctx.tenant_id, doc_id)
@@ -498,27 +518,60 @@ class SQLiteKnowledgeStore:
         doc_ids: list[str] | None = None,
         limit: int = 20,
     ) -> list[GrepMatch]:
-        if len(pattern) > 256:
-            raise ValueError("Regex pattern exceeds maximum allowed length (256 chars).")
+        import time
+
+        from meowrag.retrieval.explorer import validate_safe_regex
+
+        validate_safe_regex(pattern)
         compiled = re.compile(pattern, re.IGNORECASE)
+        safe_limit = max(1, min(int(limit), 100))
         docs = await self.list_documents(ctx)
         doc_filter = set(doc_ids) if doc_ids else None
-        matches: list[GrepMatch] = []
-        scanned_bytes = 0
-        for doc in docs:
-            if doc_filter is not None and doc.doc_id not in doc_filter:
-                continue
-            for line_no, line in enumerate(doc.content.splitlines(), start=1):
-                scanned_bytes += len(line.encode("utf-8"))
-                if scanned_bytes > 1_048_576:
-                    return matches
-                if compiled.search(line):
-                    matches.append(
-                        GrepMatch(doc_id=doc.doc_id, title=doc.title, line_no=line_no, line_text=line.strip())
-                    )
-                    if len(matches) >= limit:
+
+        def _scan() -> list[GrepMatch]:
+            matches: list[GrepMatch] = []
+            scanned_bytes = 0
+            deadline = time.monotonic() + 2.0
+            for doc in docs:
+                if doc_filter is not None and doc.doc_id not in doc_filter:
+                    continue
+                for line_no, line in enumerate(doc.content.splitlines(), start=1):
+                    if time.monotonic() > deadline:
                         return matches
-        return matches
+                    bounded_line = line[:65536]
+                    scanned_bytes += len(bounded_line.encode("utf-8"))
+                    if scanned_bytes > 1_048_576:
+                        return matches
+                    if compiled.search(bounded_line):
+                        matches.append(
+                            GrepMatch(
+                                doc_id=doc.doc_id,
+                                title=doc.title,
+                                line_no=line_no,
+                                line_text=bounded_line.strip(),
+                            )
+                        )
+                        if len(matches) >= safe_limit:
+                            return matches
+            return matches
+
+        return await asyncio.to_thread(_scan)
+
+    @staticmethod
+    def _sql_acl_clause(col: str, roles: list[str]) -> tuple[str, list[Any]]:
+        """Build SQLite JSON ACL pre-filter predicate evaluated strictly BEFORE SQL LIMIT."""
+        if roles:
+            placeholders = ", ".join("?" for _ in roles)
+            clause = (
+                f"(json_valid({col}) AND json_type({col}) = 'array' "
+                f"AND EXISTS (SELECT 1 FROM json_each({col}) WHERE value = 'public' OR value IN ({placeholders})))"
+            )
+            return clause, list(roles)
+        clause = (
+            f"(json_valid({col}) AND json_type({col}) = 'array' "
+            f"AND EXISTS (SELECT 1 FROM json_each({col}) WHERE value = 'public'))"
+        )
+        return clause, []
 
     def _search_hybrid_sync(
         self,
@@ -532,18 +585,21 @@ class SQLiteKnowledgeStore:
         fts_limit = max(top_k * 8, 64)
         lexical: list[tuple[Chunk, float]] = []
         seen_chunks: dict[str, Chunk] = {}
+        caller_roles = sorted(ctx.acl_roles)
+        c_acl_sql, c_acl_params = self._sql_acl_clause("c.acl_roles", caller_roles)
+        d_acl_sql, d_acl_params = self._sql_acl_clause("d.acl_roles", caller_roles)
 
         with self._lock:
-            # 1. SQL-level FTS5 BM25 Pre-Filtered Candidate Retrieval (zero full-tenant scan!)
+            # 1. SQL-level FTS5 BM25 + ACL Pre-Filtered Candidate Retrieval BEFORE LIMIT (zero recall starvation!)
             if fts_expr:
                 fts_sql = (
                     "SELECT c.*, d.acl_roles AS doc_acl_roles, bm25(chunks_fts) AS bm25_rank "
                     "FROM chunks_fts f "
                     "JOIN chunks c ON c.tenant_id = f.tenant_id AND c.chunk_id = f.chunk_id "
                     "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
-                    "WHERE chunks_fts MATCH ? AND f.tenant_id = ?"
+                    f"WHERE chunks_fts MATCH ? AND f.tenant_id = ? AND {c_acl_sql} AND {d_acl_sql}"
                 )
-                fts_params: list[Any] = [fts_expr, ctx.tenant_id]
+                fts_params: list[Any] = [fts_expr, ctx.tenant_id, *c_acl_params, *d_acl_params]
                 if category is not None:
                     fts_sql += " AND d.category = ?"
                     fts_params.append(category)
@@ -563,15 +619,15 @@ class SQLiteKnowledgeStore:
                         lex_score += 0.5
                     lexical.append((ch, lex_score))
 
-            # 2. Bounded Dense Vector Candidate Fetch (capped by max_dense_scan)
+            # 2. Bounded Dense Vector Candidate Fetch with SQL ACL Pre-Filtering BEFORE LIMIT
             dense_candidates: list[Chunk] = list(seen_chunks.values())
             if query_embedding is not None:
                 dense_sql = (
                     "SELECT c.*, d.acl_roles AS doc_acl_roles FROM chunks c "
                     "JOIN documents d ON d.tenant_id = c.tenant_id AND d.doc_id = c.doc_id "
-                    "WHERE c.tenant_id = ? AND c.embedding IS NOT NULL"
+                    f"WHERE c.tenant_id = ? AND c.embedding IS NOT NULL AND {c_acl_sql} AND {d_acl_sql}"
                 )
-                dense_params: list[Any] = [ctx.tenant_id]
+                dense_params: list[Any] = [ctx.tenant_id, *c_acl_params, *d_acl_params]
                 if category is not None:
                     dense_sql += " AND d.category = ?"
                     dense_params.append(category)

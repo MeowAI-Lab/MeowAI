@@ -6,11 +6,18 @@ services:
       - "8181:8181"
 
   meowharness:
-    build: .
+    build:
+      context: ..
+      dockerfile: MeowHarness/Dockerfile
     depends_on:
       - opa
     environment:
-      MEOWHARNESS_OPA_URL: http://opa:8181/v1/data/meowharness/authz
-      MEOWHARNESS_OPA_MODE: shadow
+      MEOWHARNESS_ENVIRONMENT: dev
+      MEOWHARNESS_SQLITE_PATH: /data/meowharness.db
+    volumes:
+      - meowharness_data:/data
     ports:
-      - "8020:8020"
+      - "8090:8090"
+
+volumes:
+  meowharness_data:

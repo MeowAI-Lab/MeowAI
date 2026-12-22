@@ -1,12 +1,17 @@
 services:
   meowwiki:
-    build: .
+    build:
+      context: ..
+      dockerfile: MeowWiki/Dockerfile
     ports:
-      - "8020:8020"
+      - "127.0.0.1:8020:8020"
     environment:
-      - MEOWWIKI_MODE=production
-      - DATABASE_URL=postgresql://meowwiki:meowwiki@postgres:5432/meowwiki
-      - REDIS_URL=redis://redis:6379/0
+      - MEOWWIKI_ENVIRONMENT=dev
+      - MEOWWIKI_SQLITE_PATH=/data/meowwiki.db
+      - MEOWWIKI_ALLOWED_HOSTS=localhost,127.0.0.1,host.docker.internal,meowwiki,meowwiki-api
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-meowwiki_redis_dev_only}@redis:6379/0
+    volumes:
+      - wiki_data:/data
     depends_on:
       - postgres
       - redis
@@ -15,12 +20,16 @@ services:
     image: postgres:16-alpine
     environment:
       - POSTGRES_USER=meowwiki
-      - POSTGRES_PASSWORD=meowwiki
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-meowwiki_dev_only}
       - POSTGRES_DB=meowwiki
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
 
   redis:
     image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-meowwiki_redis_dev_only}"]
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
+
+volumes:
+  wiki_data:

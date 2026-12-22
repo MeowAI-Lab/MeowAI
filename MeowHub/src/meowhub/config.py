@@ -11,9 +11,13 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from meowcore.config_base import MeowBaseSettings, validate_production_secret
+from meowcore.config_base import (
+    MeowBaseSettings,
+    resolve_strict_environment,
+    validate_production_secret,
+)
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
-from pydantic_settings import SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class RuntimeProfile(StrEnum):
@@ -53,9 +57,24 @@ class HubSettings(MeowBaseSettings):
 
     # Cryptographic keys (MUST be >= 32 chars; NEVER empty or ephemeral random across replicas!)
     hmac_signing_secret: str = "meowconsole-dev-hmac-secret-change-in-prod"
+    bearer_hmac_secret: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHUB_BEARER_HMAC_SECRET", "bearer_hmac_secret"),
+    )
     vault_master_key_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    admin_bearer_token: str = "meowhub-dev-admin-token"
+    admin_bearer_token: str = Field(
+        default="meowhub-dev-admin-token",
+        validation_alias=AliasChoices("MEOWHUB_ADMIN_BEARER_TOKEN", "MEOWHUB_ADMIN_TOKEN", "admin_bearer_token"),
+    )
     scim_bearer_token: str = "meowhub-dev-scim-token"
+    proxy_control_token: str = Field(
+        default="meowhub-dev-proxy-control-token",
+        validation_alias=AliasChoices("MEOWHUB_PROXY_CONTROL_TOKEN", "proxy_control_token"),
+    )
+    egress_proxy_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MEOWHUB_EGRESS_PROXY_URL", "egress_proxy_url"),
+    )
 
     # CORS safety invariant: NEVER allow '*' with credentials=True
     cors_allowed_origins: list[str] = Field(
@@ -175,5 +194,56 @@ class HubSettings(MeowBaseSettings):
         )
         validate_production_secret(
             self.scim_bearer_token, field_name="scim_bearer_token", environment=effective_env, min_length=24
+        )
+        validate_production_secret(
+            self.proxy_control_token, field_name="proxy_control_token", environment=effective_env, min_length=24
+        )
+        if self.bearer_hmac_secret is not None:
+            validate_production_secret(
+                self.bearer_hmac_secret, field_name="bearer_hmac_secret", environment=effective_env, min_length=32
+            )
+        return self
+
+    @property
+    def effective_bearer_hmac_secret(self) -> str:
+        """Separate Bearer JWT signing secret (falls back to hmac_secret/hmac_signing_secret in dev)."""
+        return self.bearer_hmac_secret or self.hmac_secret or self.hmac_signing_secret
+
+
+class ProxySettings(BaseSettings):
+    """Dedicated minimal settings for standalone `:8041` Egress Proxy (never requires control-plane secrets)."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="MEOWHUB_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    environment: str = "dev"
+    profile: RuntimeProfile = RuntimeProfile.LOCAL_ZERO_DOCKER
+    egress_proxy_host: str = "127.0.0.1"
+    egress_proxy_port: int = 8041
+    proxy_max_body_sub_bytes: int = 16 * 1024 * 1024
+    proxy_max_bindings: int = 32
+    proxy_allow_redirects: bool = False
+    proxy_forward_mode: str = "simulate"
+    proxy_control_token: str = Field(
+        default="meowhub-dev-proxy-control-token",
+        validation_alias=AliasChoices("MEOWHUB_PROXY_CONTROL_TOKEN", "proxy_control_token"),
+    )
+
+    @model_validator(mode="after")
+    def _validate_proxy_invariants(self) -> ProxySettings:
+        if self.proxy_allow_redirects:
+            raise ValueError("SECURITY REDLINE: Egress proxy auto-redirects must remain False")
+        effective_env = resolve_strict_environment(
+            "MEOWHUB",
+            explicit="production" if self.profile == RuntimeProfile.PRODUCTION else self.environment,
+        )
+        validate_production_secret(
+            self.proxy_control_token,
+            field_name="proxy_control_token",
+            environment=effective_env,
+            min_length=24,
         )
         return self

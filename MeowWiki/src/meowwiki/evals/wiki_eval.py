@@ -113,7 +113,7 @@ async def evaluate_wiki_five_kpis(
 
     n = max(1, len(benchmark_items))
     avg_hops = round(total_hops / n, 3)
-    p3 = round(pass_pow_k(n, passed, 3), 4) if benchmark_items else 1.0
+    p3 = round(pass_pow_k(n, passed, min(3, n)), 4) if benchmark_items else 1.0
     kpi5 = (passed == len(benchmark_items)) and (avg_hops <= max_avg_hops)
 
     return WikiFiveKPIReport(

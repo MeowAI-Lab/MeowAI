@@ -23,8 +23,14 @@ _SOFT_BLOCK_PATTERNS = (
     re.compile(r"\b403\s+forbidden\b", re.IGNORECASE),
 )
 
-_PDF_META_KEY_RE = re.compile(rb"/(Author|Creator|Producer|Subject|Keywords|Title)\s*\([^)]*\)")
+_PDF_META_KEY_RE = re.compile(rb"/(Author|Creator|Producer|Subject|Keywords|Title)\s*(?:\((?:\\.|[^\\()])*\)|<[0-9A-Fa-f\s]*>)")
+_PDF_XMP_RE = re.compile(rb"<x:xmpmeta\b[^>]*>.*?</x:xmpmeta>", re.DOTALL | re.IGNORECASE)
 _PDF_ANNOT_RE = re.compile(rb"/Annots\s*\[[^\]]*\]")
+
+
+def normalize_mime_type(mime_type: str) -> str:
+    """Strip MIME parameters (e.g. `; charset=binary`) and lowercase."""
+    return mime_type.split(";", 1)[0].strip().lower()
 
 
 def is_real_success(text: str) -> tuple[bool, str]:
@@ -59,7 +65,7 @@ class MimeAndPageCostRouter:
         page_probes: list[tuple[int, float, bool]] | None = None,
     ) -> list[PageProbeResult]:
         """page_probes entries: (text_chars, image_area_ratio, has_merged_financial_table)."""
-        low = mime_type.lower().strip()
+        low = normalize_mime_type(mime_type)
         if low in ("text/plain", "text/markdown", "text/csv", "application/json"):
             return [PageProbeResult(0, "flash_text", 1, 0.0, False, "native_text_mime")]
         if low.startswith("image/"):
@@ -129,6 +135,8 @@ def map_crop_to_original(
     x1, y1, x2, y2 = crop_box_abs
     if any(isinstance(v, bool) for v in crop_box_abs):
         raise TerminalBusinessError("Crop coordinates cannot be booleans.", error_code="INVALID_CROP_COORDS")
+    if any(not math.isfinite(float(v)) for v in crop_box_abs):
+        raise TerminalBusinessError("Crop coordinates must be finite numbers.", error_code="INVALID_CROP_COORDS")
     if all(isinstance(v, float) and 0.0 <= v <= 1.0 for v in crop_box_abs) and (x2 <= 1.0 and y2 <= 1.0):
         raise TerminalBusinessError(
             "Normalized [0,1] float crop coordinates are FORBIDDEN; use absolute pixels aligned to resized_dims.",
@@ -139,10 +147,12 @@ def map_crop_to_original(
 
     rw, rh = resized_dims
     ow, oh = original_dims
+    if rw <= 0 or rh <= 0 or ow <= 0 or oh <= 0:
+        raise TerminalBusinessError("Image dimensions must be strictly positive.", error_code="INVALID_IMAGE_DIMS")
     sx = ow / rw
     sy = oh / rh
-    ox1 = max(0, min(ow, int(round(x1 * sx))))
-    oy1 = max(0, min(oh, int(round(y1 * sy))))
+    ox1 = max(0, min(ow - 1, int(round(x1 * sx))))
+    oy1 = max(0, min(oh - 1, int(round(y1 * sy))))
     ox2 = max(ox1 + 1, min(ow, int(round(x2 * sx))))
     oy2 = max(oy1 + 1, min(oh, int(round(y2 * sy))))
     return (ox1, oy1, ox2, oy2)
@@ -154,7 +164,7 @@ def inject_vlm_placeholder_text(user_text: str) -> str:
 
 
 def strip_jpeg_exif_and_comments(raw: bytes) -> tuple[bytes, int]:
-    """Deterministic binary JPEG APP1(EXIF/XMP)/APP13(IPTC)/COM stripper (0 external C deps)."""
+    """Deterministic binary JPEG APP1(EXIF/XMP)/APP13(IPTC)/COM stripper (fail-closed on malformed segments)."""
     if len(raw) < 4 or raw[:2] != b"\xff\xd8":
         return raw, 0
     out = bytearray(b"\xff\xd8")
@@ -163,12 +173,17 @@ def strip_jpeg_exif_and_comments(raw: bytes) -> tuple[bytes, int]:
     n = len(raw)
     while idx < n:
         if raw[idx] != 0xFF:
-            out.extend(raw[idx:])
-            break
+            raise PolicyDeniedError(
+                "Malformed JPEG byte stream (expected 0xFF marker); refusing unstripped egress.",
+                rule_id="MALFORMED_JPEG_EGRESS_BLOCK",
+            )
         while idx < n and raw[idx] == 0xFF:
             idx += 1
         if idx >= n:
-            break
+            raise PolicyDeniedError(
+                "Truncated JPEG marker; refusing unstripped egress.",
+                rule_id="MALFORMED_JPEG_EGRESS_BLOCK",
+            )
         marker = raw[idx]
         idx += 1
         if marker == 0xD9:  # EOI
@@ -178,9 +193,22 @@ def strip_jpeg_exif_and_comments(raw: bytes) -> tuple[bytes, int]:
             out.extend(b"\xff\xda")
             out.extend(raw[idx:])
             break
+        # Standalone markers without length field (TEM 0x01, RST0..RST7 0xD0..0xD7)
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            out.append(0xFF)
+            out.append(marker)
+            continue
         if idx + 2 > n:
-            break
+            raise PolicyDeniedError(
+                "Truncated JPEG segment length; refusing unstripped egress.",
+                rule_id="MALFORMED_JPEG_EGRESS_BLOCK",
+            )
         seg_len = int.from_bytes(raw[idx : idx + 2], "big")
+        if seg_len < 2 or idx + seg_len > n:
+            raise PolicyDeniedError(
+                f"Invalid JPEG segment length {seg_len}; refusing unstripped egress.",
+                rule_id="MALFORMED_JPEG_EGRESS_BLOCK",
+            )
         seg_end = idx + seg_len
         if marker in (0xE1, 0xED, 0xFE):  # APP1 EXIF/XMP, APP13 IPTC, COM comment
             stripped += 1
@@ -192,34 +220,84 @@ def strip_jpeg_exif_and_comments(raw: bytes) -> tuple[bytes, int]:
     return bytes(out), stripped
 
 
+def _strip_balanced_pdf_meta(raw: bytes) -> tuple[bytes, int]:
+    """Strip PDF metadata keys with balanced/escaped parentheses or hex strings."""
+    keys = (b"/Author", b"/Creator", b"/Producer", b"/Subject", b"/Keywords", b"/Title")
+    out = bytearray()
+    idx = 0
+    n = len(raw)
+    count = 0
+    while idx < n:
+        matched_key: bytes | None = None
+        if raw[idx : idx + 1] == b"/":
+            for k in keys:
+                if raw.startswith(k, idx):
+                    after = idx + len(k)
+                    if after < n and raw[after : after + 1] in (b" ", b"\t", b"\r", b"\n", b"(", b"<"):
+                        matched_key = k
+                        break
+        if matched_key is None:
+            out.append(raw[idx])
+            idx += 1
+            continue
+        j = idx + len(matched_key)
+        while j < n and raw[j : j + 1] in (b" ", b"\t", b"\r", b"\n"):
+            j += 1
+        if j < n and raw[j : j + 1] == b"(":
+            depth = 1
+            j += 1
+            while j < n and depth > 0:
+                b_ch = raw[j : j + 1]
+                if b_ch == b"\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if b_ch == b"(":
+                    depth += 1
+                elif b_ch == b")":
+                    depth -= 1
+                j += 1
+            out.extend(matched_key + b"()")
+            count += 1
+            idx = j
+        elif j < n and raw[j : j + 1] == b"<" and raw[j : j + 2] != b"<<":
+            end_hex = raw.find(b">", j + 1)
+            if end_hex != -1:
+                out.extend(matched_key + b"()")
+                count += 1
+                idx = end_hex + 1
+            else:
+                out.append(raw[idx])
+                idx += 1
+        else:
+            out.append(raw[idx])
+            idx += 1
+    return bytes(out), count
+
+
 def strip_pdf_metadata_annotations(raw: bytes) -> tuple[bytes, int]:
-    """Strips plaintext PDF /Author /Creator /Subject /Annots PII metadata before cloud upload."""
+    """Strips plaintext/hex/nested-paren PDF metadata, XMP streams, and /Annots before cloud upload."""
     if not raw.startswith(b"%PDF"):
         return raw, 0
-    count = 0
-
-    def _blank_meta(m: re.Match[bytes]) -> bytes:
-        nonlocal count
-        count += 1
-        return b"/" + m.group(1) + b"()"
-
-    cleaned = _PDF_META_KEY_RE.sub(_blank_meta, raw)
-    cleaned2, ann_n = _PDF_ANNOT_RE.subn(b"/Annots []", cleaned)
-    return cleaned2, count + ann_n
+    cleaned, count = _strip_balanced_pdf_meta(raw)
+    cleaned2, xmp_n = _PDF_XMP_RE.subn(b"", cleaned)
+    cleaned3, ann_n = _PDF_ANNOT_RE.subn(b"/Annots []", cleaned2)
+    return cleaned3, count + xmp_n + ann_n
 
 
 def strip_egress_file_metadata(*, mime_type: str, raw: bytes) -> tuple[bytes, int]:
     """Mandatory egress metadata scrubber blocking EXIF GPS, PDF comments, and DICOM PII headers."""
-    low = mime_type.lower()
-    if low in ("image/jpeg", "image/jpg"):
-        return strip_jpeg_exif_and_comments(raw)
-    if low == "application/pdf":
-        return strip_pdf_metadata_annotations(raw)
-    if low == "application/dicom":
+    low = normalize_mime_type(mime_type)
+    # Magic-byte sniffing prevents MIME-parameter or spoofing bypasses!
+    is_dicom_magic = len(raw) >= 132 and raw[128:132] == b"DICM"
+    if low == "application/dicom" or is_dicom_magic:
         raise PolicyDeniedError(
             "Raw DICOM headers contain protected patient PII; convert to stripped bitmap first.",
             rule_id="DICOM_EGRESS_BLOCK",
         )
+    if low in ("image/jpeg", "image/jpg") or raw[:2] == b"\xff\xd8":
+        return strip_jpeg_exif_and_comments(raw)
+    if low == "application/pdf" or raw.startswith(b"%PDF"):
+        return strip_pdf_metadata_annotations(raw)
     return raw, 0
 
 
@@ -294,16 +372,25 @@ class DeterministicInvoiceTableParser:
                     extracted[field_name] = val
 
         lines: list[InvoiceLineItem] = []
+        parse_errors: list[str] = []
         for raw_line in text.splitlines():
             m = _TABLE_LINE_RE.match(raw_line.strip())
             if m is not None:
+                try:
+                    up = _to_dec(m.group(4))
+                    sub = _to_dec(m.group(5))
+                    if not (up.is_finite() and sub.is_finite()):
+                        raise InvalidOperation("Non-finite table numeric value")
+                except InvalidOperation:
+                    parse_errors.append(f"MALFORMED_TABLE_NUMBER[{m.group(1).strip()}]")
+                    continue
                 lines.append(
                     InvoiceLineItem(
                         sku=m.group(1).strip(),
                         description=m.group(2).strip(),
                         quantity=int(m.group(3)),
-                        unit_price=_to_dec(m.group(4)),
-                        subtotal=_to_dec(m.group(5)),
+                        unit_price=up,
+                        subtotal=sub,
                     )
                 )
 
@@ -324,7 +411,7 @@ class DeterministicInvoiceTableParser:
             payment_terms_days=extracted.get("payment_terms_days"),
             contract_clauses=clauses,
         )
-        errors = self.verify_arithmetic(rec)
+        errors = parse_errors + self.verify_arithmetic(rec)
         return rec, errors
 
     @staticmethod

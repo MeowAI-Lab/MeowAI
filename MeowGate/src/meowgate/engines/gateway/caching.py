@@ -6,7 +6,7 @@ import asyncio
 import copy
 import math
 import re
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,9 +86,13 @@ class PromptCachePolicyManager:
     """L2 Server-Side Prompt Cache discipline: pricing-aware _cache_off, 15-RPM sharding, provider hints & cliff alert."""
 
     cliff_drop_threshold: float = 0.15
+    max_alerts: int = 256
+    max_scopes: int = 1024
     last_prefix_hash: str | None = None
     last_hit_ratio: float | None = None
-    alerts: list[dict[str, Any]] = field(default_factory=list)
+    alerts: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=256))
+    _scope_prefix: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    _scope_ratio: OrderedDict[str, float] = field(default_factory=OrderedDict)
 
     @staticmethod
     def should_enable_explicit_cache_write(
@@ -149,28 +153,44 @@ class PromptCachePolicyManager:
             hints["qwen_filler_block"] = " "
         return hints
 
-    def audit_turn(self, *, system_prefix: str, usage: NormalizedUsage) -> dict[str, Any] | None:
+    def audit_turn(
+        self,
+        *,
+        system_prefix: str,
+        usage: NormalizedUsage,
+        scope_key: str = "default",
+    ) -> dict[str, Any] | None:
         fp = sha256_hex(system_prefix)
-        prev = self.last_prefix_hash
-        if prev is not None and fp != prev:
-            alert = {"kind": "prefix_mutation", "previous": prev[:12], "current": fp[:12]}
-            self.alerts.append(alert)
+        prev = self._scope_prefix.get(scope_key)
+        self._scope_prefix[scope_key] = fp
+        self._scope_prefix.move_to_end(scope_key)
+        while len(self._scope_prefix) > self.max_scopes:
+            self._scope_prefix.popitem(last=False)
+        if scope_key == "default":
             self.last_prefix_hash = fp
+        if prev is not None and fp != prev:
+            alert = {"kind": "prefix_mutation", "scope": scope_key, "previous": prev[:12], "current": fp[:12]}
+            self.alerts.append(alert)
             return alert
-        self.last_prefix_hash = fp
         if usage.full_input_tokens <= 0:
             return None
         ratio = usage.cache_hit_ratio
-        if self.last_hit_ratio is not None and (self.last_hit_ratio - ratio) > self.cliff_drop_threshold:
+        prev_ratio = self._scope_ratio.get(scope_key)
+        self._scope_ratio[scope_key] = ratio
+        self._scope_ratio.move_to_end(scope_key)
+        while len(self._scope_ratio) > self.max_scopes:
+            self._scope_ratio.popitem(last=False)
+        if scope_key == "default":
+            self.last_hit_ratio = ratio
+        if prev_ratio is not None and (prev_ratio - ratio) > self.cliff_drop_threshold:
             cliff_alert: dict[str, Any] = {
                 "kind": "cache_hit_cliff",
-                "previous_ratio": round(self.last_hit_ratio, 4),
+                "scope": scope_key,
+                "previous_ratio": round(prev_ratio, 4),
                 "current_ratio": round(ratio, 4),
             }
             self.alerts.append(cliff_alert)
-            self.last_hit_ratio = ratio
             return cliff_alert
-        self.last_hit_ratio = ratio
         return None
 
 
@@ -329,17 +349,43 @@ class RequestCoalescer:
 
     def __init__(self) -> None:
         self._inflight: dict[str, asyncio.Task[Any]] = {}
+        self._waiters: dict[str, int] = {}
         self.coalesced_count = 0
 
     async def run(self, key: str, coro_factory: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
         existing = self._inflight.get(key)
         if existing is not None:
             self.coalesced_count += 1
-            return copy.deepcopy(await asyncio.shield(existing))
+            self._waiters[key] = self._waiters.get(key, 0) + 1
+            try:
+                return copy.deepcopy(await asyncio.shield(existing))
+            finally:
+                rem = self._waiters.get(key, 1) - 1
+                if rem <= 0:
+                    self._waiters.pop(key, None)
+                    if existing.done():
+                        self._inflight.pop(key, None)
+                else:
+                    self._waiters[key] = rem
+
         task: asyncio.Task[Any] = asyncio.create_task(coro_factory())
         self._inflight[key] = task
+        self._waiters[key] = 1
+
+        def _cleanup(_t: asyncio.Task[Any]) -> None:
+            if self._inflight.get(key) is _t:
+                self._inflight.pop(key, None)
+
+        task.add_done_callback(_cleanup)
         try:
-            res = await task
+            # Shield the leader too so cancelling the leader does NOT abort followers!
+            res = await asyncio.shield(task)
             return copy.deepcopy(res)
         finally:
-            self._inflight.pop(key, None)
+            rem = self._waiters.get(key, 1) - 1
+            if rem <= 0:
+                self._waiters.pop(key, None)
+                if not task.done():
+                    task.cancel()
+            else:
+                self._waiters[key] = rem

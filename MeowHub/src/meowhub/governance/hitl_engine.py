@@ -115,6 +115,9 @@ class ServerAuthoritativeHitlEngine:
             expires_at=(now + timedelta(seconds=ttl_seconds)).isoformat(),
             created_at=utc_now_iso(),
         )
+        if len(self._tickets) >= 10_000:
+            oldest = next(iter(self._tickets))
+            self._tickets.pop(oldest, None)
         self._tickets[tid] = ticket
         return ticket
 
@@ -128,12 +131,15 @@ class ServerAuthoritativeHitlEngine:
         approver_key_id: str = "approver-ed25519-k1",
         agent_key_id: str = "agent-ed25519-k1",
         idempotency_key: str | None = None,
+        expected_session_id: str | None = None,
         now: datetime | None = None,
     ) -> tuple[bool, str, ApprovalTicket | None]:
-        """Atomically verify HMAC, TTL, arg immutability, Ed25519 dual receipts & idempotency."""
+        """Atomically verify HMAC, TTL, session binding, arg immutability, Ed25519 dual receipts & idempotency."""
         ticket = self._tickets.get(ticket_id)
         if ticket is None:
             return False, "TICKET_NOT_FOUND", None
+        if expected_session_id is not None and ticket.session_id != expected_session_id:
+            return False, "TICKET_SESSION_MISMATCH", ticket
         if ticket.status != ApprovalStatus.PENDING:
             return False, f"INVALID_STATE:{ticket.status.value}", ticket
 
@@ -229,6 +235,8 @@ class ServerAuthoritativeHitlEngine:
             ticket.human_receipt = human_rcpt
             ticket.agent_receipt = agent_rcpt
             self._receipt_chain_head = agent_rcpt.receipt_hash
+            if len(self._consumed_idempotency_keys) >= 50_000:
+                self._consumed_idempotency_keys = set(list(self._consumed_idempotency_keys)[-25_000:])
             self._consumed_idempotency_keys.add(idem)
             ticket.status = ApprovalStatus.SETTLED
             return True, "SETTLED_DUAL_AUTHORITY", ticket

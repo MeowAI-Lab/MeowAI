@@ -164,11 +164,11 @@ def test_b02_b04_http_governance_middleware_429_and_prometheus_metrics() -> None
     assert int(r3.headers["retry-after"]) >= 1
     assert r3.json()["code"] == "RATE_LIMIT_EXCEEDED"
 
-    # Separate tenant is unaffected
+    # Rotating spoofed X-Tenant-Id from the SAME peer IP MUST NOT bypass pre-auth 429
     rb = client.post("/v1/work", headers={"X-Tenant-Id": "tenant-beta"})
-    assert rb.status_code == 200
+    assert rb.status_code == 429
 
-    # /mcp is also protected by tenant rate limiting
+    # /mcp is also protected by IP-keyed pre-auth rate limiting (separate coarse bucket)
     assert client.post("/mcp", headers={"X-Tenant-Id": "tenant-alpha"}).status_code == 200
     assert client.post("/mcp", headers={"X-Tenant-Id": "tenant-alpha"}).status_code == 200
     assert client.post("/mcp", headers={"X-Tenant-Id": "tenant-alpha"}).status_code == 429

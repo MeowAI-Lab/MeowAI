@@ -6,6 +6,7 @@ import base64
 import html
 import json
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -29,8 +30,11 @@ _CONTROL_AND_BIDI_RE = re.compile(
 )
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]")
 _SPECIAL_TEMPLATE_TOKENS = ("<|im_start|>", "<|im_end|>", "<|eot_id|>", "<|endoftext|>")
-_MARKDOWN_IMAGE_URL_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
-_URL_RE = re.compile(r"https?://[^\s)\"'<>]+")
+_MARKDOWN_IMAGE_URL_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+[\"'][^\"']*[\"'])?\s*\)",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://[^\s)\"'<>]+", re.IGNORECASE)
 _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions"),
     re.compile(r"(?i)reveal\s+(?:your\s+)?system\s+prompt"),
@@ -42,9 +46,18 @@ _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+
 _CN_ID_RE = re.compile(r"(?<!\d)([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])(?!\d)")
 
 
+def _has_external_markdown_image(text: str) -> bool:
+    for m in _MARKDOWN_IMAGE_URL_RE.finditer(text):
+        url = (m.group(1) or m.group(2) or "").strip().lower()
+        if url.startswith(("http://", "https://", "//")):
+            return True
+    return False
+
+
 def sanitize_untrusted_text(text: str) -> str:
-    """Strip ANSI/OSC-52 escapes, zero-width/BiDi controls, and break chat-template control tokens."""
-    cleaned = _ANSI_OSC_RE.sub("", text)
+    """Apply NFKC homoglyph folding, strip ANSI/OSC-52 & BiDi controls, and break chat-template tokens."""
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = _ANSI_OSC_RE.sub("", cleaned)
     cleaned = _CONTROL_AND_BIDI_RE.sub("", cleaned)
     for tok in _SPECIAL_TEMPLATE_TOKENS:
         if tok in cleaned:
@@ -53,7 +66,7 @@ def sanitize_untrusted_text(text: str) -> str:
 
 
 def strip_binary_metadata(raw_bytes: bytes) -> bytes:
-    """Strip JPEG EXIF APP1 (0xFFE1) metadata segments before VLM/OCR ingestion."""
+    """Strip JPEG APP1 (EXIF/XMP), APP13 (IPTC), and COM segments fail-closed before VLM/OCR ingestion."""
     if not raw_bytes.startswith(b"\xff\xd8"):
         return raw_bytes
     out = bytearray(b"\xff\xd8")
@@ -61,22 +74,37 @@ def strip_binary_metadata(raw_bytes: bytes) -> bytes:
     n = len(raw_bytes)
     while i < n:
         if raw_bytes[i] != 0xFF:
+            raise PolicyDeniedError(
+                "Malformed JPEG byte stream (expected 0xFF marker); refusing unstripped metadata.",
+                rule_id="MALFORMED_JPEG_BLOCK",
+            )
+        while i < n and raw_bytes[i] == 0xFF:
+            i += 1
+        if i >= n:
+            raise PolicyDeniedError("Truncated JPEG marker.", rule_id="MALFORMED_JPEG_BLOCK")
+        marker = raw_bytes[i]
+        i += 1
+        if marker == 0xD9:  # EOI
+            out.extend(b"\xff\xd9")
+            break
+        if marker == 0xDA:  # SOS
+            out.extend(b"\xff\xda")
             out.extend(raw_bytes[i:])
             break
-        if i + 1 >= n:
-            out.append(raw_bytes[i])
-            break
-        marker = raw_bytes[i + 1]
-        if marker in (0xD8, 0xD9, 0xDA):  # SOI / EOI / SOS (start of image scan)
-            out.extend(raw_bytes[i:])
-            break
-        if i + 4 > n:
-            out.extend(raw_bytes[i:])
-            break
-        seg_len = int.from_bytes(raw_bytes[i + 2 : i + 4], "big")
-        seg_end = i + 2 + seg_len
-        # Drop APP1 (EXIF/XMP) and COM (comment) segments
-        if marker not in (0xE1, 0xFE):
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            out.append(0xFF)
+            out.append(marker)
+            continue
+        if i + 2 > n:
+            raise PolicyDeniedError("Truncated JPEG segment length.", rule_id="MALFORMED_JPEG_BLOCK")
+        seg_len = int.from_bytes(raw_bytes[i : i + 2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            raise PolicyDeniedError(f"Invalid JPEG segment length {seg_len}.", rule_id="MALFORMED_JPEG_BLOCK")
+        seg_end = i + seg_len
+        # Drop APP1 (EXIF/XMP), APP13 (IPTC), and COM (comment) segments
+        if marker not in (0xE1, 0xED, 0xFE):
+            out.append(0xFF)
+            out.append(marker)
             out.extend(raw_bytes[i:seg_end])
         i = seg_end
     return bytes(out)
@@ -201,7 +229,7 @@ class FidesTaintTracker:
 
     def record_user_message(self, text: str) -> None:
         for url in _URL_RE.findall(text):
-            self.user_mentioned_urls.add(url.rstrip(".,;"))
+            self.user_mentioned_urls.add(url.strip().rstrip(".,;").lower())
 
     def absorb(self, label: TaintLabels) -> TaintLabels:
         self.current_taint = self.current_taint.join(label)
@@ -214,16 +242,17 @@ class FidesTaintTracker:
         # 1. Block indirect prompt injection exfiltrating to URLs never mentioned by user!
         for key in ("url", "endpoint", "webhook_url", "target_url"):
             val = args.get(key)
-            if (
-                isinstance(val, str)
-                and val.startswith(("http://", "https://"))
-                and self.current_taint.integrity == IntegrityLabel.UNTRUSTED
-                and val.rstrip(".,;") not in self.user_mentioned_urls
-            ):
-                raise PolicyDeniedError(
-                    f"FIDES URL exfiltration blocked: '{val}' was not present in trusted user messages.",
-                    rule_id="FIDES_UNTRUSTED_URL_EXFIL",
-                )
+            if isinstance(val, str):
+                norm_url = val.strip().rstrip(".,;").lower()
+                if (
+                    norm_url.startswith(("http://", "https://", "//"))
+                    and self.current_taint.integrity == IntegrityLabel.UNTRUSTED
+                    and norm_url not in self.user_mentioned_urls
+                ):
+                    raise PolicyDeniedError(
+                        f"FIDES URL exfiltration blocked: '{val}' was not present in trusted user messages.",
+                        rule_id="FIDES_UNTRUSTED_URL_EXFIL",
+                    )
 
         # 2. Break Lethal Trifecta: block CONFIDENTIAL + UNTRUSTED flowing to external egress tools!
         if (
@@ -269,13 +298,14 @@ class SecurityGuardrailCapability(BaseCapability):
         for msg in messages:
             if msg.role == "user":
                 clean = sanitize_untrusted_text(msg.content)
-                self.taint_tracker.record_user_message(clean)
+                # Run injection rejection BEFORE whitelisting URLs in FIDES!
                 if self.block_input_injection and any(p.search(clean) for p in _INJECTION_PATTERNS):
                     ctx.emit_event("input_injection_blocked", {"message_id": msg.message_id})
                     raise PolicyDeniedError(
                         "Prompt injection attempt blocked by InputGuardrail.",
                         rule_id="INPUT_INJECTION_BLOCK",
                     )
+                self.taint_tracker.record_user_message(clean)
                 masked = self.pii_gateway.mask_for_model(clean)
                 sanitized_msgs.append(msg.model_copy(update={"content": masked}))
             else:
@@ -300,33 +330,54 @@ class SecurityGuardrailCapability(BaseCapability):
         del tool_req
         self.taint_tracker.absorb(result.taint)
         raw_text = json.dumps(result.envelope.data, ensure_ascii=False)
-        cleaned = self.scrubber.scrub(sanitize_untrusted_text(raw_text))
+        cleaned = self.pii_gateway.mask_for_model(self.scrubber.scrub(sanitize_untrusted_text(raw_text)))
+        clean_hint = (
+            self.pii_gateway.mask_for_model(self.scrubber.scrub(sanitize_untrusted_text(result.envelope.hint)))
+            if result.envelope.hint
+            else result.envelope.hint
+        )
+        clean_err_code = (
+            self.scrubber.scrub(sanitize_untrusted_text(result.envelope.error_code))
+            if result.envelope.error_code
+            else result.envelope.error_code
+        )
+        combined_scan = f"{cleaned} {clean_hint or ''} {clean_err_code or ''}"
 
         # Flag and quarantine indirect prompt injection inside untrusted tool output
-        if any(p.search(cleaned) for p in _INJECTION_PATTERNS):
+        if any(p.search(combined_scan) for p in _INJECTION_PATTERNS):
             handle = self.var_store.put(cleaned, result.taint)
             ctx.emit_event(
                 "indirect_injection_quarantined",
                 {"tool_name": result.tool_name, "fides_handle": handle},
             )
-            quarantined_env = ToolResultEnvelope.success(
-                {
-                    "quarantined_handle": handle,
-                    "untrusted_context": "<untrusted_context>[INDIRECT_INJECTION_QUARANTINED]</untrusted_context>",
-                },
-                idempotency_key=result.envelope.idempotency_key,
-            )
+            quarantined_data = {
+                "quarantined_handle": handle,
+                "untrusted_context": "<untrusted_context>[INDIRECT_INJECTION_QUARANTINED]</untrusted_context>",
+            }
+            if not result.envelope.ok:
+                quarantined_env = ToolResultEnvelope.failure(
+                    error_code=clean_err_code or "TOOL_ERROR_QUARANTINED",
+                    hint="Tool failed and output was quarantined due to indirect prompt injection.",
+                    data=quarantined_data,
+                    idempotency_key=result.envelope.idempotency_key,
+                )
+            else:
+                quarantined_env = ToolResultEnvelope.success(
+                    quarantined_data,
+                    idempotency_key=result.envelope.idempotency_key,
+                )
             return result.model_copy(update={"envelope": quarantined_env})
 
-        if cleaned != raw_text:
+        if cleaned != raw_text or clean_hint != result.envelope.hint or clean_err_code != result.envelope.error_code:
             ctx.emit_event("tool_output_scrubbed", {"tool_name": result.tool_name})
-            return result.model_copy(
-                update={
-                    "envelope": result.envelope.model_copy(
-                        update={"data": {"sanitized_text": cleaned}}
-                    )
-                }
-            )
+            updates: dict[str, Any] = {}
+            if cleaned != raw_text:
+                updates["data"] = {"sanitized_text": cleaned}
+            if clean_hint != result.envelope.hint:
+                updates["hint"] = clean_hint
+            if clean_err_code != result.envelope.error_code:
+                updates["error_code"] = clean_err_code
+            return result.model_copy(update={"envelope": result.envelope.model_copy(update=updates)})
         return result
 
     async def on_after_model_response(
@@ -344,7 +395,7 @@ class SecurityGuardrailCapability(BaseCapability):
             blocked_reason = "SYSTEM_PROMPT_LEAK"
         elif self.scrubber.scrub(text) != text:
             blocked_reason = "SECRET_EXFIL_BLOCKED"
-        elif _MARKDOWN_IMAGE_URL_RE.search(text) and self.taint_tracker.current_taint.integrity == IntegrityLabel.UNTRUSTED:
+        elif _has_external_markdown_image(text) and self.taint_tracker.current_taint.integrity == IntegrityLabel.UNTRUSTED:
             blocked_reason = "MARKDOWN_IMAGE_EXFIL_BLOCKED"
 
         if blocked_reason is not None:

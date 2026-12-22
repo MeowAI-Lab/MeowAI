@@ -43,7 +43,7 @@ from meowgate.testing import ScriptedGateway
 @pytest.mark.security
 async def test_egress_metadata_stream_scrubber_pii_and_blind_gatekeeper() -> None:
     # 1. JPEG EXIF GPS + PDF /Author /Annots stripped; DICOM blocked fail-closed!
-    jpeg = b"\xff\xd8\xff\xe1\x00\x14Exif\x00\x00GPS:12.3,45.6\xff\xda\x01\x02\xff\xd9"
+    jpeg = b"\xff\xd8\xff\xe1\x00\x15Exif\x00\x00GPS:12.3,45.6\xff\xda\x01\x02\xff\xd9"
     clean_jpg, n_jpg = strip_egress_file_metadata(mime_type="image/jpeg", raw=jpeg)
     assert n_jpg == 1 and b"GPS:" not in clean_jpg
     # W0-09: Sidecar MUST return cleaned_egress_bytes instead of discarding stripped output

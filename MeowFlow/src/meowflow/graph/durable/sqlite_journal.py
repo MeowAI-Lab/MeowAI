@@ -78,6 +78,7 @@ class SQLiteCheckpointer:
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             if self._db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
@@ -407,6 +408,15 @@ class SQLiteCheckpointer:
                     """,
                     (target_thread_id, str(dr["channel_name"]), int(dr["step"]), str(dr["delta_json"])),
                 )
+            patch_rows = self._conn.execute(
+                "SELECT change_id FROM patched_markers WHERE thread_id = ?",
+                (source_thread_id,),
+            ).fetchall()
+            for pr in patch_rows:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO patched_markers (thread_id, change_id) VALUES (?, ?)",
+                    (target_thread_id, str(pr["change_id"])),
+                )
             self._conn.commit()
             return last_new_cp
 
@@ -479,12 +489,19 @@ class WorkflowJournal:
     """Cross-process crash-safe append-only journal with exclusive flock and atomic snapshots."""
 
     def __init__(self, journal_dir: Path, run_id: str) -> None:
-        self._dir = journal_dir
+        import re as _re
+
+        if not isinstance(run_id, str) or not _re.match(r"^[A-Za-z0-9._-]{1,128}$", run_id) or ".." in run_id:
+            raise ValueError(f"Invalid run_id '{run_id}' for WorkflowJournal.")
+        self._dir = journal_dir.resolve()
         self._run_id = run_id
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._lock_path = self._dir / f"{run_id}.lock"
-        self._journal_path = self._dir / f"{run_id}.journal.jsonl"
-        self._snapshot_path = self._dir / f"{run_id}.snapshot.json"
+        self._lock_path = (self._dir / f"{run_id}.lock").resolve()
+        self._journal_path = (self._dir / f"{run_id}.journal.jsonl").resolve()
+        self._snapshot_path = (self._dir / f"{run_id}.snapshot.json").resolve()
+        for p in (self._lock_path, self._journal_path, self._snapshot_path):
+            if not p.is_relative_to(self._dir):
+                raise ValueError(f"Journal path escapes journal_dir for run_id='{run_id}'.")
         self._lock_fd: int | None = None
 
     def acquire_exclusive_lock(self) -> None:
@@ -534,11 +551,18 @@ class WorkflowJournal:
         if not self._journal_path.exists():
             return {}
         entries: dict[str, Any] = {}
-        for line in self._journal_path.read_text(encoding="utf-8").splitlines():
+        lines = self._journal_path.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
             if not line.strip():
                 continue
-            item = json.loads(line)
-            entries[str(item["key"])] = item["result"]
+            try:
+                item = json.loads(line)
+                entries[str(item["key"])] = item["result"]
+            except (json.JSONDecodeError, KeyError, TypeError):
+                # Tolerate torn trailing line from SIGKILL/power-loss crash
+                if idx == len(lines) - 1:
+                    break
+                raise
         return entries
 
     def write_atomic_snapshot(self, state: dict[str, Any]) -> None:

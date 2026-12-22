@@ -28,19 +28,15 @@ from meowcore import (
 
 
 def test_a01_env_example_and_low_entropy_secrets_rejected_in_production() -> None:
-    env_example = Path(__file__).resolve().parents[2] / ".env.example"
-    assert env_example.exists()
-    secret_keys = ("MEOW_HMAC_SECRET", "MEOW_SESSION_SECRET", "MEOW_VAULT_MASTER_KEY_HEX")
-    found = 0
-    for line in env_example.read_text(encoding="utf-8").splitlines():
-        if "=" not in line or line.lstrip().startswith("#"):
-            continue
-        k, v = line.split("=", 1)
-        if k.strip() in secret_keys:
-            found += 1
-            with pytest.raises(ValueError, match="FAIL_CLOSED_SECRET_VIOLATION"):
-                validate_production_secret(v.strip(), field_name=k.strip(), environment="production")
-    assert found == 3
+    # Standalone weak-secret fixtures (never requires reading outside MeowCore/)
+    sample_env_defaults = {
+        "MEOW_HMAC_SECRET": "replace-with-32-byte-random-hmac-secret-in-prod!!",
+        "MEOW_SESSION_SECRET": "replace-with-32-byte-random-session-secret-in-prod!!",
+        "MEOW_VAULT_MASTER_KEY_HEX": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }
+    for k, v in sample_env_defaults.items():
+        with pytest.raises(ValueError, match="FAIL_CLOSED_SECRET_VIOLATION"):
+            validate_production_secret(v, field_name=k, environment="production")
 
     # Low-entropy and placeholder patterns rejected in production
     for weak in (

@@ -8,6 +8,7 @@ Keeps core MeowRAG lightweight and zero-GPU while allowing any downstream projec
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 from pathlib import Path
@@ -48,12 +49,16 @@ class DoclingDocumentParser:
             ) from exc
 
         suffix = Path(filename).suffix or ".pdf"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-            tmp.write(payload)
-            tmp.flush()
-            converter = DocumentConverter()
-            result = converter.convert(tmp.name)
-            markdown = str(result.document.export_to_markdown()).strip()
+
+        def _convert_sync() -> str:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+                tmp.write(payload)
+                tmp.flush()
+                converter = DocumentConverter()
+                result = converter.convert(tmp.name)
+                return str(result.document.export_to_markdown()).strip()
+
+        markdown = await asyncio.to_thread(_convert_sync)
 
         return markdown, {
             "parser": self.parser_name,
@@ -154,7 +159,7 @@ def build_document_parser_from_env() -> DocumentParserProtocol:
     if mode == "mineru" or (mode == "auto" and mineru_url):
         if not mineru_url:
             raise ValueError("MEOWRAG_MINERU_URL must be set when MEOWRAG_PARSER_MODE=mineru")
-        allow_priv = os.environ.get("MEOWRAG_MINERU_ALLOW_PRIVATE", "true").strip().lower() in {
+        allow_priv = os.environ.get("MEOWRAG_MINERU_ALLOW_PRIVATE", "false").strip().lower() in {
             "1",
             "true",
             "yes",

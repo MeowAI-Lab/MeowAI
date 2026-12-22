@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.domain.errors import scrub_text_secrets
 from meowharness.domain.models import StopReason
-from meowharness.domain.ports import RngPort, SeededRng, sha256_hex
+from meowharness.domain.ports import RngPort, SystemRng, sha256_hex
 
 _ACTIVE_SPAN: contextvars.ContextVar[str | None] = contextvars.ContextVar("mh_span", default=None)
 _B64_RE = re.compile(r"(?:data:[^;]+;base64,)?[A-Za-z0-9+/]{120,}={0,2}")
@@ -42,6 +42,10 @@ def redact_telemetry(val: Any, *, content_mode: Literal["metadata_only", "full"]
         return clean
     if isinstance(val, dict):
         return {str(k): redact_telemetry(v, content_mode=content_mode) for k, v in val.items()}
+    if isinstance(val, list):
+        return [redact_telemetry(v, content_mode=content_mode) for v in val]
+    if isinstance(val, tuple):
+        return tuple(redact_telemetry(v, content_mode=content_mode) for v in val)
     return val
 
 
@@ -83,7 +87,7 @@ class TailSampler:
     normal_rate: float = 0.10
     slow_ms: float = 5000.0
     high_cost_usd: Fraction = Fraction(1, 2)
-    rng: RngPort = field(default_factory=lambda: SeededRng(7))
+    rng: RngPort = field(default_factory=SystemRng)
 
     def keep(self, spans: list[GenAISpan]) -> bool:
         for s in spans:
@@ -119,11 +123,15 @@ class OTelGenAIRecorder:
         if replay_key is not None:
             if replay_key in self._replay_keys:
                 return False
+            if len(self._replay_keys) >= 50_000:
+                self._replay_keys = set(list(self._replay_keys)[-25_000:])
             self._replay_keys.add(replay_key)
         if span.billing_side != self.billing_side:
             span = span.model_copy(update={"cost_usd": "0"})
         else:
             self.total_billed_usd += Fraction(span.cost_usd)
+        if len(self.spans) >= 10_000:
+            del self.spans[: len(self.spans) - 9_999]
         self.spans.append(span)
         return True
 
@@ -132,6 +140,8 @@ class OTelGenAIRecorder:
             return []
         kept = list(self.spans) if self.sampler.keep(self.spans) else []
         self.flushed.extend(kept)
+        if len(self.flushed) > 10_000:
+            del self.flushed[: len(self.flushed) - 10_000]
         self.spans.clear()
         return kept
 

@@ -25,6 +25,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowrag.domain.context import RequestContext
+from meowrag.domain.errors import TenantAccessDeniedError
 from meowrag.gateway.mock_provider import _tokenize_cjk_and_words
 from meowrag.memory.write_gate import MemoryWriteGate
 
@@ -118,6 +119,8 @@ class PersistentMemoryStore:
         valid_to: datetime | None = None,
     ) -> MemoryRecord | None:
         """Gate, PII-scrub, and upsert/supersede a memory record with bi-temporal versioning."""
+        if scope == "app:" and "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required to write tenant-wide app: memories.")
         decision = await self._write_gate.evaluate(content, scope=scope)
         if not decision.allowed:
             return None
@@ -205,6 +208,8 @@ class PersistentMemoryStore:
         limit: int = 10,
     ) -> list[MemoryRecord]:
         """Return only currently active, non-superseded, time-valid memories inside tenant scope."""
+        if not scopes:
+            return []
         resolved_owner = owner_id or ctx.user_id
         ref_time = (as_of or datetime.now(UTC)).isoformat()
         placeholders = ",".join("?" for _ in scopes)
@@ -277,13 +282,15 @@ class PersistentMemoryStore:
         return await asyncio.to_thread(_clear_sync)
 
     async def forget_owner(self, ctx: RequestContext, *, owner_id: str | None = None) -> ForgetReceipt:
-        """Atomic Physical Right-to-be-Forgotten across DB + hot cache (hard delete)."""
+        """Atomic Physical Right-to-be-Forgotten across DB + hot cache (hard delete, preserves app:)."""
         target_owner = owner_id or ctx.user_id
+        if target_owner != ctx.user_id and "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required to forget another user's memories.")
 
         def _forget_sync() -> ForgetReceipt:
             with self._lock:
                 cur = self._conn.execute(
-                    "DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ?",
+                    "DELETE FROM user_memories WHERE tenant_id = ? AND owner_id = ? AND scope != 'app:'",
                     (ctx.tenant_id, target_owner),
                 )
                 self._conn.commit()

@@ -321,9 +321,13 @@ class PerRunBudgetController:
         reservation: PendingReservation,
         usage: UsageMetrics,
         is_batch: bool = False,
+        billed_model: str | None = None,
     ) -> Fraction:
-        price = self.pricing.get(reservation.model)
-        actual = price.calculate_cost(usage, is_batch=is_batch)
+        req_price = self.pricing.get(reservation.model)
+        actual = req_price.calculate_cost(usage, is_batch=is_batch)
+        if billed_model and billed_model != reservation.model:
+            billed_price = self.pricing.get(billed_model)
+            actual = max(actual, billed_price.calculate_cost(usage, is_batch=is_batch))
         await self.store.settle(reservation_id=reservation.reservation_id, actual_usd=actual)
         self.steps_used += 1
         self.tokens_used += usage.total_tokens
@@ -432,7 +436,10 @@ class ExactBudgetAndLoopGuardCapability(BaseCapability):
         request: ModelRequest,
         call_next: ModelCallNext,
     ) -> ModelResponse:
-        est_input = max(1, sum(len(m.content) for m in request.messages) // 4)
+        # Include tool schemas and CJK-safe char divisor in worst-case input estimation
+        tools_chars = sum(len(t.name) + len(t.description) + len(str(t.input_schema)) for t in request.tools)
+        total_chars = tools_chars + sum(len(m.content) for m in request.messages)
+        est_input = max(1, total_chars // 2)
         reservation = await self.controller.pre_call_reserve(
             ctx=ctx,
             model=request.model,
@@ -442,29 +449,30 @@ class ExactBudgetAndLoopGuardCapability(BaseCapability):
         )
         try:
             response = await call_next(ctx, request)
-        except Exception as exc:
+            if response.stop_reason in (StopReason.ABORTED, StopReason.BUDGET_EXCEEDED):
+                await self.controller.block_fail_closed(
+                    reservation=reservation,
+                    reason=f"Incomplete response stop_reason={response.stop_reason}",
+                )
+                return response
+
+            actual = await self.controller.post_call_settle(
+                reservation=reservation,
+                usage=response.usage,
+                is_batch=bool(request.metadata.get("is_batch", False)),
+                billed_model=response.model or request.model,
+            )
+        except BaseException as exc:
             await self.controller.block_fail_closed(
                 reservation=reservation,
                 reason=f"Provider call failed ({type(exc).__name__}): {exc}",
             )
             raise
 
-        if response.stop_reason in (StopReason.ABORTED, StopReason.BUDGET_EXCEEDED):
-            await self.controller.block_fail_closed(
-                reservation=reservation,
-                reason=f"Incomplete response stop_reason={response.stop_reason}",
-            )
-            return response
-
-        actual = await self.controller.post_call_settle(
-            reservation=reservation,
-            usage=response.usage,
-            is_batch=bool(request.metadata.get("is_batch", False)),
-        )
         ctx.emit_event(
             "budget_settled",
             {
-                "model": request.model,
+                "model": response.model or request.model,
                 "actual_usd": str(actual),
                 "total_settled_usd": str(self.controller.settled_usd),
             },

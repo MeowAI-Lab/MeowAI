@@ -6,10 +6,10 @@
 
 | 能力模块 | 当前状态 | 说明 | 测试证据 |
 | --- | --- | --- | --- |
-| `PureHarnessLoop` 单次运行隔离（Budget/DoomLoop/FIDES）、工具参数 Schema 预检、HITL `respond` 零副作用跳过、真实 `DockerCliSandboxRunner` | `Production-Ready` | 接入真实默认服务装配，支持 CLI `--host`/`--port`、硬隔离容器执行、统一限流 + `/metrics` + `/mcp` 401 门禁。 | `tests/unit/test_wave_a_harness.py`, `tests/unit/test_wave_c_respond_decision.py`, `tests/security/test_http_security_negative.py` |
-| OpenAI-Compatible 模型适配器、共享 CJK 压缩摘要、PlanMode/Hooks/Verifier 治理主脊 | `Production-Ready` | 配置 `MEOW_LLM_PROVIDER=openai_compat` 即切换真实模型推理；记忆与 Hook 墓碑落盘 SQLite WAL。 | `tests/unit/test_harness_core.py`, `tests/unit/test_wave_a_harness.py` |
+| `PureHarnessLoop` 单次运行隔离（Budget/DoomLoop/FIDES）、工具参数 Schema 预检、HITL `respond` 零副作用跳过、真实 `DockerCliSandboxRunner` | `Production-Ready` | 接入真实默认服务装配，支持 CLI `--host`/`--port`、硬隔离容器执行、统一限流 + `/metrics` + `/mcp` 401 门禁。 | `tests/unit/test_wave_a_validation_and_memory.py`, `tests/unit/test_wave_c_respond_decision.py`, `tests/security/test_http_security_negative.py` |
+| OpenAI-Compatible 模型适配器、共享 CJK 压缩摘要、PlanMode/Hooks/Verifier 治理主脊 | `Production-Ready` | 配置 `MEOW_LLM_PROVIDER=openai_compat` 即切换真实模型推理；记忆与 Hook 墓碑落盘 SQLite WAL。 | `tests/unit/test_h0_h1_domain_transcript_workspace.py`, `tests/unit/test_wave1_loop_isolation_and_cli.py` |
 | 磁盘 SQLite WAL 会话/运行/事件持久化、`LocalWorkspaceFS`、本地诊断工具 | `Local-Reference` | 通过 `MEOWHARNESS_SQLITE_PATH` / `--sqlite-path` 实现零 Docker 重启续读。 | `tests/integration/test_default_boot_smoke.py` |
-| **Browser 槽 (`surfaces/browser_slot.py`)** 与云端 MicroVM 容器执行器 | `Extension-Hook` | Browser 槽仅提供 URL SSRF/DOM 策略校验协议钩子（不内置 Playwright 浏览器驱动）；云端沙箱按业务仓需接入 `SandboxRuntimeProtocol`。 | `tests/unit/test_harness_core.py` |
+| **Browser 槽 (`surfaces/browser_slot.py`)** 与云端 MicroVM 容器执行器 | `Extension-Hook` | Browser 槽仅提供 URL SSRF/DOM 策略校验协议钩子（不内置 Playwright 浏览器驱动）；云端沙箱按业务仓需接入 `SandboxRuntimeProtocol`。 | `tests/contract/test_sandbox_conformance.py` |
 
 ## 架构总览
 

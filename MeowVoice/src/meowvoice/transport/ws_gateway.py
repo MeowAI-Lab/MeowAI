@@ -96,6 +96,7 @@ class WsConnectionGuardState:
     connected_at: float = field(default_factory=time.monotonic)
     last_reauth_at: float = field(default_factory=time.monotonic)
     paused: bool = True
+    pending_released: bool = False
     pending_frames: list[bytes] = field(default_factory=list)
 
 
@@ -212,6 +213,15 @@ class WsConnectionGovernor:
             )
         state.pending_frames.append(frame)
 
+    def release_pending_handshake(self, state: WsConnectionGuardState) -> None:
+        """Idempotently decrement `_pending_by_ip` on auth completion, error, or early disconnect."""
+        if not state.pending_released:
+            state.pending_released = True
+            if self._pending_by_ip[state.client_ip] > 0:
+                self._pending_by_ip[state.client_ip] -= 1
+                if self._pending_by_ip[state.client_ip] == 0:
+                    self._pending_by_ip.pop(state.client_ip, None)
+
     def authenticate(
         self,
         state: WsConnectionGuardState,
@@ -234,8 +244,7 @@ class WsConnectionGovernor:
             state.pending_frames.clear()
             return buffered
         finally:
-            if self._pending_by_ip[state.client_ip] > 0:
-                self._pending_by_ip[state.client_ip] -= 1
+            self.release_pending_handshake(state)
 
     def check_live_session(
         self,
@@ -245,7 +254,11 @@ class WsConnectionGovernor:
         *,
         session_id: str | None = None,
     ) -> None:
-        """Enforce 1-hour hard session cap and periodic 60s dynamic re-authentication."""
+        """Enforce 1-hour hard session cap and periodic 60s dynamic revocation check.
+
+        Separates initial handshake `vst1.*` token TTL (5m) from live authenticated session lease (1h)
+        so live Twilio/WebSocket calls are NOT disconnected at 5 minutes while still honoring revocation.
+        """
         ts = time.monotonic() if now_mono is None else now_mono
         if (ts - state.connected_at) >= self.hard_session_max_seconds:
             raise WsSecurityError(
@@ -254,15 +267,27 @@ class WsConnectionGovernor:
                 ws_close_code=4408,
             )
         if (ts - state.last_reauth_at) >= self.reauth_interval_seconds:
-            if not self.check_token_valid(presented_token, session_id=session_id):
+            if presented_token in self._revoked_tokens:
                 raise WsSecurityError(
                     "WS_REAUTH_FAILED",
                     "Session token revoked during periodic live check_auth()",
                     ws_close_code=4401,
                 )
+            # For static bearer tokens, re-check validity; for already-authenticated ephemeral handshake
+            # tokens (`vst1.*`), honor the 1h session lease unless explicitly revoked.
+            if not presented_token.startswith("vst1.") and not self.check_token_valid(
+                presented_token, session_id=session_id
+            ):
+                raise WsSecurityError(
+                    "WS_REAUTH_FAILED",
+                    "Session token invalid during periodic live check_auth()",
+                    ws_close_code=4401,
+                )
             state.last_reauth_at = ts
 
     def revoke_token(self, token: str) -> None:
+        if len(self._revoked_tokens) >= 50_000:
+            self._revoked_tokens = set(list(self._revoked_tokens)[-25_000:])
         self._revoked_tokens.add(token)
 
     def check_token_valid(

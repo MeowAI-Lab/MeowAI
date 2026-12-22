@@ -23,6 +23,13 @@ def test_control_plane_and_egress_proxy_e2e() -> None:
         # 1. Both /healthz endpoints respond cleanly
         assert ctrl.get("/healthz").json()["status"] == "ok"
         assert proxy.get("/healthz").json()["status"] == "ok"
+        assert proxy.get("/readyz").json()["ready"] is True
+
+        # Create authenticated headers (requester via Virtual Key, approver via admin token, proxy control token)
+        req_vk, _ = rt.identity.issue_virtual_key(principal_id="usr_lead_eng")
+        user_hdr = {"Authorization": f"Bearer {req_vk}"}
+        admin_hdr = {"Authorization": f"Bearer {settings.admin_bearer_token}"}
+        proxy_ctrl_hdr = {"Authorization": f"Bearer {settings.proxy_control_token}"}
 
         # 2. Launch Claude Code hosted session with prod release approval
         created = ctrl.post(
@@ -31,71 +38,85 @@ def test_control_plane_and_egress_proxy_e2e() -> None:
                 "harness_kind": "claude-code",
                 "prompt": "修复 ERR-SYS-402 并申请生产发布",
             },
+            headers=user_hdr,
         )
         assert created.status_code == 200
         body = created.json()
         sid = body["run_id"]
         ticket = body["initial_turn"]["pending_approval"]
         assert ticket is not None
+        # Security invariant: raw hmac_signature must NEVER be leaked to requester or SSE!
+        assert "hmac_signature" not in ticket
 
         # 3. Cursor-based doReadHistory & AG-UI SSE stream
-        hist = ctrl.get(f"/v1/sessions/{sid}/history?since_seq=0").json()
+        hist = ctrl.get(f"/v1/sessions/{sid}/history?since_seq=0", headers=user_hdr).json()
         assert len(hist["frames"]) >= 3
-        sse = ctrl.get(f"/v1/sessions/{sid}/stream")
+        sse = ctrl.get(f"/v1/sessions/{sid}/stream", headers=user_hdr)
         assert sse.status_code == 200 and "event: approval_required" in sse.text
+        assert "hmac_signature" not in sse.text
 
         # 4. Egress proxy (:8041): blocks IMDSv6 (403), allows scoped GitHub placeholder injection (200)
-        bad_ssrf = proxy.post("/proxy/forward", json={"method": "GET", "url": "https://[fd00:ec2::254]/latest"})
+        bad_ssrf = proxy.post(
+            "/proxy/forward",
+            json={"method": "GET", "url": "https://[fd00:ec2::254]/latest"},
+            headers=proxy_ctrl_hdr,
+        )
         assert bad_ssrf.status_code == 403
         reg = proxy.post(
             "/proxy/bindings",
             json={
                 "binding_id": "test_gh",
-                "real_secret": "ghp_SecretTokenOnlyInsideProxy999",
+                "real_secret": "meow_test_secret_only_inside_proxy_999",
                 "allowed_host": "api.github.com",
                 "allowed_path_prefix": "/repos/org-default/",
                 "allowed_methods": ["GET"],
             },
+            headers=proxy_ctrl_hdr,
         ).json()
-        assert "ghp_SecretToken" not in reg["placeholder"]
+        assert "meow_test_secret" not in reg["placeholder"]
+        tunnel_hdr = {"X-MeowHub-Tunnel-Token": reg["tunnel_token"]}
         fwd = proxy.post(
             "/proxy/forward",
             json={
                 "method": "GET",
                 "url": "https://api.github.com/repos/org-default/fw",
                 "headers": {"Authorization": f"Bearer {reg['placeholder']}"},
-                "simulate_upstream_response": "ok ghp_SecretTokenOnlyInsideProxy999",
+                "simulate_upstream_response": "ok meow_test_secret_only_inside_proxy_999",
             },
+            headers=tunnel_hdr,
         )
         assert fwd.status_code == 200
         fwd_json = fwd.json()
         assert fwd_json["injected_binding_ids"] == ["test_gh"]
         # DLP scrubs real secret even if echoed back by upstream!
-        assert "ghp_SecretToken" not in fwd_json["response_body"]
+        assert "meow_test_secret" not in fwd_json["response_body"]
 
-        # 5. Tampered approval rejected (403); valid Dual-Authority HMAC+Ed25519 approval succeeds (200)
+        # 5. Tampered approval rejected (403); valid Dual-Authority HMAC+Ed25519 approval by distinct approver succeeds (200)
         assert (
             ctrl.post(
                 f"/v1/sessions/{sid}/approve",
                 json={"ticket_id": ticket["ticket_id"], "decision": "approved", "hmac_signature": "bad"},
+                headers=admin_hdr,
             ).status_code
             == 403
         )
+        oob_hmac = rt.hitl._tickets[ticket["ticket_id"]].hmac_signature
         good_apr = ctrl.post(
             f"/v1/sessions/{sid}/approve",
             json={
                 "ticket_id": ticket["ticket_id"],
                 "decision": "approved",
-                "hmac_signature": ticket["hmac_signature"],
+                "hmac_signature": oob_hmac,
                 "presented_args": ticket["args"],
             },
+            headers=admin_hdr,
         )
         assert good_apr.status_code == 200 and good_apr.json()["ok"] is True
 
         # 6. 750s suspend, Chargeback report, SOC2 evidence, SCIM offboarding & Kill Switch
-        assert ctrl.post(f"/v1/sessions/{sid}/suspend").status_code == 200
-        assert ctrl.get("/v1/billing/chargeback?org_id=org-default").json()["entries_count"] >= 2
-        assert ctrl.get("/v1/audit/soc2-evidence?org_id=org-default").json()["hash_chain_intact"] is True
+        assert ctrl.post(f"/v1/sessions/{sid}/suspend", headers=user_hdr).status_code == 200
+        assert ctrl.get("/v1/billing/chargeback?org_id=org-default", headers=user_hdr).json()["entries_count"] >= 2
+        assert ctrl.get("/v1/audit/soc2-evidence?org_id=org-default", headers=user_hdr).json()["hash_chain_intact"] is True
 
         scim = ctrl.post(
             "/v1/scim/users/usr_ops_eng/offboard",
@@ -111,9 +132,8 @@ def test_control_plane_and_egress_proxy_e2e() -> None:
                 json={"level": "global_kill"},
                 headers={"Authorization": "Bearer wrong-admin-token"},
             ).status_code
-            == 403
+            in (401, 403)
         )
-        admin_hdr = {"Authorization": f"Bearer {settings.admin_bearer_token}"}
         ks = ctrl.post(
             "/v1/admin/kill-switch",
             json={"level": "global_kill", "reason": "drill"},
@@ -128,14 +148,14 @@ def test_control_plane_and_egress_proxy_e2e() -> None:
             ).status_code
             == 422
         )
-        assert ctrl.post("/v1/sessions", json={"harness_kind": "codex"}).status_code == 503
+        assert ctrl.post("/v1/sessions", json={"harness_kind": "codex"}, headers=user_hdr).status_code == 503
         ctrl.post(
             "/v1/admin/kill-switch",
             json={"level": "normal", "reason": "restore"},
             headers=admin_hdr,
         )
 
-        assert ctrl.post(f"/v1/sessions/{sid}/abort").json()["aborted"] is True
+        assert ctrl.post(f"/v1/sessions/{sid}/abort", headers=user_hdr).json()["aborted"] is True
 
 
 @pytest.mark.integration

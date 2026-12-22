@@ -151,6 +151,7 @@ class System1DecisionClient:
         abstain_label: str = "insufficient_evidence",
         min_confidence: float = 0.70,
         min_margin: float = 0.15,
+        tenant_id: str = "default",
     ) -> DecisionVerdict:
         """Single forward-pass first-token logprobs router using compact Verbalizer letters A/B/C..."""
         all_options = list(options)
@@ -160,28 +161,47 @@ class System1DecisionClient:
         letter_to_opt = dict(zip(letters, all_options, strict=True))
         mapping_lines = "\n".join(f"{ltr}: {opt}" for ltr, opt in letter_to_opt.items())
 
-        resp = await self._gateway.invoke(
-            provider=self.provider,
-            model=self.model,
-            system_prompt=f"{system_rubric}\nRespond ONLY with one letter:\n{mapping_lines}",
-            user_prompt=state_text,
-            max_tokens=16,
-            temperature=0.0,
-            reasoning_effort="none",
-            service_tier=ServiceTier.STANDARD,
-            provider_options=tool_free_settings(),
-            request_logprobs=True,
-            tool_free=True,
-        )
+        invoke_kwargs: dict[str, object] = {
+            "provider": self.provider,
+            "model": self.model,
+            "system_prompt": f"{system_rubric}\nRespond ONLY with one letter:\n{mapping_lines}",
+            "user_prompt": state_text,
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+            "service_tier": ServiceTier.STANDARD,
+            "provider_options": tool_free_settings(),
+            "request_logprobs": True,
+            "tool_free": True,
+        }
+        # Pass tenant_id when backed by ResilientSystem1Gateway
+        if hasattr(self._gateway, "l1_cache"):
+            invoke_kwargs["tenant_id"] = tenant_id
+        resp = await self._gateway.invoke(**invoke_kwargs)  # type: ignore[arg-type]
         if resp.stop_reason in (StopReason.REFUSAL, StopReason.CONTENT_FILTER):
             raise ModelRefusalError("System-1 decision refused", refusal_reason=resp.stop_reason.value)
 
         if resp.first_token_logprobs:
-            filtered = {
-                letter_to_opt[ltr]: lp
-                for ltr, lp in resp.first_token_logprobs.items()
-                if ltr in letter_to_opt
-            }
+            filtered: dict[str, float] = {}
+            for raw_ltr, lp in resp.first_token_logprobs.items():
+                ltr = raw_ltr.strip()
+                if ltr in letter_to_opt:
+                    opt = letter_to_opt[ltr]
+                    if opt not in filtered or lp > filtered[opt]:
+                        filtered[opt] = lp
+            if not filtered:
+                return DecisionVerdict(
+                    evidence="first_token_logprobs(0 matching options)",
+                    reason="No returned first-token logprob matched valid option letters; abstaining safely.",
+                    question_type=DecisionQuestionType.CHOICE,
+                    label=abstain_label,
+                    raw_probability=0.0,
+                    calibrated_probability=0.0,
+                    margin_top2=0.0,
+                    probabilities={},
+                    abstained=True,
+                    model_used=resp.model,
+                )
             raw_probs = softmax_logprobs(filtered, temperature=1.0)
             cal_probs = softmax_logprobs(filtered, temperature=self.scaler.temperature)
             ranked = sorted(cal_probs.items(), key=lambda kv: kv[1], reverse=True)

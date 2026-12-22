@@ -32,15 +32,25 @@ class SixSiblingClientHub:
         self.dnc_list: set[str] = set()
         self.call_history: list[str] = []
 
+    def _record_call(self, sibling: str) -> None:
+        self.call_history.append(sibling)
+        if len(self.call_history) > 512:
+            del self.call_history[:-512]
+
+    def _auth_headers(self) -> dict[str, str]:
+        token = self.settings.auth_bearer_token.strip()
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
     async def query_meowwiki_hot_brain(self, query: str) -> SiblingCallResult:
         """Query MeowWiki (:8020) as <30ms voice-first hot brain."""
-        self.call_history.append("meowwiki")
+        self._record_call("meowwiki")
         if self.allow_live_http:
             try:
                 async with httpx.AsyncClient(timeout=0.8, follow_redirects=False) as client:
                     resp = await client.post(
                         f"{self.settings.meowwiki_url.rstrip('/')}/v1/wiki/query",
                         json={"question": query},
+                        headers=self._auth_headers(),
                     )
                     if resp.status_code == 200:
                         return SiblingCallResult(
@@ -80,7 +90,7 @@ class SixSiblingClientHub:
         refusal_threshold: float = 0.35,
     ) -> SiblingCallResult:
         """Query MeowRAG (:8000) honoring WeKnora `pre_boost_score` refusal invariant."""
-        self.call_history.append("meowrag")
+        self._record_call("meowrag")
         if pre_boost_score < refusal_threshold:
             return SiblingCallResult(
                 sibling="meowrag",
@@ -101,6 +111,7 @@ class SixSiblingClientHub:
                     resp = await client.post(
                         f"{self.settings.meowrag_url.rstrip('/')}/v1/query",
                         json={"question": question, "mode": "auto"},
+                        headers=self._auth_headers(),
                     )
                     if resp.status_code == 200:
                         return SiblingCallResult(
@@ -134,13 +145,14 @@ class SixSiblingClientHub:
 
     async def screen_with_meowgate(self, text: str) -> SiblingCallResult:
         """Invoke MeowGate (:8095) System-1 fast intent router / compliance screen."""
-        self.call_history.append("meowgate")
+        self._record_call("meowgate")
         if self.allow_live_http:
             try:
                 async with httpx.AsyncClient(timeout=0.5, follow_redirects=False) as client:
                     resp = await client.post(
                         f"{self.settings.meowgate_url.rstrip('/')}/v1/route",
                         json={"text": text},
+                        headers=self._auth_headers(),
                     )
                     if resp.status_code == 200:
                         return SiblingCallResult(
@@ -171,7 +183,7 @@ class SixSiblingClientHub:
         approved: bool,
     ) -> SiblingCallResult:
         """Delegate deterministic SOP write action to MeowFlow (:8010) and mutate backend DB state."""
-        self.call_history.append("meowflow")
+        self._record_call("meowflow")
         if not approved:
             return SiblingCallResult(
                 sibling="meowflow",
@@ -180,6 +192,43 @@ class SixSiblingClientHub:
                 latency_ms=8.0,
                 data={"status": "blocked_pending_approval", "action": action},
             )
+
+        if self.allow_live_http:
+            try:
+                async with httpx.AsyncClient(timeout=3.0, follow_redirects=False) as client:
+                    resp = await client.post(
+                        f"{self.settings.meowflow_url.rstrip('/')}/v1/runs",
+                        json={
+                            "session_id": session_id,
+                            "workflow": action,
+                            "args": args,
+                            "approved": True,
+                        },
+                        headers=self._auth_headers(),
+                    )
+                    if 200 <= resp.status_code < 300:
+                        return SiblingCallResult(
+                            sibling="meowflow",
+                            mode="live_http",
+                            ok=True,
+                            latency_ms=45.0,
+                            data=dict(resp.json()),
+                        )
+                    return SiblingCallResult(
+                        sibling="meowflow",
+                        mode="live_http",
+                        ok=False,
+                        latency_ms=45.0,
+                        data={"status": "upstream_error", "status_code": resp.status_code},
+                    )
+            except Exception as exc:
+                return SiblingCallResult(
+                    sibling="meowflow",
+                    mode="live_http",
+                    ok=False,
+                    latency_ms=45.0,
+                    data={"status": "upstream_unreachable", "error": str(exc)},
+                )
 
         order_id = f"WO-{session_id[-6:].upper()}"
         record = {
@@ -207,7 +256,7 @@ class SixSiblingClientHub:
 
     async def dispatch_meowharness_diagnostics(self, *, session_id: str, fault_code: str) -> SiblingCallResult:
         """Offload slow deep log diagnostics to MeowHarness (:8090) asynchronously."""
-        self.call_history.append("meowharness")
+        self._record_call("meowharness")
         return SiblingCallResult(
             sibling="meowharness",
             mode="local_fallback",

@@ -47,46 +47,46 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
         up = await client.post(
             "/v1/wiki/sources",
             json={
-                "source_id": "src_emergency_lighting_2026",
+                "source_id": "src_emergency_backup_2026",
                 "title": "商业综合体应急疏散系统规范",
                 "category": "compliance",
                 "acl_roles": ["public", "engineer"],
-                "content": "# 应急疏散系统\nML-EMG-10W 应急系统灯持续供电 >= 90 分钟，切换时间 <= 0.25 秒。\n",
+                "content": "# 应急疏散系统\nUPS-EMG-10W 应急电源持续供电 >= 90 分钟，切换时间 <= 0.25 秒。\n",
                 "auto_compile": True,
             },
             headers=headers,
         )
         assert up.status_code == 201
-        assert "entities/ml-emg-10w" in up.json()["compile"]["affected_slugs"]
+        assert "entities/ups-emg-10w" in up.json()["compile"]["affected_slugs"]
 
         # 3. Browse index, sub-index, PageRank DocMap, single page, backlinks & typo fuzzy hint
         idx = await client.get("/v1/wiki/index", headers=headers)
-        assert idx.status_code == 200 and "entities/ml-emg-10w" in idx.json()["index_markdown"]
+        assert idx.status_code == 200 and "entities/ups-emg-10w" in idx.json()["index_markdown"]
         assert "doc_internal_pricing_confidential" not in idx.json()["index_markdown"]
 
         sub = await client.get("/v1/wiki/sub-index/entities", headers=headers)
-        assert sub.status_code == 200 and "entities/ml-emg-10w" in sub.json()["markdown"]
+        assert sub.status_code == 200 and "entities/ups-emg-10w" in sub.json()["markdown"]
 
         dmap = await client.get("/v1/wiki/docmap", headers=headers)
         assert dmap.status_code == 200 and dmap.json()["total_pages"] >= 8
 
-        page_resp = await client.get("/v1/wiki/pages/entities/ml-emg-10w", headers=headers)
+        page_resp = await client.get("/v1/wiki/pages/entities/ups-emg-10w", headers=headers)
         assert page_resp.status_code == 200
         assert "90 分钟" in page_resp.json()["content"]
-        assert "sources/src_emergency_lighting_2026" in page_resp.json()["backlinks"]
+        assert "sources/src_emergency_backup_2026" in page_resp.json()["backlinks"]
 
-        typo_resp = await client.get("/v1/wiki/pages/entities/ml-emg-10", headers=headers)
+        typo_resp = await client.get("/v1/wiki/pages/entities/ups-emg-10", headers=headers)
         assert typo_resp.status_code == 404
-        assert "entities/ml-emg-10w" in typo_resp.json()["detail"]["similar_slugs"]
+        assert "entities/ups-emg-10w" in typo_resp.json()["detail"]["similar_slugs"]
 
         # 4. Zero-Vector search + 3-tier standalone Wiki query + file-back
-        srch = await client.post("/v1/wiki/search", json={"query": "ML-EMG-10W 持续供电"}, headers=headers)
+        srch = await client.post("/v1/wiki/search", json={"query": "UPS-EMG-10W 持续供电"}, headers=headers)
         assert srch.status_code == 200
-        assert "entities/ml-emg-10w" in {h["slug"] for h in srch.json()["hits"][:3]}
+        assert "entities/ups-emg-10w" in {h["slug"] for h in srch.json()["hits"][:3]}
 
         qry = await client.post(
             "/v1/wiki/query",
-            json={"question": "ML-EMG-10W 应急系统灯持续供电多久？"},
+            json={"question": "UPS-EMG-10W 应急电源持续供电多久？"},
             headers=headers,
         )
         assert qry.status_code == 200
@@ -97,7 +97,7 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
             "/v1/wiki/file-back",
             json={
                 "title": "园区应急运维规范要点",
-                "question": "ML-EMG-10W 持续供电多久？",
+                "question": "UPS-EMG-10W 持续供电多久？",
                 "answer": q_data["answer"],
                 "source_slugs": q_data["consulted_slugs"],
                 "auto_publish": False,
@@ -110,9 +110,9 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
         prop = await client.post(
             "/v1/wiki/propose-edit",
             json={
-                "slug": "entities/ml-emg-10w",
+                "slug": "entities/ups-emg-10w",
                 "expected_version": 1,
-                "patch_body": "# ML-EMG-10W\n- [src: raw/sources/src_emergency_lighting_2026.md#L2] 持续供电 >= 90 分钟。\n- [inferred] 建议每季度月检放电一次。\n",
+                "patch_body": "# UPS-EMG-10W\n- [src: raw/sources/src_emergency_backup_2026.md#L2] 持续供电 >= 90 分钟。\n- [inferred] 建议每季度月检放电一次。\n",
                 "reason": "补充季度月检建议",
                 "idempotency_key": "idem_edit_emg_01",
             },
@@ -120,9 +120,9 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
         )
         assert prop.status_code == 200
         assert prop.json()["status"] == "PENDING"
-        assert "sources/src_emergency_lighting_2026" in prop.json()["blast_radius_backlinks"]
+        assert "sources/src_emergency_backup_2026" in prop.json()["blast_radius_backlinks"]
 
-        revs = await client.get("/v1/wiki/revisions/entities/ml-emg-10w", headers=headers)
+        revs = await client.get("/v1/wiki/revisions/entities/ups-emg-10w", headers=headers)
         assert revs.status_code == 200 and len(revs.json()["revisions"]) == 1
 
         # 6. Lint + AutoFix + Dreaming dry_run
@@ -149,7 +149,7 @@ async def test_w3_standalone_wiki_only_rest_api_and_skill_zip_export(tmp_path: P
             assert "SKILL.md" in names
             assert "references/SCHEMA.md" in names
             assert "references/wiki/index.md" in names
-            assert "references/wiki/entities/ml-emg-10w.md" in names
+            assert "references/wiki/entities/ups-emg-10w.md" in names
             # Confidential finance source/page MUST NOT appear in engineer's exported Skill ZIP!
             assert all("finance" not in n and "confidential" not in n for n in names)
             skill_text = zf.read("SKILL.md").decode("utf-8")
@@ -302,12 +302,12 @@ async def test_w3_standalone_wiki_mcp_default_readonly_and_gated_write_tools(tmp
                 "idempotency_key": "idem_mcp_01",
             },
         )
-        assert "entities/det-cor09" in ing.data["affected_slugs"]
+        assert "entities/det-cor09--engineer_support" in ing.data["affected_slugs"]
 
         prop = await client.call_tool(
             "wiki_propose_edit",
             {
-                "slug": "entities/det-cor09",
+                "slug": "entities/det-cor09--engineer_support",
                 "expected_version": 1,
                 "patch_body": "# DET-COR09\n- [src: raw/sources/src_mcp_sensor_note.md#L2] 感应距离 12 米。\n",
                 "reason": "MCP L2 提案测试",

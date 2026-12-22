@@ -6,7 +6,9 @@ from typing import Any
 
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from meowcore.http_ops import get_mcp_principal
 
+from meowgate.domain.errors import PolicyDeniedError
 from meowgate.domain.models import FailMode, Principal, RiskTier
 from meowgate.surfaces.sidecar_sdk import MeowGateSidecar
 
@@ -18,9 +20,47 @@ _MCP_INSTRUCTIONS = (
 )
 
 
-def create_stateless_mcp_server(sidecar: MeowGateSidecar) -> FastMCP:
+def _resolve_mcp_caller(
+    *,
+    allow_stdio_default: bool,
+    fallback_principal: Principal,
+) -> Principal:
+    """Resolve verified caller Principal from MeowCore's MCP_PRINCIPAL_CTX; fail closed in HTTP mode."""
+    raw = get_mcp_principal()
+    if raw is None:
+        if allow_stdio_default:
+            return fallback_principal
+        raise PolicyDeniedError(
+            "Verified MCP Bearer principal missing from request context (fail-closed).",
+            rule_id="MCP_PRINCIPAL_MISSING",
+        )
+    if isinstance(raw, Principal):
+        return raw
+    tenant_id = getattr(raw, "tenant_id", None)
+    user_id = getattr(raw, "user_id", None)
+    if not tenant_id or not user_id:
+        raise PolicyDeniedError(
+            "Verified MCP principal missing tenant_id or user_id.",
+            rule_id="MCP_PRINCIPAL_INVALID",
+        )
+    roles = tuple(getattr(raw, "roles", ("engineer",)) or ("engineer",))
+    scopes = tuple(getattr(raw, "scopes", ("read", "write")) or ("read", "write"))
+    return Principal(tenant_id=str(tenant_id), user_id=str(user_id), roles=roles, scopes=scopes)
+
+
+def create_stateless_mcp_server(
+    sidecar: MeowGateSidecar,
+    *,
+    allow_stdio_default: bool = False,
+) -> FastMCP:
     mcp = FastMCP(name="MeowGate", instructions=_MCP_INSTRUCTIONS)
-    default_principal = Principal(tenant_id="tenant_default", user_id="mcp_caller", roles=("engineer",), scopes=("read", "write"))
+    stdio_principal = Principal(tenant_id="tenant_default", user_id="mcp_stdio", roles=("engineer",), scopes=("read", "write"))
+
+    def _caller() -> Principal:
+        return _resolve_mcp_caller(
+            allow_stdio_default=allow_stdio_default,
+            fallback_principal=stdio_principal,
+        )
 
     @mcp.tool(
         name="meowgate_route",
@@ -28,7 +68,7 @@ def create_stateless_mcp_server(sidecar: MeowGateSidecar) -> FastMCP:
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
     )
     async def meowgate_route(text: str, mime_type: str = "text/plain") -> dict[str, Any]:
-        dec, tp = await sidecar.pre_route(text=text, principal=default_principal, mime_type=mime_type)
+        dec, tp = await sidecar.pre_route(text=text, principal=_caller(), mime_type=mime_type)
         return {"traceparent": tp, "decision": dec.model_dump(mode="json")}
 
     @mcp.tool(
@@ -38,7 +78,7 @@ def create_stateless_mcp_server(sidecar: MeowGateSidecar) -> FastMCP:
     )
     async def meowgate_extract_compliance(document_text: str, mime_type: str = "text/plain") -> dict[str, Any]:
         out, tp = await sidecar.extract_and_check_compliance(
-            document_text=document_text, principal=default_principal, mime_type=mime_type
+            document_text=document_text, principal=_caller(), mime_type=mime_type
         )
         return {"traceparent": tp, **out}
 
@@ -53,14 +93,36 @@ def create_stateless_mcp_server(sidecar: MeowGateSidecar) -> FastMCP:
         proposed_args: dict[str, Any],
         risk_tier: str = "medium",
     ) -> dict[str, Any]:
-        rt = RiskTier(risk_tier) if risk_tier in ("low", "medium", "high") else RiskTier.MEDIUM
+        norm_tier = risk_tier.strip().lower()
+        # Fail closed to HIGH on unrecognized risk_tier values!
+        rt = RiskTier(norm_tier) if norm_tier in ("low", "medium", "high") else RiskTier.HIGH
         verdict, tp = await sidecar.guard_action_blind(
             trusted_user_intent=trusted_user_intent,
             proposed_action=proposed_action,
             proposed_args=proposed_args,
-            principal=default_principal,
+            principal=_caller(),
             risk_tier=rt,
             fail_mode=FailMode.CLOSED,
+        )
+        return {"traceparent": tp, "verdict": verdict.model_dump(mode="json")}
+
+    @mcp.tool(
+        name="meowgate_judge_output",
+        description="Calibrated Cheap Judge evaluating candidate output against a rubric with 128-bit nonce fencing.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def meowgate_judge_output(
+        rubric: str,
+        candidate_output: str,
+        expected_reference: str | None = None,
+        stop_gate: bool = False,
+    ) -> dict[str, Any]:
+        verdict, tp = await sidecar.judge_output(
+            rubric=rubric,
+            candidate_output=candidate_output,
+            principal=_caller(),
+            expected_reference=expected_reference,
+            stop_gate=stop_gate,
         )
         return {"traceparent": tp, "verdict": verdict.model_dump(mode="json")}
 

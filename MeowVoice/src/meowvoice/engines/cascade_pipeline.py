@@ -160,6 +160,11 @@ class StreamingCascadeEngine:
         effort_level: Literal["low", "medium", "high"] = "low",
         revision: int = 1,
     ) -> EngineTurnOutput:
+        if self._tool_in_flight_call_id is not None:
+            self.complete_tool_call(
+                call_id=self._tool_in_flight_call_id,
+                result_text="[tool_cancelled_before_next_turn]",
+            )
         self.ingest_user_utterance(user_text)
         item_id = f"cas_{uuid.uuid4().hex[:10]}"
         reply = (

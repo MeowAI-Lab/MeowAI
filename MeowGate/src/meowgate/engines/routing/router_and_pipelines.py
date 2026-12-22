@@ -148,12 +148,14 @@ class SevenStagePreRouter:
         principal: Principal,
         mime_type: str = "text/plain",
         allowed_categories: Sequence[str] = (),
+        traceparent: str | None = None,
     ) -> RouteDecision:
         self.metrics.total_routed += 1
         stripped = text.strip()
+        norm_mime = mime_type.split(";", 1)[0].strip().lower()
 
         # Stage 0: Deterministic MIME & Regex Rule Pre-Router (0 LLM, microseconds)
-        if mime_type.lower().startswith("image/") or mime_type.lower() == "application/pdf":
+        if norm_mime.startswith("image/") or norm_mime == "application/pdf":
             self.metrics.zero_llm_hits += 1
             return RouteDecision(
                 target=RouteTarget.DIRECT_ANSWER,
@@ -196,7 +198,9 @@ class SevenStagePreRouter:
 
         # Stage 1b: Optional Standalone MeowWiki 0-LLM `/v1/wiki/probe` Short-Circuit / Concept Route
         if self._wiki_probe is not None:
-            wiki_decision = await self._wiki_probe.evaluate_route(principal=principal, query=stripped)
+            wiki_decision = await self._wiki_probe.evaluate_route(
+                principal=principal, query=stripped, traceparent=traceparent
+            )
             if wiki_decision is not None:
                 self.metrics.zero_llm_hits += 1
                 return wiki_decision
@@ -235,12 +239,14 @@ class SevenStagePreRouter:
         # Stage 3: System-1 Non-Generative Decision Model + Temperature Scaling + Conflict Gate
         if self.decision_client is not None:
             cats = list(allowed_categories) or list(self._cat_map.keys()) or ["faq", "workflow", "debug"]
+            # Pass low_conf_threshold & min_margin=0.0 so medium-band / conflict-band reach the MEOWFLOW branch!
             verdict = await self.decision_client.decide_choice_via_logprobs(
                 state_text=stripped,
                 options=cats,
                 abstain_label="insufficient_evidence",
-                min_confidence=self.high_conf_threshold,
-                min_margin=self.conflict_margin_threshold,
+                min_confidence=self.low_conf_threshold,
+                min_margin=0.0,
+                tenant_id=principal.tenant_id,
             )
             cal_p = verdict.calibrated_probability
             margin = verdict.margin_top2
@@ -425,11 +431,25 @@ async def run_single_shot_rag_lookup(
         }
     ans = await generator_fn(query, hits)
     valid_chunks = {str(h["chunk_id"]): str(h["text"]) for h in hits}
-    citations = ans.get("citations", [])
+    citations = ans.get("citations")
+    if not isinstance(citations, list) or len(citations) < 1:
+        return {
+            "answered": False,
+            "refusal_reason": "citation_grounding_failed:missing_citations",
+            "llm_calls": 1,
+            "citations": [],
+        }
     for cite in citations:
+        if not isinstance(cite, dict):
+            return {
+                "answered": False,
+                "refusal_reason": "citation_grounding_failed:malformed_citation",
+                "llm_calls": 1,
+                "citations": [],
+            }
         cid = str(cite.get("chunk_id", ""))
-        quote = str(cite.get("quote", ""))
-        if cid not in valid_chunks or (quote and quote not in valid_chunks[cid]):
+        quote = str(cite.get("quote", "")).strip()
+        if cid not in valid_chunks or not quote or quote not in valid_chunks[cid]:
             return {
                 "answered": False,
                 "refusal_reason": f"citation_grounding_failed:{cid}",

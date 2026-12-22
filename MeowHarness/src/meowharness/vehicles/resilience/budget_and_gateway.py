@@ -75,6 +75,17 @@ class ModelPricingRegistry:
                 "act-coder": frontier,
                 "fallback-frontier": frontier,
                 "small-default": small,
+                "gpt-4o": frontier,
+                "gpt-4o-mini": small,
+                "gpt-4.1": frontier,
+                "gpt-4.1-mini": small,
+                "o1": frontier,
+                "o3": frontier,
+                "o3-mini": small,
+                "claude-sonnet": frontier,
+                "claude-haiku": small,
+                "claude-3-5-sonnet": frontier,
+                "claude-3-7-sonnet": frontier,
                 "system1-jev": ModelPrice(Fraction(42, 1000), Fraction(0, 1), Fraction(42, 1000), Fraction(42, 1000)),
             }
         )
@@ -111,14 +122,17 @@ class PerRunBudgetController:
         max_steps: int = 12,
         max_total_tokens: int = 200_000,
         max_wall_seconds: float = 180.0,
+        shared_spent: dict[str, Fraction] | None = None,
+        shared_held: dict[str, Fraction] | None = None,
+        shared_lock: asyncio.Lock | None = None,
     ) -> None:
         self.pricing = pricing or ModelPricingRegistry.default()
         self.limits = limits or BudgetWindowLimits()
         self._clock = clock or SystemClock()
-        self._lock = asyncio.Lock()
+        self._lock = shared_lock or asyncio.Lock()
         self._started = self._clock.monotonic_seconds()
-        self._spent: dict[str, Fraction] = {}
-        self._held: dict[str, Fraction] = {}
+        self._spent: dict[str, Fraction] = shared_spent if shared_spent is not None else {}
+        self._held: dict[str, Fraction] = shared_held if shared_held is not None else {}
         self.blocked = False
         self.block_reason = ""
         self.steps_used = 0
@@ -129,6 +143,20 @@ class PerRunBudgetController:
         self.max_steps = max_steps
         self.max_total_tokens = max_total_tokens
         self.max_wall_seconds = max_wall_seconds
+
+    def spawn_run_controller(self) -> PerRunBudgetController:
+        """Create a per-run budget controller that shares session/day/month/total windows with parent."""
+        return PerRunBudgetController(
+            pricing=self.pricing,
+            limits=self.limits,
+            clock=self._clock,
+            max_steps=self.max_steps,
+            max_total_tokens=self.max_total_tokens,
+            max_wall_seconds=self.max_wall_seconds,
+            shared_spent=self._spent,
+            shared_held=self._held,
+            shared_lock=self._lock,
+        )
 
     def _cap(self, win: str) -> Fraction | None:
         return {
@@ -164,12 +192,12 @@ class PerRunBudgetController:
         max_output_tokens: int,
         window_keys: dict[str, str],
     ) -> BudgetReservation:
-        self.check_4d()
         worst = self.pricing.get(model).worst_case_cost(
             estimated_input_tokens=estimated_input_tokens,
             max_output_tokens=max_output_tokens,
         )
         async with self._lock:
+            self.check_4d()
             for win, key in window_keys.items():
                 cap = self._cap(win)
                 used = self._spent.get(key, Fraction(0)) + self._held.get(key, Fraction(0))
@@ -182,8 +210,9 @@ class PerRunBudgetController:
                 self._held[key] = self._held.get(key, Fraction(0)) + worst
             return BudgetReservation(reservation_id, model, worst, dict(window_keys))
 
-    async def settle(self, res: BudgetReservation, usage: UsageMetrics) -> Fraction:
-        actual = self.pricing.get(res.model).calculate_cost(usage)
+    async def settle(self, res: BudgetReservation, usage: UsageMetrics, *, actual_model: str | None = None) -> Fraction:
+        pricing_model = actual_model if (actual_model and actual_model in self.pricing._prices) else res.model
+        actual = self.pricing.get(pricing_model).calculate_cost(usage)
         async with self._lock:
             if res.settled or res.locked_on_failure:
                 return actual
@@ -197,9 +226,9 @@ class PerRunBudgetController:
             return actual
 
     async def block_fail_closed(self, res: BudgetReservation, reason: str) -> None:
-        """Retain worst-case hold permanently on failure/timeout."""
+        """Retain worst-case hold permanently on failure/timeout (idempotent against double-lock)."""
         async with self._lock:
-            if not res.settled:
+            if not res.settled and not res.locked_on_failure:
                 res.locked_on_failure = True
                 self.locked_hold_usd += res.reserved_usd
             self.blocked = True
@@ -393,6 +422,7 @@ class GatewayResilienceEngine:
         provider_options: dict[str, Any],
         max_tokens: int,
         call_fn: Callable[[str, list[Message], dict[str, Any], int], Awaitable[ModelResponse]],
+        on_retry_reserve: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> ModelResponse:
         attempts = 0
         streak_529 = 0
@@ -402,6 +432,7 @@ class GatewayResilienceEngine:
         cur_msgs = list(messages)
         cur_opts = copy.deepcopy(provider_options)
         cur_max = max_tokens
+        prior_usage: UsageMetrics | None = None
 
         while True:
             try:
@@ -417,6 +448,8 @@ class GatewayResilienceEngine:
                     )
                     cur_model = self.fallback_model
                     used_fallback = True
+                    if on_retry_reserve is not None:
+                        await on_retry_reserve(cur_model, cur_max)
                     continue
                 if attempts > self.max_retries:
                     raise
@@ -433,10 +466,24 @@ class GatewayResilienceEngine:
                     raise
                 raise
 
+            if prior_usage is not None:
+                combined_usage = UsageMetrics(
+                    input_tokens=prior_usage.input_tokens + resp.usage.input_tokens,
+                    output_tokens=prior_usage.output_tokens + resp.usage.output_tokens,
+                    reasoning_tokens=prior_usage.reasoning_tokens + resp.usage.reasoning_tokens,
+                    cache_read_tokens=prior_usage.cache_read_tokens + resp.usage.cache_read_tokens,
+                    cache_write_tokens=prior_usage.cache_write_tokens + resp.usage.cache_write_tokens,
+                    iterations=prior_usage.iterations + resp.usage.iterations,
+                )
+                resp = resp.model_copy(update={"usage": combined_usage})
+
             if resp.stop_reason == StopReason.REFUSAL:
                 return resp
             if resp.stop_reason == StopReason.MAX_TOKENS and not escalated_max:
                 escalated_max = True
+                prior_usage = resp.usage
                 cur_max = min(cur_max * 2, 16_384)
+                if on_retry_reserve is not None:
+                    await on_retry_reserve(cur_model, cur_max)
                 continue
             return resp

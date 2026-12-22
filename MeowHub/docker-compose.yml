@@ -27,15 +27,20 @@ services:
       retries: 10
 
   meowhub-control:
-    build: .
-    command: ["meowhub", "serve", "--host", "0.0.0.0", "--port", "8040"]
+    build:
+      context: ..
+      dockerfile: MeowHub/Dockerfile
+    command: ["serve", "--host", "0.0.0.0", "--port", "8040"]
     ports:
       - "8040:8040"
     environment:
-      MEOWHUB_PROFILE: production
+      MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
+      MEOWHUB_ENVIRONMENT: ${MEOWHUB_ENVIRONMENT:-dev}
+      MEOWHUB_HEALTH_PORT: "8040"
       MEOWHUB_DATABASE_URL: postgresql://meowhub:meowhub_dev_change_me@postgres:5432/meowhub
       MEOWHUB_REDIS_URL: redis://redis:6379/0
       MEOWHUB_EGRESS_PROXY_URL: http://meowhub-proxy:8041
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-proxy-control-token}
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,9 +48,14 @@ services:
         condition: service_healthy
 
   meowhub-proxy:
-    build: .
-    command: ["meowhub", "serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
+    build:
+      context: ..
+      dockerfile: MeowHub/Dockerfile
+    command: ["serve-proxy", "--host", "0.0.0.0", "--port", "8041"]
     ports:
       - "8041:8041"
     environment:
-      MEOWHUB_PROFILE: production
+      MEOWHUB_PROFILE: ${MEOWHUB_PROFILE:-local_zero_docker}
+      MEOWHUB_ENVIRONMENT: ${MEOWHUB_ENVIRONMENT:-dev}
+      MEOWHUB_HEALTH_PORT: "8041"
+      MEOWHUB_PROXY_CONTROL_TOKEN: ${MEOWHUB_PROXY_CONTROL_TOKEN:-meowhub-dev-proxy-control-token}

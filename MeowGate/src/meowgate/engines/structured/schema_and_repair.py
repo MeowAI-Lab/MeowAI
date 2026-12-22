@@ -39,17 +39,22 @@ def is_optional_annotation(annotation: Any) -> bool:
     return False
 
 
+_TOOL_BEARING_KEYS = frozenset({"tools", "tool_choice", "mcp_servers", "functions", "function_call"})
+
+
+def _strip_tool_keys_recursive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_tool_keys_recursive(v) for k, v in obj.items() if k not in _TOOL_BEARING_KEYS}
+    if isinstance(obj, list):
+        return [_strip_tool_keys_recursive(v) for v in obj]
+    return obj
+
+
 def tool_free_settings(provider_options: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Deep-strips tools/tool_choice/mcp_servers so router/guardrail/judge calls can NEVER fire tools."""
+    """Deep-strips tools/tool_choice/mcp_servers/functions/function_call recursively so router/guardrail/judge calls can NEVER fire tools."""
     cleaned = copy.deepcopy(dict(provider_options or {}))
-    for key in ("tools", "tool_choice", "mcp_servers", "functions", "function_call"):
-        cleaned.pop(key, None)
-    for nested_key in ("model_kwargs", "extra_body"):
-        nested = cleaned.get(nested_key)
-        if isinstance(nested, dict):
-            for key in ("tools", "tool_choice", "mcp_servers"):
-                nested.pop(key, None)
-    return cleaned
+    result = _strip_tool_keys_recursive(cleaned)
+    return result if isinstance(result, dict) else {}
 
 
 def lint_strict_schema(
@@ -343,6 +348,42 @@ def _extract_first_json_candidate(text: str) -> str:
     return candidate
 
 
+def _strip_trailing_commas_outside_strings(raw: str) -> str:
+    """Remove trailing commas before `}` or `]` strictly outside JSON double-quoted strings."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strict_json_loads(raw: str) -> Any:
     def _reject_nan(token: str) -> Any:
         raise ValueError(f"Non-standard JSON constant '{token}' forbidden (allow_nan=False)")
@@ -378,9 +419,9 @@ def safe_json_parse_and_repair(
             decoder = json.JSONDecoder(parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
             val, _ = decoder.raw_decode(candidate)
         except (json.JSONDecodeError, ValueError):
-            # 2. Safe deterministic repairs: invalid LaTeX escapes + trailing commas ONLY (never global ' -> ")
+            # 2. Safe deterministic repairs: invalid LaTeX escapes + trailing commas outside strings ONLY
             fixed = _INVALID_LATEX_ESC_RE.sub(r"\\\\", candidate)
-            fixed = _TRAILING_COMMA_RE.sub(r"\1", fixed)
+            fixed = _strip_trailing_commas_outside_strings(fixed)
             try:
                 decoder2 = json.JSONDecoder(parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
                 val, _ = decoder2.raw_decode(fixed)

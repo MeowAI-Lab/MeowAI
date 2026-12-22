@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import math
 import re
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
@@ -213,29 +215,38 @@ class WikiSearchEngine:
         *,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """ReDoS-safe linear regex search across authorized Wiki pages."""
+        """ReDoS-safe linear regex search across authorized Wiki pages (bounded time/bytes/limit)."""
         validate_safe_regex(pattern)
         compiled = re.compile(pattern, re.IGNORECASE)
+        safe_limit = max(1, min(int(limit), 100))
         pages = await self._store.list_pages(ctx)
-        matches: list[dict[str, Any]] = []
-        scanned = 0
-        for p in pages:
-            for line_no, line in enumerate(p.markdown.splitlines(), start=1):
-                scanned += len(line.encode("utf-8"))
-                if scanned > 1_048_576:
-                    return matches
-                if compiled.search(line):
-                    matches.append(
-                        {
-                            "slug": p.frontmatter.slug,
-                            "title": p.frontmatter.title,
-                            "line_no": line_no,
-                            "line_text": line.strip(),
-                        }
-                    )
-                    if len(matches) >= limit:
+
+        def _scan_sync() -> list[dict[str, Any]]:
+            matches: list[dict[str, Any]] = []
+            scanned = 0
+            deadline = time.monotonic() + 2.0
+            for p in pages:
+                for line_no, line in enumerate(p.markdown.splitlines(), start=1):
+                    if time.monotonic() > deadline:
                         return matches
-        return matches
+                    bounded_line = line[:65536]
+                    scanned += len(bounded_line.encode("utf-8"))
+                    if scanned > 1_048_576:
+                        return matches
+                    if compiled.search(bounded_line):
+                        matches.append(
+                            {
+                                "slug": p.frontmatter.slug,
+                                "title": p.frontmatter.title,
+                                "line_no": line_no,
+                                "line_text": bounded_line.strip(),
+                            }
+                        )
+                        if len(matches) >= safe_limit:
+                            return matches
+            return matches
+
+        return await asyncio.to_thread(_scan_sync)
 
     async def find_similar_slugs(self, ctx: RequestContext, missing_slug: str, *, n: int = 3) -> list[str]:
         """Self-healing fuzzy slug suggestion when an Agent mistypes a Wiki page slug (QMD/PageIndex)."""
@@ -253,7 +264,7 @@ class WikiSearchEngine:
         """ACL-filtered Personalized PageRank DocMap over `wiki_page_links`."""
         pages = await self._store.list_pages(ctx)
         if not pages:
-            return {"nodes": [], "total_pages": 0}
+            return {"nodes": [], "edges": [], "total_pages": 0, "total_edges": 0}
 
         slugs = sorted(p.frontmatter.slug for p in pages)
         by_slug = {p.frontmatter.slug: p for p in pages}
@@ -295,7 +306,12 @@ class WikiSearchEngine:
             key=lambda item: float(item["pagerank"]),  # type: ignore[arg-type]
             reverse=True,
         )
-        return {"nodes": nodes, "total_pages": n}
+        edges = [
+            {"source": src, "target": dst}
+            for src in slugs
+            for dst in outbound[src]
+        ]
+        return {"nodes": nodes, "edges": edges, "total_pages": n, "total_edges": len(edges)}
 
     async def absolute_hybrid_probe(
         self,

@@ -20,11 +20,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("info", help="Show MeowWiki standalone architecture and surfaces.")
 
     p_serve = sub.add_parser("serve", help="Start standalone REST+SSE + Stateless MCP HTTP server (:8020).")
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8020)
+    p_serve.add_argument("pos_host", nargs="?", default=None)
+    p_serve.add_argument("pos_port", nargs="?", type=int, default=None)
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument("--sqlite-path", default=None)
     p_serve.add_argument("--allow-wiki-write", action="store_true")
 
     p_mcp = sub.add_parser("mcp-stdio", help="Run standalone Stateless MCP server over stdio (zero stdout pollution).")
+    p_mcp.add_argument("--sqlite-path", default=None)
     p_mcp.add_argument("--allow-wiki-write", action="store_true")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -47,30 +51,63 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.cmd == "serve":
         import os
+        from pathlib import Path
 
         import uvicorn
-        from meowcore.config_base import assert_single_worker_for_sqlite
+        from meowcore.config_base import (
+            assert_single_worker_for_sqlite,
+            is_dev_environment,
+            resolve_strict_environment,
+        )
         from meowcore.http_ops import configure_runtime_logging
 
+        from meowwiki.config import WikiSettings
         from meowwiki.transports.app import create_wiki_only_app
 
-        configure_runtime_logging("MeowWiki", level=logging.INFO, stream=sys.stderr)
-        assert_single_worker_for_sqlite(
-            database_url=os.environ.get("DATABASE_URL"),
-            sqlite_path=os.environ.get("MEOWWIKI_SQLITE_PATH") or ".meowwiki_state.db",
+        cfg = WikiSettings()
+        resolved_env = resolve_strict_environment("MEOWWIKI", explicit=cfg.environment)
+        resolved_host = args.host or args.pos_host or cfg.host
+        resolved_port = (
+            args.port
+            if args.port is not None
+            else (args.pos_port if args.pos_port is not None else cfg.port)
         )
-        wiki_svc = asyncio.run(WikiService.create_standalone())
-        app = create_wiki_only_app(wiki_svc, allow_wiki_write=args.allow_wiki_write)
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        resolved_db = (
+            args.sqlite_path
+            or cfg.sqlite_path
+            or os.environ.get("MEOWWIKI_SQLITE_PATH")
+            or ".meowwiki_state.db"
+        )
+        resolved_jwt_secret = cfg.jwt_secret or (
+            cfg.hmac_secret if not is_dev_environment(resolved_env) else None
+        )
+
+        configure_runtime_logging("MeowWiki", level=logging.INFO, stream=sys.stderr)
+        # SQLite is active -> pass database_url=None so multi-worker guard is ALWAYS enforced!
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=resolved_db)
+        wiki_svc = asyncio.run(WikiService.create_standalone(db_path=resolved_db))
+        app = create_wiki_only_app(
+            wiki_svc,
+            allow_wiki_write=args.allow_wiki_write,
+            environment=resolved_env,
+            jwt_secret=resolved_jwt_secret,
+            allowed_origins=cfg.cors_allowed_origins,
+            cors_allow_credentials=cfg.cors_allow_credentials,
+            vault_export_root=Path(cfg.vault_export_root) if cfg.vault_export_root else None,
+        )
+        uvicorn.run(app, host=resolved_host, port=resolved_port, log_level="info")
         return 0
 
     if args.cmd == "mcp-stdio":
+        import os
+
         from meowcore.http_ops import configure_runtime_logging
 
         configure_runtime_logging("MeowWiki", level=logging.INFO, stream=sys.stderr, force=True)
         from meowwiki.transports.mcp.wiki_server import build_standalone_wiki_mcp_server
 
-        wiki_svc = asyncio.run(WikiService.create_standalone())
+        resolved_db = args.sqlite_path or os.environ.get("MEOWWIKI_SQLITE_PATH") or ".meowwiki_state.db"
+        wiki_svc = asyncio.run(WikiService.create_standalone(db_path=resolved_db))
         mcp = build_standalone_wiki_mcp_server(wiki_svc, allow_wiki_write=args.allow_wiki_write)
         mcp.run(transport="stdio")
         return 0

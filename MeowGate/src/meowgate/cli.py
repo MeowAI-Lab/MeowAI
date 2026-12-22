@@ -23,8 +23,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_route.add_argument("--tenant-id", default="tenant_default")
 
     p_serve = sub.add_parser("serve", help="Start REST + SSE/JSONL + A2A + Stateless MCP server.")
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8095)
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--sqlite-path", default=None, help="Disk SQLite WAL persistence path")
 
     p_mcp = sub.add_parser("mcp-stdio", help="Run Stateless MCP server over stdio (zero stdout log pollution).")
@@ -57,28 +57,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "serve":
-        import os
-
         import uvicorn
         from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
 
+        from meowgate.config import GateSettings
+
         configure_runtime_logging("MeowGate", stream=sys.stderr)
-        db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
-        assert_single_worker_for_sqlite(database_url=os.environ.get("DATABASE_URL"), sqlite_path=db_path)
-        uvicorn.run(create_app(build_default_sidecar(sqlite_path=db_path)), host=args.host, port=args.port)
+        settings = GateSettings()
+        db_path = args.sqlite_path or settings.sqlite_path or ".meowgate_state.db"
+        # MeowGate uses local SQLite WAL — always pass database_url=None so multi-worker guard stays active!
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        uvicorn.run(
+            create_app(
+                build_default_sidecar(sqlite_path=db_path),
+                auth_hmac_secret=settings.hmac_secret,
+                admin_bearer_token=settings.admin_token,
+                environment=settings.environment,
+            ),
+            host=args.host or settings.host,
+            port=args.port or settings.port,
+        )
         return 0
 
     if args.cmd == "mcp-stdio":
-        import os
-
+        from meowcore.config_base import assert_single_worker_for_sqlite
         from meowcore.http_ops import configure_runtime_logging
+
+        from meowgate.config import GateSettings
 
         # CRITICAL INVARIANT: zero stdout pollution in stdio mode!
         configure_runtime_logging("MeowGate", stream=sys.stderr, force=True)
         print("Starting MeowGate Stateless MCP stdio server...", file=sys.stderr)
-        db_path = args.sqlite_path or os.environ.get("MEOWGATE_SQLITE_PATH") or ".meowgate_state.db"
-        mcp = create_stateless_mcp_server(build_default_sidecar(sqlite_path=db_path))
+        settings = GateSettings()
+        db_path = args.sqlite_path or settings.sqlite_path or ".meowgate_state.db"
+        assert_single_worker_for_sqlite(database_url=None, sqlite_path=db_path)
+        mcp = create_stateless_mcp_server(build_default_sidecar(sqlite_path=db_path), allow_stdio_default=True)
         mcp.run(transport="stdio")
         return 0
 

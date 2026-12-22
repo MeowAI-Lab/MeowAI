@@ -8,9 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OPENBLAS_NUM_THREADS=1 \
     UV_LINK_MODE=copy \
     UV_NO_DEV=1 \
+    MEOWGATE_SQLITE_PATH=/data/meowgate.db \
     PATH="/workspace/MeowGate/.venv/bin:$PATH"
 
-RUN groupadd -g 10001 meowgate && useradd -u 10001 -g 10001 -m meowgate && pip install --no-cache-dir uv
+RUN groupadd -g 10001 meowgate && useradd -u 10001 -g 10001 -m meowgate \
+    && mkdir -p /data && chown 10001:10001 /data \
+    && pip install --no-cache-dir uv
 
 WORKDIR /workspace/MeowGate
 COPY MeowCore /workspace/MeowCore
