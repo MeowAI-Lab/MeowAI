@@ -17,7 +17,7 @@ jobs:
     name: Strict Zero-Example & Zero-Domain-Leak Purity Gate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -28,7 +28,7 @@ jobs:
     name: Supply-Chain Audit & Secret Hygiene Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: gitleaks/gitleaks-action@v2
@@ -56,7 +56,7 @@ jobs:
     name: Domain-Agnostic Golden Eval-Gate (pass@1 & pass^k)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
@@ -92,7 +92,7 @@ jobs:
             extras: "--extra dev --extra production"
             filter: "wave4 or wave_b or wave_c"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
@@ -129,7 +129,7 @@ jobs:
           - repo: MeowHub
             extras: "--extra dev"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.11"
@@ -150,7 +150,7 @@ jobs:
     name: TypeScript CI & MeowCore Golden Parity (MeowConsole)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
