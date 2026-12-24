@@ -119,6 +119,134 @@ class FeedbackPayload(BaseModel):
     comment: str = Field(default="", max_length=2000)
 
 
+class RetrievalPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=8000)
+    top_k: int = Field(default=6, ge=1, le=50)
+    category: str | None = None
+    metadata_filter: dict[str, Any] | None = None
+    use_rerank: bool = True
+    score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    include_ledger: bool = False
+
+
+class ExternalRetrievalSetting(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    top_k: int = Field(default=6, ge=1, le=50)
+    score_threshold: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class ExternalKnowledgeRetrievalPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    knowledge_id: str = Field(default="default", min_length=1, max_length=128)
+    query: str = Field(min_length=1, max_length=8000)
+    retrieval_setting: ExternalRetrievalSetting = Field(default_factory=ExternalRetrievalSetting)
+    metadata_condition: dict[str, Any] | None = None
+
+
+class DocumentGrepPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str = Field(min_length=1, max_length=512)
+    doc_ids: list[str] | None = None
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class TabularIngestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=256)
+    mode: Literal["faq", "catalog"] = "faq"
+    csv_text: str | None = None
+    rows: list[dict[str, Any]] | None = None
+    question_col: str = "question"
+    answer_col: str = "answer"
+    index_cols: list[str] = Field(default_factory=list)
+    scalar_cols: list[str] = Field(default_factory=list)
+    category: str | None = None
+    acl_roles: list[str] = Field(default_factory=lambda: ["public"])
+    sql_table_name: str | None = Field(default=None, max_length=64)
+
+
+class ChunkAtomicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(default="atomic_doc", min_length=1, max_length=128)
+    title: str = Field(default="Untitled", min_length=1, max_length=256)
+    content: str = Field(min_length=1)
+    strategy: Literal["recursive", "parent_child", "sentence_window", "semantic"] = "recursive"
+    max_tokens: int = Field(default=512, ge=32, le=4096)
+    overlap_tokens: int = Field(default=64, ge=0, le=512)
+
+
+class RerankCandidateItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = None
+    doc_id: str = "external_doc"
+    title: str = "Candidate"
+    content: str = Field(min_length=1)
+    score: float = Field(default=0.5, ge=0.0, le=1.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RerankAtomicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=8000)
+    documents: list[RerankCandidateItem] = Field(min_length=1, max_length=100)
+    top_k: int = Field(default=6, ge=1, le=50)
+    refinement_mode: Literal["mmr", "rse"] = "mmr"
+    apply_time_decay: bool = False
+
+
+class VerifyEvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    chunk_id: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    score: float = Field(default=0.9, ge=0.0, le=1.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class VerifyCitationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    chunk_id: str = Field(min_length=1)
+    verbatim_quote: str = Field(min_length=1)
+
+
+class VerifyAtomicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(default="", max_length=8000)
+    answer: str = Field(min_length=1, max_length=32000)
+    citations: list[VerifyCitationItem] = Field(default_factory=list)
+    evidence: list[VerifyEvidenceItem] = Field(default_factory=list)
+    run_nli: bool = True
+    run_self_rag: bool = False
+
+
+class SQLQueryAtomicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str = Field(min_length=1, max_length=4000)
+    params: dict[str, Any] | None = None
+
+
+class GraphGlobalAtomicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=4000)
+    top_k: int = Field(default=4, ge=1, le=20)
+
+
 def _format_sse_frame(event_type: str, data: dict[str, Any], *, event_id: int | None = None) -> str:
     lines: list[str] = []
     if event_id is not None:
@@ -158,6 +286,7 @@ def build_rest_router(
     auth_verifier: BearerAuthVerifier,
     resource_url: str = "https://meowrag.local/api",
     max_upload_bytes: int = 20 * 1024 * 1024,
+    enable_atomic_apis: bool = True,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -855,5 +984,590 @@ def build_rest_router(
                 for f in report.findings
             ],
         }
+
+    # ------------------------------------------------------------------
+    # Phase 9A: Pure Retrieval, External Knowledge API, Doc Exploration & Tabular Ingest
+    # ------------------------------------------------------------------
+    async def _redact_str(text: str) -> str:
+        return (await container.pii_gateway.redact_for_human_ui(text)).redacted_text
+
+    @router.post("/v1/retrieval")
+    async def retrieve_only(body: RetrievalPayload, ctx: AuthCtx) -> dict[str, Any]:
+        """Zero-LLM hybrid retrieval + optional 6-step rerank returning authorized chunks."""
+        from pydantic import ValidationError
+
+        try:
+            ranked, ledger = await container.retrieve_evidence(
+                ctx,
+                query=body.query,
+                top_k=body.top_k,
+                category=body.category,
+                metadata_filter=body.metadata_filter,
+                use_rerank=body.use_rerank,
+                score_threshold=body.score_threshold,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid metadata_filter: {exc}") from None
+
+        items: list[dict[str, Any]] = []
+        for ev in ranked:
+            ch = ev.chunk
+            items.append(
+                {
+                    "doc_id": ch.doc_id,
+                    "chunk_id": ch.chunk_id,
+                    "title": await _redact_str(ch.title),
+                    "section_path": await _redact_str(ch.section_path),
+                    "content": await _redact_str(ch.content),
+                    "score": ev.score,
+                    "pre_boost_score": float(ch.metadata.get("pre_boost_score", ev.score)),
+                    "page_no": ch.page_no,
+                    "line_range": f"{ch.start_line}-{ch.end_line}",
+                    "source_engine": ev.source_engine,
+                    "image_assets": ch.metadata.get("images", []),
+                    "metadata": {
+                        k: v
+                        for k, v in ch.metadata.items()
+                        if k not in ("images", "pre_boost_score")
+                    },
+                }
+            )
+        resp: dict[str, Any] = {"query": body.query, "count": len(items), "items": items}
+        if body.include_ledger:
+            resp["retrieval_ledger"] = ledger
+        return resp
+
+    @router.post("/retrieval")
+    async def external_knowledge_retrieval(
+        body: ExternalKnowledgeRetrievalPayload,
+        ctx: AuthCtx,
+    ) -> dict[str, Any]:
+        """Standard External Knowledge API (`POST /retrieval`) compatible with Dify & federated callers."""
+        category = None if body.knowledge_id in ("default", "all", "*") else body.knowledge_id
+        ranked, _ = await container.retrieve_evidence(
+            ctx,
+            query=body.query,
+            top_k=body.retrieval_setting.top_k,
+            category=category,
+            use_rerank=True,
+            score_threshold=body.retrieval_setting.score_threshold,
+        )
+        records: list[dict[str, Any]] = []
+        for ev in ranked:
+            ch = ev.chunk
+            records.append(
+                {
+                    "content": await _redact_str(ch.content),
+                    "score": ev.score,
+                    "title": await _redact_str(ch.title),
+                    "metadata": {
+                        "doc_id": ch.doc_id,
+                        "chunk_id": ch.chunk_id,
+                        "section_path": ch.section_path,
+                        "page_no": ch.page_no,
+                        "line_range": f"{ch.start_line}-{ch.end_line}",
+                        "pre_boost_score": float(ch.metadata.get("pre_boost_score", ev.score)),
+                        "source_engine": ev.source_engine,
+                    },
+                }
+            )
+        return {"records": records}
+
+    @router.post("/v1/documents/grep")
+    async def grep_documents_rest(body: DocumentGrepPayload, ctx: AuthCtx) -> dict[str, Any]:
+        """ReDoS-safe regex grep across authorized documents."""
+        matches = await container.explorer.grep_docs(
+            ctx,
+            body.pattern,
+            doc_ids=body.doc_ids,
+            limit=body.limit,
+        )
+        items = [
+            {
+                "doc_id": m.doc_id,
+                "title": await _redact_str(m.title),
+                "line_no": m.line_no,
+                "line_text": await _redact_str(m.line_text),
+            }
+            for m in matches
+        ]
+        return {"pattern": body.pattern, "count": len(items), "matches": items}
+
+    @router.get("/v1/documents/{doc_id}")
+    async def get_document_detail(doc_id: str, ctx: AuthCtx) -> dict[str, Any]:
+        """Fetch authorized document metadata and redacted preview."""
+        doc = await container.doc_store.get_document(ctx, doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found or access denied.")
+        safe_content = await _redact_str(doc.content)
+        lines = doc.content.splitlines()
+        return {
+            "doc_id": doc.doc_id,
+            "title": await _redact_str(doc.title),
+            "category": doc.category,
+            "version": doc.version,
+            "status": doc.status.value,
+            "acl_roles": sorted(doc.acl_roles),
+            "line_count": len(lines),
+            "updated_at": doc.updated_at.isoformat(),
+            "preview": safe_content[:600],
+            "metadata": doc.metadata,
+        }
+
+    @router.get("/v1/documents/{doc_id}/outline")
+    async def get_document_outline(doc_id: str, ctx: AuthCtx) -> dict[str, Any]:
+        """Return ATX Markdown heading outline and 1-based line ranges of an authorized document."""
+        doc = await container.doc_store.get_document(ctx, doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found or access denied.")
+        outline = await container.explorer.get_outline(ctx, doc_id)
+        return {
+            "doc_id": doc_id,
+            "headings": [
+                {**o.model_dump(), "heading": await _redact_str(o.heading)} for o in outline
+            ],
+        }
+
+    @router.get("/v1/documents/{doc_id}/content")
+    async def get_document_content(
+        doc_id: str,
+        ctx: AuthCtx,
+        start_line: int = Query(default=1, ge=1),
+        end_line: int | None = Query(default=None, ge=1),
+        max_bytes: int = Query(default=30720, ge=256, le=65536),
+    ) -> dict[str, Any]:
+        """Read exact 1-based numbered lines from an authorized document with bounded cursor paging."""
+        doc = await container.doc_store.get_document(ctx, doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail="Document not found or access denied.")
+        text, next_cursor = await container.explorer.read_section(
+            ctx,
+            doc_id,
+            start_line=start_line,
+            end_line=end_line,
+            max_bytes=max_bytes,
+        )
+        return {
+            "doc_id": doc_id,
+            "start_line": start_line,
+            "content": await _redact_str(text),
+            "next_cursor": next_cursor,
+        }
+
+    @router.post("/v1/tabular/ingest", status_code=202)
+    async def ingest_tabular_rest(body: TabularIngestPayload, ctx: WriterCtx) -> dict[str, Any]:
+        """Row-level FAQ (question-only indexing + hot cache) or structured Catalog ingestion."""
+        from meowrag.ingestion.tabular_ingestor import (
+            ingest_catalog_rows,
+            ingest_faq_rows,
+            parse_csv_rows,
+        )
+
+        requested_roles = frozenset(r.strip() for r in body.acl_roles if r.strip())
+        if not requested_roles:
+            raise HTTPException(status_code=400, detail="acl_roles must not be empty.")
+        if "admin" not in ctx.acl_roles and not requested_roles.issubset(ctx.acl_roles):
+            raise TenantAccessDeniedError("Cannot assign ACL roles not held by caller.")
+
+        rows_data: list[dict[str, Any]]
+        if body.csv_text:
+            rows_data = [dict(r) for r in parse_csv_rows(body.csv_text)]
+        elif body.rows:
+            rows_data = list(body.rows)
+        else:
+            raise HTTPException(status_code=400, detail="Either csv_text or rows must be provided.")
+
+        if body.sql_table_name and "admin" not in ctx.acl_roles:
+            raise TenantAccessDeniedError("Admin role required to register SQL catalog tables.")
+
+        try:
+            if body.mode == "faq":
+                res = await ingest_faq_rows(
+                    ctx=ctx,
+                    doc_id=body.doc_id,
+                    title=body.title,
+                    rows=rows_data,
+                    doc_store=container.doc_store,
+                    vector_index=container.vector_index,
+                    embedding=container.embedding,
+                    question_col=body.question_col,
+                    answer_col=body.answer_col,
+                    scalar_cols=body.scalar_cols,
+                    category=body.category or "faq",
+                    acl_roles=requested_roles,
+                    router=container.router,
+                    corpus_version=container.corpus_version,
+                )
+            else:
+                res = await ingest_catalog_rows(
+                    ctx=ctx,
+                    doc_id=body.doc_id,
+                    title=body.title,
+                    rows=rows_data,
+                    doc_store=container.doc_store,
+                    vector_index=container.vector_index,
+                    embedding=container.embedding,
+                    index_cols=body.index_cols,
+                    scalar_cols=body.scalar_cols,
+                    category=body.category or "catalog",
+                    acl_roles=requested_roles,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        sql_registered = False
+        if body.mode == "catalog" and body.sql_table_name:
+            # Infer SQL column types safely and pin every row to caller's verified tenant_id
+            col_types: dict[str, str] = {"tenant_id": "TEXT"}
+            for r in rows_data:
+                for k, v in r.items():
+                    clean_k = str(k).strip().lower()
+                    if not clean_k or clean_k == "tenant_id":
+                        continue
+                    if clean_k not in col_types:
+                        if isinstance(v, bool):
+                            col_types[clean_k] = "TEXT"
+                        elif isinstance(v, int):
+                            col_types[clean_k] = "INTEGER"
+                        elif isinstance(v, float):
+                            col_types[clean_k] = "REAL"
+                        else:
+                            col_types[clean_k] = "TEXT"
+            scoped_rows = [
+                {
+                    **{str(k).strip().lower(): v for k, v in r.items() if str(k).strip()},
+                    "tenant_id": ctx.tenant_id,
+                }
+                for r in rows_data
+            ]
+            container.sql_track.register_readonly_table(
+                table_name=body.sql_table_name,
+                columns=col_types,
+                rows=scoped_rows,
+            )
+            sql_registered = True
+
+        await container.router.invalidate_tenant_async(ctx.tenant_id)
+        return {
+            "doc_id": res.doc_id,
+            "mode": res.mode,
+            "row_count": res.row_count,
+            "chunk_count": res.chunk_count,
+            "faq_cached_count": res.faq_cached_count,
+            "sql_table_registered": sql_registered,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 9B: Optional Atomic RAG Capability APIs (Parse / Chunk / Rerank / Verify / SQL / Graph)
+    # ------------------------------------------------------------------
+    if enable_atomic_apis:
+
+        @router.post("/v1/parse")
+        async def parse_atomic(
+            file: Annotated[UploadFile, File()],
+            ctx: AuthCtx,
+            clean: Annotated[bool, Form()] = True,
+            strip_metadata: Annotated[bool, Form()] = True,
+        ) -> dict[str, Any]:
+            """Stateless document parsing & cleaning without persisting into the knowledge base."""
+            from meowrag.security.injection import strip_invisible_controls
+
+            _ = ctx  # Authenticated caller verified
+            safe_name = Path(file.filename or "upload.bin").name
+            if not safe_name or safe_name in {".", ".."}:
+                raise HTTPException(status_code=400, detail="Invalid filename.")
+            buf: list[bytes] = []
+            total = 0
+            try:
+                while True:
+                    piece = await file.read(65536)
+                    if not piece:
+                        break
+                    total += len(piece)
+                    if total > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds maximum allowed size ({max_upload_bytes} bytes).",
+                        )
+                    buf.append(piece)
+            finally:
+                await file.close()
+            raw = b"".join(buf)
+            if not raw:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+            parser = container.ingestion_worker._parser
+            text, meta = await parser.parse_bytes(
+                raw,
+                filename=safe_name,
+                strip_metadata=strip_metadata,
+            )
+            if clean:
+                text = strip_invisible_controls(text)
+            return {
+                "filename": safe_name,
+                "parser": parser.parser_name,
+                "markdown": text,
+                "char_count": len(text),
+                "metadata": meta,
+            }
+
+        @router.post("/v1/chunk")
+        async def chunk_atomic(body: ChunkAtomicPayload, ctx: AuthCtx) -> dict[str, Any]:
+            """Stateless document chunking using any supported strategy without persisting."""
+            from meowrag.domain.models import Document
+            from meowrag.ingestion.chunking import chunk_markdown_document
+            from meowrag.ingestion.hierarchical_chunker import (
+                chunk_parent_child,
+                chunk_sentence_window,
+            )
+            from meowrag.ingestion.semantic_chunker import SemanticChunker
+
+            doc = Document(
+                doc_id=body.doc_id,
+                tenant_id=ctx.tenant_id,
+                title=body.title,
+                content=body.content,
+                acl_roles=ctx.acl_roles,
+            )
+            if body.strategy == "parent_child":
+                chunks = chunk_parent_child(
+                    doc,
+                    parent_max_tokens=max(body.max_tokens, 256),
+                    child_max_tokens=max(64, body.max_tokens // 4),
+                    child_overlap_tokens=min(body.overlap_tokens, 64),
+                )
+            elif body.strategy == "sentence_window":
+                chunks = chunk_sentence_window(doc)
+            elif body.strategy == "semantic":
+                chunks = await SemanticChunker(
+                    container.embedding,
+                    max_tokens=body.max_tokens,
+                ).chunk_document(doc)
+            else:
+                chunks = chunk_markdown_document(
+                    doc,
+                    max_tokens=body.max_tokens,
+                    overlap_tokens=body.overlap_tokens,
+                )
+            return {
+                "strategy": body.strategy,
+                "count": len(chunks),
+                "chunks": [
+                    {
+                        "chunk_id": c.chunk_id,
+                        "section_path": c.section_path,
+                        "content": c.content,
+                        "index_text": c.index_text,
+                        "start_line": c.start_line,
+                        "end_line": c.end_line,
+                        "page_no": c.page_no,
+                        "metadata": c.metadata,
+                    }
+                    for c in chunks
+                ],
+            }
+
+        @router.post("/v1/rerank")
+        async def rerank_atomic(body: RerankAtomicPayload, ctx: AuthCtx) -> dict[str, Any]:
+            """Stateless 6-step rerank & post-retrieval purification over caller-supplied candidates."""
+            from meowrag.domain.models import Chunk, RetrievedEvidence
+            from meowrag.retrieval.rerank import SixStepRerankPipeline
+
+            candidates: list[RetrievedEvidence] = []
+            for idx, item in enumerate(body.documents, start=1):
+                cid = item.id or f"{item.doc_id}::cand_{idx}"
+                ch = Chunk(
+                    chunk_id=cid,
+                    doc_id=item.doc_id,
+                    tenant_id=ctx.tenant_id,
+                    title=item.title,
+                    content=item.content,
+                    start_line=1,
+                    end_line=max(1, len(item.content.splitlines())),
+                    acl_roles=ctx.acl_roles,
+                    metadata={**item.metadata, "pre_boost_score": item.score},
+                )
+                candidates.append(
+                    RetrievedEvidence(chunk=ch, score=item.score, source_engine="caller_candidate")
+                )
+
+            pipe = SixStepRerankPipeline(
+                container.reranker,
+                enable_recency_decay=body.apply_time_decay,
+                refinement_mode=body.refinement_mode,
+                score_floor=0.0,
+            )
+            ranked = await pipe.execute(
+                body.query,
+                [(1.0, candidates)],
+                top_k=min(body.top_k, len(candidates)),
+            )
+            return {
+                "query": body.query,
+                "count": len(ranked),
+                "results": [
+                    {
+                        "id": ev.chunk.chunk_id,
+                        "doc_id": ev.chunk.doc_id,
+                        "chunk_id": ev.chunk.chunk_id,
+                        "score": ev.score,
+                        "pre_boost_score": float(ev.chunk.metadata.get("pre_boost_score", ev.score)),
+                        "content": ev.chunk.content,
+                        "metadata": ev.chunk.metadata,
+                    }
+                    for ev in ranked
+                ],
+            }
+
+        @router.post("/v1/verify")
+        async def verify_grounding_atomic(body: VerifyAtomicPayload, ctx: AuthCtx) -> dict[str, Any]:
+            """Stateless anti-hallucination verification (VerbatimCitationGate + HeuristicNLIGate + Self-RAG)."""
+            from meowrag.domain.errors import (
+                CitationVerificationError,
+                PromptInjectionBlockedError,
+            )
+            from meowrag.domain.models import Chunk, Citation, RetrievedEvidence
+            from meowrag.harness.agentic_paradigms import SelfRAGReflector
+            from meowrag.retrieval.citation_gate import VerbatimCitationGate
+            from meowrag.retrieval.nli_gate import HeuristicNLIGate
+
+            ev_list: list[RetrievedEvidence] = []
+            ev_pool: dict[str, RetrievedEvidence] = {}
+            for item in body.evidence:
+                ch = Chunk(
+                    chunk_id=item.chunk_id,
+                    doc_id=item.doc_id,
+                    tenant_id=ctx.tenant_id,
+                    title=item.doc_id,
+                    content=item.content,
+                    acl_roles=ctx.acl_roles,
+                    metadata=item.metadata,
+                )
+                ev = RetrievedEvidence(chunk=ch, score=item.score, source_engine="caller_evidence")
+                ev_list.append(ev)
+                ev_pool[item.chunk_id] = ev
+
+            cits = [
+                Citation(
+                    doc_id=c.doc_id,
+                    chunk_id=c.chunk_id,
+                    verbatim_quote=c.verbatim_quote,
+                )
+                for c in body.citations
+            ]
+            cit_gate = VerbatimCitationGate()
+            nli_gate = HeuristicNLIGate()
+
+            try:
+                verified = cit_gate.verify(
+                    answer=body.answer,
+                    citations=cits,
+                    evidence_pool=ev_pool,
+                    require_citations=bool(ev_pool),
+                )
+            except (CitationVerificationError, PromptInjectionBlockedError) as exc:
+                return {
+                    "verified": False,
+                    "citation_count": 0,
+                    "error_code": exc.code,
+                    "reason": exc.safe_public_message,
+                }
+
+            nli_dict: dict[str, Any] | None = None
+            if body.run_nli and verified:
+                verdict = await nli_gate.verify(
+                    answer=body.answer,
+                    citations=verified,
+                    evidence_pool=ev_pool,
+                )
+                nli_dict = {
+                    "label": verdict.label,
+                    "confidence": verdict.confidence,
+                    "reason": verdict.reason,
+                }
+                if verdict.label == "contradiction":
+                    return {
+                        "verified": False,
+                        "citation_count": len(verified),
+                        "nli_verdict": nli_dict,
+                        "error_code": "NLI_CONTRADICTION",
+                        "reason": verdict.reason,
+                    }
+
+            self_rag_dict: dict[str, Any] | None = None
+            if body.run_self_rag:
+                refl = await SelfRAGReflector(citation_gate=cit_gate, nli_gate=nli_gate).reflect(
+                    question=body.question or body.answer[:120],
+                    answer=body.answer,
+                    citations=verified,
+                    evidence_pool=ev_pool,
+                )
+                self_rag_dict = {
+                    "retrieve_needed": refl.need_retrieve,
+                    "is_relevant": refl.is_relevant,
+                    "is_supported": refl.is_supported,
+                    "is_useful": refl.is_useful,
+                    "support_score": refl.support_score,
+                    "usefulness_score": refl.usefulness_score,
+                    "overall_pass": refl.is_relevant and refl.is_supported and refl.is_useful,
+                    "unsupported_claims": list(refl.unsupported_claims),
+                    "feedback_hint": refl.feedback_hint,
+                }
+
+            return {
+                "verified": True,
+                "citation_count": len(verified),
+                "citations": [c.model_dump(mode="json") for c in verified],
+                "nli_verdict": nli_dict,
+                "self_rag": self_rag_dict,
+            }
+
+        @router.post("/v1/sql/query")
+        async def execute_readonly_sql_atomic(
+            body: SQLQueryAtomicPayload,
+            ctx: AuthCtx,
+        ) -> dict[str, Any]:
+            """Execute a tenant-isolated read-only SELECT via Track 0 8-check SQL guard."""
+            from meowrag.retrieval.sql_track import SQLGuardViolationError
+
+            if container.plugins.sql_track is None:
+                raise HTTPException(status_code=503, detail="Structured SQL track is not enabled.")
+            try:
+                rows = await container.plugins.sql_track.execute_readonly(ctx, body.sql, body.params)
+            except SQLGuardViolationError as exc:
+                raise HTTPException(status_code=400, detail=exc.safe_public_message) from None
+            safe_rows: list[dict[str, Any]] = []
+            for row in rows:
+                safe_rows.append(
+                    {k: (await _redact_str(v) if isinstance(v, str) else v) for k, v in row.items()}
+                )
+            return {"row_count": len(safe_rows), "rows": safe_rows}
+
+        @router.post("/v1/graph/global-search")
+        async def graph_global_search_atomic(
+            body: GraphGlobalAtomicPayload,
+            ctx: AuthCtx,
+        ) -> dict[str, Any]:
+            """Query hierarchical GraphRAG community summaries with strict ACL pre-filtering."""
+            graph_ret = next(
+                (r for r in container.plugins.all_aux_retrievers() if hasattr(r, "global_search")),
+                None,
+            )
+            if graph_ret is None:
+                raise HTTPException(
+                    status_code=503, detail="GraphRAG global_search retriever is not enabled."
+                )
+            summaries = await graph_ret.global_search(ctx, body.query, top_k=body.top_k)
+            comms = [
+                {
+                    "community_id": c.community_id,
+                    "doc_ids": list(c.doc_ids),
+                    "entities": list(c.entities),
+                    "summary": await _redact_str(c.summary),
+                }
+                for c in summaries
+            ]
+            return {"query": body.query, "count": len(comms), "communities": comms}
 
     return router

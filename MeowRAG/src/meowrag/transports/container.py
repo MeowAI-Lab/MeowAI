@@ -537,6 +537,7 @@ class ServiceContainer:
         remote_wiki_client: RemoteWikiHotBrainClient | None = None,
         wiki_base_url: str | None = None,
         wiki_service_token: str | None = None,
+        ontology_base_url: str | None = None,
     ) -> ServiceContainer:
         """Build a zero-Docker, zero-API-cost container (supports disk SQLite WAL via `sqlite_path` or `MEOWRAG_SQLITE_PATH`)."""
         env_sqlite = os.environ.get("MEOWRAG_SQLITE_PATH", "").strip()
@@ -606,7 +607,10 @@ class ServiceContainer:
             )
         onto_client: RemoteOntologyClient | None = None
         onto_url = (
-            os.environ.get("MEOWONTOLOGY_URL") or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL") or ""
+            ontology_base_url
+            or os.environ.get("MEOWONTOLOGY_URL")
+            or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL")
+            or ""
         ).strip()
         if onto_url:
             onto_client = RemoteOntologyClient(
@@ -717,7 +721,10 @@ class ServiceContainer:
             )
         onto_client: RemoteOntologyClient | None = None
         onto_url = (
-            os.environ.get("MEOWONTOLOGY_URL") or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL") or ""
+            cfg.meowontology_url
+            or os.environ.get("MEOWONTOLOGY_URL")
+            or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL")
+            or ""
         ).strip()
         if onto_url:
             onto_client = RemoteOntologyClient(
@@ -963,6 +970,130 @@ class ServiceContainer:
             return resp
         finally:
             self.active_runs.cleanup_run(ctx.run_id)
+
+    async def retrieve_evidence(
+        self,
+        ctx: RequestContext,
+        *,
+        query: str,
+        top_k: int = 6,
+        category: str | None = None,
+        metadata_filter: dict[str, Any] | None = None,
+        use_rerank: bool = True,
+        score_threshold: float | None = None,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Zero-LLM multi-channel hybrid retrieval + optional 6-step rerank shared by REST/MCP/CLI."""
+        from meowrag.ingestion.hierarchical_chunker import expand_retrieved_context
+        from meowrag.retrieval.query_intelligence import (
+            ChunkHandleRegistry,
+            FilterGroup,
+            RetrievalLedger,
+            evaluate_filter_ast,
+        )
+        from meowrag.retrieval.query_transform import merge_filter_groups
+
+        self.control_plane.assert_service_available()
+        safe_k = max(1, min(int(top_k), 50))
+        explicit_filter = (
+            FilterGroup.model_validate(metadata_filter) if metadata_filter is not None else None
+        )
+        plan = await self.harness._query_planner.plan(query)
+        extracted_filter = (
+            FilterGroup.model_validate(plan.extracted_filter)
+            if plan.extracted_filter is not None
+            else None
+        )
+        effective_filter = merge_filter_groups(explicit_filter, extracted_filter)
+        effective_category = category if category is not None else plan.extracted_category
+
+        ledger = RetrievalLedger(plan=plan.model_dump(mode="json"))
+        ledger.record_prompt_digest(query)
+        registry = ChunkHandleRegistry()
+
+        retrieval_queries = plan.build_retrieval_queries()
+        q_vecs = await self.embedding.embed(retrieval_queries, role="query")
+        per_branch_k = max(safe_k * 3, 15)
+
+        branch_results = await asyncio.gather(
+            *(
+                self.vector_index.search_hybrid(
+                    ctx,
+                    sq,
+                    q_vec,
+                    top_k=per_branch_k,
+                    category=effective_category,
+                    metadata_filter=effective_filter,
+                )
+                for sq, q_vec in zip(retrieval_queries, q_vecs, strict=True)
+            )
+        )
+        channels: list[tuple[float, list[Any]]] = []
+        for idx, cands in enumerate(branch_results):
+            filtered = (
+                [e for e in cands if evaluate_filter_ast(e, effective_filter)]
+                if effective_filter is not None
+                else list(cands)
+            )
+            if filtered:
+                filtered = expand_retrieved_context(filtered)
+                ledger.record_candidates(filtered, channel=f"hybrid_sq{idx}")
+                channels.append((1.0 if idx == 0 else 0.8, filtered))
+
+        aux_retrievers = self.plugins.all_aux_retrievers()
+        if aux_retrievers:
+            aux_results = await asyncio.gather(
+                *(
+                    self.harness._call_aux_retriever(
+                        r,
+                        ctx,
+                        retrieval_queries[0] if retrieval_queries else query,
+                        top_k=safe_k,
+                        category=effective_category,
+                        metadata_filter=effective_filter,
+                    )
+                    for r in aux_retrievers
+                ),
+                return_exceptions=True,
+            )
+            for retriever, aux_res in zip(aux_retrievers, aux_results, strict=True):
+                if isinstance(aux_res, BaseException):
+                    continue
+                filtered_aux = list(aux_res)
+                if effective_category is not None:
+                    filtered_aux = [
+                        e
+                        for e in filtered_aux
+                        if str(e.chunk.metadata.get("category", "")) == effective_category
+                    ]
+                if effective_filter is not None:
+                    filtered_aux = [
+                        e for e in filtered_aux if evaluate_filter_ast(e, effective_filter)
+                    ]
+                if filtered_aux:
+                    ch_name = getattr(retriever, "engine_name", "aux")
+                    ch_weight = float(getattr(retriever, "channel_weight", 0.7))
+                    ledger.record_candidates(filtered_aux, channel=f"aux:{ch_name}")
+                    channels.append((ch_weight, filtered_aux))
+
+        if not channels:
+            return [], ledger.model_dump(mode="json")
+
+        if use_rerank:
+            ranked = await self.rerank_pipeline.execute(query, channels, top_k=safe_k)
+        else:
+            from meowrag.retrieval.rerank import rrf_fuse
+
+            ranked = rrf_fuse(channels, rrf_k=60)[:safe_k]
+
+        if score_threshold is not None and score_threshold > 0.0:
+            ranked = [
+                e
+                for e in ranked
+                if float(e.chunk.metadata.get("pre_boost_score", e.score)) >= score_threshold
+            ]
+
+        ledger.record_reranked(ranked, registry=registry)
+        return ranked, ledger.model_dump(mode="json")
 
     async def shutdown(self) -> None:
         self.ready = False

@@ -394,6 +394,71 @@ def build_mcp_server(
             raise ToolError(exc.safe_public_message) from None
 
     # ------------------------------------------------------------------
+    # Conditional Specialized Tools (Phase 9B: SQL Track & GraphRAG Global)
+    # ------------------------------------------------------------------
+    if container.plugins.sql_track is not None:
+
+        @mcp.tool(annotations=READONLY_ANNOTATIONS)
+        async def kb_sql_query(
+            sql: str,
+            params: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            """Execute a single tenant-isolated read-only SELECT query (with explicit columns & LIMIT <= 100)."""
+            try:
+                container.control_plane.assert_tool_available("kb_sql_query")
+                ctx = _active_ctx()
+                assert container.plugins.sql_track is not None
+                rows = await container.plugins.sql_track.execute_readonly(ctx, sql, params)
+                safe_rows: list[dict[str, Any]] = []
+                for row in rows:
+                    clean_row: dict[str, Any] = {}
+                    for k, v in row.items():
+                        clean_row[k] = await _redact(v) if isinstance(v, str) else v
+                    safe_rows.append(clean_row)
+                return _cap_json_payload(
+                    {"row_count": len(safe_rows), "rows": safe_rows},
+                    max_bytes=max_response_bytes,
+                    list_key="rows",
+                )
+            except MeowRAGError as exc:
+                raise ToolError(exc.safe_public_message) from None
+
+    if any(hasattr(r, "global_search") for r in container.plugins.all_aux_retrievers()):
+
+        @mcp.tool(annotations=READONLY_ANNOTATIONS)
+        async def kb_graph_global(
+            query: str,
+            top_k: int = 4,
+        ) -> dict[str, Any]:
+            """Query hierarchical GraphRAG community summaries for cross-document global synthesis."""
+            try:
+                container.control_plane.assert_tool_available("kb_graph_global")
+                ctx = _active_ctx()
+                graph_ret = next(
+                    (r for r in container.plugins.all_aux_retrievers() if hasattr(r, "global_search")),
+                    None,
+                )
+                if graph_ret is None:
+                    raise ToolError("GraphRAG global_search retriever is not enabled.")
+                summaries = await graph_ret.global_search(ctx, query, top_k=max(1, min(top_k, 10)))
+                comms = [
+                    {
+                        "community_id": c.community_id,
+                        "doc_ids": list(c.doc_ids),
+                        "entities": list(c.entities),
+                        "summary": await _redact(c.summary),
+                    }
+                    for c in summaries
+                ]
+                return _cap_json_payload(
+                    {"query": query, "count": len(comms), "communities": comms},
+                    max_bytes=max_response_bytes,
+                    list_key="communities",
+                )
+            except MeowRAGError as exc:
+                raise ToolError(exc.safe_public_message) from None
+
+    # ------------------------------------------------------------------
     # MCP Resources & Prompts
     # ------------------------------------------------------------------
     @mcp.resource("kb://docs/{doc_id}")

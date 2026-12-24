@@ -157,3 +157,7 @@ class RAGSettings(MeowBaseSettings):
         default=True,
         validation_alias=AliasChoices("MEOWRAG_ENABLE_TC_RAG_STACK", "enable_tc_rag_stack"),
     )
+    enable_atomic_apis: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("MEOWRAG_ENABLE_ATOMIC_APIS", "enable_atomic_apis"),
+    )

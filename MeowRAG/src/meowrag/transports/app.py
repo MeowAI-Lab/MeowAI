@@ -151,6 +151,7 @@ def create_app(
     jwt_secret: str | None = None,
     cors_allow_credentials: bool = True,
     max_upload_bytes: int = 20 * 1024 * 1024,
+    enable_atomic_apis: bool = True,
 ) -> FastAPI:
     """Create unified FastAPI + FastMCP ASGI app for pure Enterprise Agentic RAG.
 
@@ -242,6 +243,7 @@ def create_app(
         auth_verifier=verifier,
         resource_url=resource_url,
         max_upload_bytes=max_upload_bytes,
+        enable_atomic_apis=enable_atomic_apis,
     )
     app.include_router(rest_router)
     app.mount("/mcp", mcp_http_app)

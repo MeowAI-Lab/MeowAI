@@ -132,3 +132,7 @@
   - 独立平级项目：`MeowOntology`（`:8050`，四元组对象/有向关系/因果规则/L1-L2 动作绑定 + SQLite WAL + FastAPI），`MeowRAG` 经 [ontology_client.py](src/meowrag/integrations/ontology_client.py) 零耦合接入。
   - Phase 8A–8B：新增独立 Okapi BM25 模块 [bm25.py](src/meowrag/retrieval/bm25.py)；升级 [graph_rag.py](src/meowrag/storage/adapters/graph_rag.py) 路径剪枝防爆炸并在 `loop.py` 暴露 `kb_graph_global`；新增 [text2sql_rag.py](src/meowrag/retrieval/text2sql_rag.py)（ER/公式库 RAG + `ChainOfTableExecutor`）并扩展 `SafeReadOnlySQLTrack` 多宽表注册。
   - Phase 8C & 8E：新增 [agentic_paradigms.py](src/meowrag/harness/agentic_paradigms.py)（CRAG 状态机、Self-RAG 四维自省、双触发 FLARE、TC-RAG 栈式异常出栈清脏上下文并接入 `loop.py`）与 [training_export.py](src/meowrag/evals/training_export.py)（RAFT / Search-R1 离线样本构造器）。
+- **2026-12-24（Stage 9 跨进程原子 REST API + 条件 MCP 扩展 + 运维 CLI 补全 Phase 9A–9C）**：
+  - Phase 9A：新增 `ServiceContainer.retrieve_evidence()` 与 REST 纯检索（`POST /v1/retrieval` + External Knowledge 兼容 `POST /retrieval`）、文档只读探索（`GET /v1/documents/{doc_id}`、`/outline`、`/content`、`POST /v1/documents/grep`）及表格/FAQ 专用入库（`POST /v1/tabular/ingest`）。
+  - Phase 9B：新增可开关原子能力 API（`POST /v1/parse`、`/v1/chunk`、`/v1/rerank`、`/v1/verify`、`/v1/sql/query`、`/v1/graph/global-search`，由 `enable_atomic_apis` 控制）与条件注册 MCP 工具（`kb_sql_query`、`kb_graph_global`）。
+  - Phase 9C：升级 `cli.py`（`serve`/`mcp-stdio` 增补 `--ontology-url` 与 `--aux-retriever`；新增 `ingest`、`query`、`doctor`、`export-training` 离线运维子命令）。
