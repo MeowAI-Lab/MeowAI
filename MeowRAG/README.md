@@ -1,47 +1,47 @@
 # MeowRAG
 
-企业级知识检索 / Agentic RAG 通用服务模板：通过同一套零重型框架领域内核，同时对外提供 **REST API（+ SSE/AG-UI）** 与 **标准 MCP Server（Streamable HTTP `/mcp` + `Stdio`）**。
+企业级知识检索 / Agentic RAG 通用服务模板：通过同一套零重型框架领域内核，覆盖 **Stages 1–8 全链路生产级 RAG 工程能力**，同时对外提供 **REST API（+ SSE/AG-UI）** 与 **标准 MCP Server（Streamable HTTP `/mcp` + `Stdio`）**。
 
 > [!NOTE]
-> 独立企业级 LLM Wiki 现已完整拆分至同级仓库 **[MeowWiki](../MeowWiki)**（端口 `:8020`）。`MeowRAG` 通过轻量解耦的 [wiki_client.py](src/meowrag/integrations/wiki_client.py)（`RemoteWikiHotBrainClient`）按需调用外部 `MeowWiki` 实现“上层 Wiki 热脑 + 下层 Hybrid RAG”双轨融合（保留 WeKnora `pre_boost_score` 拒答底线不变量，且外部 Wiki 宕机时自动降级跳过）。
+> - 独立企业级 LLM Wiki 位于同级仓库 **[MeowWiki](../MeowWiki)**（端口 `:8020`），通过轻量解耦的 [wiki_client.py](src/meowrag/integrations/wiki_client.py)（`RemoteWikiHotBrainClient`）按需调用（保留 WeKnora `pre_boost_score` 拒答底线不变量，故障自动降级）。
+> - 独立企业业务本体底座位于同级仓库 **[MeowOntology](../MeowOntology)**（端口 `:8050`），通过轻量解耦的 [ontology_client.py](src/meowrag/integrations/ontology_client.py)（`RemoteOntologyClient`）按需对接对象检索、多跳遍历、因果规则、L1/L2 动作门禁与 Text2SQL Schema Hints（零共享表、逐请求 JWT、Fail-Closed 动作校验）。
 
 ## 能力就绪度矩阵（Capability Readiness Matrix）
 
-| 能力模块 | 当前状态 | 说明 |
+| 阶段 / 能力模块 | 当前状态 | 核心模块与说明 |
 | --- | --- | --- |
-| 租户/ACL 预过滤、JWT/RBAC、SQL 隔离、Kill Switch、SSRF 防护 | `Production-Ready` | 通过 HTTP 负向安全门禁与零域泄漏校验。 |
-| OpenAI-Compat Chat / Embedding / Rerank HTTP 适配、真实 PDF/DOCX/Docling/远端 MinerU 解析插件 (`MEOWRAG_PARSER_MODE`)、`MeowRAG ↔ MeowWiki` 独立受众 JWT 桥、GraphRAG 社区摘要与 PageIndex 嵌套树束搜索 | `Production-Ready` | 按需安装可选 extras：`--extra pdf`、`--extra docling`、`--extra graph`；缺解析库时严格 Fail-Closed。 |
-| PG16 (`pgvector`+FTS+RLS) + Redis 8 Streams 生产装配 (`ServiceContainer.create_from_settings`) & SQLite WAL 本地持久化 | `Production-Ready` / `Local-Reference` | 配置 `DATABASE_URL`/`REDIS_URL` + `uv sync --extra storage` 自动切 PG16+Redis8；零配置默认本地 SQLite/Memory。 |
+| **阶段 1 · 文档解析、清洗与异构分库** | `Production-Ready` | [hybrid_parser.py](src/meowrag/ingestion/parsers/hybrid_parser.py)（页级双指标探针、双栏重排、字号聚类标题树、DOCX 顺序保真、流式防 OOM）、[cleaner.py](src/meowrag/ingestion/cleaner.py)、[table_extractors.py](src/meowrag/ingestion/parsers/table_extractors.py)、[tabular_ingestor.py](src/meowrag/ingestion/tabular_ingestor.py)（FAQ 仅索引问题列 + 结构化目录双写）、[image_ingestor.py](src/meowrag/ingestion/image_ingestor.py)（冷热图片库 + 路线①/②）、`POST /v1/documents/upload` 二进制/ZIP 安全上传与 [external_kb.py](src/meowrag/integrations/external_kb.py) 标准 `POST /retrieval` 联邦接入。 |
+| **阶段 2 · 切块策略与索引增强** | `Production-Ready` | [chunking.py](src/meowrag/ingestion/chunking.py)（CJK 递归切块、代码/LaTeX `overlap=0`、标题路径注入、表头与单位复制、步骤防腰斩）、[hierarchical_chunker.py](src/meowrag/ingestion/hierarchical_chunker.py)（Parent-Child / Sentence-Window / Doc Tree）、[semantic_chunker.py](src/meowrag/ingestion/semantic_chunker.py)、[enricher.py](src/meowrag/ingestion/enricher.py)（Contextual Retrieval / Q2P / Summary / Multi-Vector / NSP 合并）。 |
+| **阶段 3 · Embedding 治理、存储与增量同步** | `Production-Ready` / `Local-Reference` | [embedding_guard.py](src/meowrag/ingestion/embedding_guard.py)（非对称 `document`/`query` 角色约束、启动 `"ping"` 维度探活、8 探针向量空间血统校验）、[reindex.py](src/meowrag/ingestion/reindex.py)（双写重刷与 CDC/DLQ 回放）、[sqlite_store.py](src/meowrag/storage/sqlite_store.py)、[postgres/store.py](src/meowrag/storage/postgres/store.py)（PG16 `pgvector`+FTS+RLS）与 [redis/streams.py](src/meowrag/storage/redis/streams.py)。 |
+| **阶段 4 · 在线查询理解、路由与安全预过滤** | `Production-Ready` | [query_transform.py](src/meowrag/retrieval/query_transform.py)（Rewrite / Expand / Self-Query 单调收紧 / 受控 HyDE）、[query_intelligence.py](src/meowrag/retrieval/query_intelligence.py)（Multi-Query / Decomposition / 参数化过滤 AST）、[router.py](src/meowrag/harness/router.py)（实体/否定词/写意图免疫的高优 FAQ 短路）、强制 JWT 提取租户与索引层 Pre-Filtering。 |
+| **阶段 5 · 多路混合召回、精排与后检索提纯** | `Production-Ready` | [bm25.py](src/meowrag/retrieval/bm25.py)（独立纯算法 `OkapiBM25Index`）、[advanced_scoring.py](src/meowrag/retrieval/advanced_scoring.py)（SPLADE/ColBERT 扩展协议）、[rerank.py](src/meowrag/retrieval/rerank.py) & [post_retrieval.py](src/meowrag/retrieval/post_retrieval.py)（去重 → Cross-Encoder 精排 → 截断前时效衰减 → MMR / RSE 二选一 → 上下文压缩 → `LongContextReorder` → Score Floor）。 |
+| **阶段 6 · 上下文编排、接地生成与护栏** | `Production-Ready` | 固定前置 System Prompt + 静态工具数组保证 Prompt Cache 命中、[injection.py](src/meowrag/security/injection.py)（FIDES 128-bit 幂等 Nonce 围栏）、前置零 LLM 拒答门、[citation_gate.py](src/meowrag/retrieval/citation_gate.py)（逐字引用 + PII 占位等价 + 外链防外泄）、[nli_gate.py](src/meowrag/retrieval/nli_gate.py)（轻量化 NLI 数值/极性核验）与 [synthesizer.py](src/meowrag/harness/synthesizer.py)（Stuff / Refine / Compact / Tree Summarize）。 |
+| **阶段 7 · 量化评测、排障与运营飞轮** | `Production-Ready` | [metrics.py](src/meowrag/evals/metrics.py)（Recall@K / Precision@K / MRR / NDCG@K / RAG Triad / RGB 抗噪拒答）、[diagnostics.py](src/meowrag/evals/diagnostics.py)（三步低召回排障漏斗 + P01–P12 故障矩阵）、[flywheel.py](src/meowrag/observability/flywheel.py)（反馈与盲区聚类）与 [runner.py](src/meowrag/evals/runner.py)（黄金集批量跑分 + RAGAS 导出 + Keep/Revert 棘轮 + `meowrag eval` CLI）。 |
+| **阶段 8 · 高阶范式、GraphRAG、Text2SQL 与本体对接** | `Production-Ready` | [graph_rag.py](src/meowrag/storage/adapters/graph_rag.py)（路径剪枝 + 社区摘要 + `kb_graph_global` 工具）、[text2sql_rag.py](src/meowrag/retrieval/text2sql_rag.py) & [sql_track.py](src/meowrag/retrieval/sql_track.py)（ER/公式库 RAG + 零 `eval` Chain-of-Table + 多表 8 项静态 SQL 守卫）、[agentic_paradigms.py](src/meowrag/harness/agentic_paradigms.py)（CRAG / Self-RAG / 双触发 FLARE / TC-RAG 异常出栈）、[ontology_client.py](src/meowrag/integrations/ontology_client.py) 与 [training_export.py](src/meowrag/evals/training_export.py)（RAFT / Search-R1 离线数据集构造器）。 |
 
-## 核心特性
+## 核心设计红线
 
-- **零框架领域内核**：Python 3.11+ / Pydantic v2 纯异步单一实现，FastAPI 与 FastMCP 4.x 仅作最薄协议适配层并共享单 `lifespan`。
-- **双档存储**：生产环境 `PostgreSQL 16 (pgvector + FTS + RLS) + Redis 8 + MinIO`（[docker-compose.yml](docker-compose.yml)）；本地开发与 CI 内置零 Docker `InMemoryKnowledgeStore` 与持久化 `SQLiteKnowledgeStore`，共享 4 套 Conformance 契约测试。
-- **双引擎检索 + 6 步精排 + 逐字引用门禁**：Hybrid Search（强制索引层 Pre-Filtering）→ RRF(`k=60`) → Cross-Encoder → 截断前时效衰减 → MMR → `LongContextReorder` → Score Floor（严格校验 `pre_boost_score`）；搭配防 ReDoS 只读文档探索器（`kb_outline`/`kb_fetch`/`kb_grep`）与 `VerbatimCitationGate`。
-- **可选增强模块（Protocol + 插件骨架 + 可运行实现）**：
-  1. **外部 MeowWiki 热脑通道 (`RemoteWikiHotBrainClient`)**（[wiki_client.py](src/meowrag/integrations/wiki_client.py)：零共享表、零 Token Passthrough、保留 `pre_boost_score` 防穿透拒答线、断路降级）
-  2. **GraphRAG + PageIndex 扩展检索**（[graph_rag.py](src/meowrag/storage/adapters/graph_rag.py) & [page_index.py](src/meowrag/storage/adapters/page_index.py)）
-  3. **混合页级文档解析器**（[hybrid_parser.py](src/meowrag/ingestion/parsers/hybrid_parser.py)）
-  4. **Track 0 只读确定性 SQL 守卫**（[sql_track.py](src/meowrag/retrieval/sql_track.py)：8 项静态 SQL 守卫 + 租户强制隔离）
-- **纵深安全、硬预算与运维**：Per-Run `Fraction` Fail-Closed 硬预算（`max_retries=0`，不重算 `reasoning_tokens`）、双端 Fail-Closed PII 脱敏、FIDES 污点围栏、JCS+Ed25519 双权威审批回执、OAuth 2.1/RFC 9728·8707 + DNS Rebinding 防护、外部 MCP Host SHA-256 防 Rug-Pull、3 级 Kill Switch/Capability Shedding。
-- **零内置示例的纯净通用模板**：默认启动完全空白的租户实例；业务语料与结构化只读表统一由外部业务包通过 `ServiceContainer.create_local_offline(initial_documents=..., initial_sku_rows=...)` 或 REST/MCP 摄取 API 注入。
+- **核心零重依赖**：`domain/` 与核心管道零重型框架依赖；`--extra pdf`、`--extra docling`、`--extra graph`、`--extra storage` 按需安装，缺库严格 Fail-Closed。
+- **纵深安全与硬预算**：Per-Run `Fraction` Fail-Closed 硬预算（不重算 `reasoning_tokens`）、双端 Fail-Closed PII 脱敏、FIDES 污点围栏、JCS+Ed25519 双权威审批回执、OAuth 2.1/RFC 9728·8707 + DNS Rebinding 防护、外部 MCP Host SHA-256 防 Rug-Pull、3 级 Kill Switch。
+- **零内置示例的纯净通用模板**：默认启动完全空白的租户实例；业务语料与结构化只读表统一由外部业务包通过 `ServiceContainer.create_local_offline(...)` 或 REST/MCP 摄取 API 注入。
 
 ## 快速开始
 
 ```bash
-# 1. 同步全量本地开发与服务依赖
+# 1. 同步本地开发与服务依赖（根目录 .python-version 锁定 uv 托管 Python 3.11.15）
 uv sync --extra dev --extra security --extra server
 
-# 2. 运行全量 45 项离线单测、契约测试、安全回归与双协议联调（零 API 费用、零 Docker）
+# 2. 运行全量 122 项离线单测、契约测试、安全回归与双协议联调（零 API 费用、零 Docker）
 uv run pytest -v
 uv run ruff check src tests
 uv run mypy src
 
-# 3. 启动 HTTP 服务（可选 --wiki-url 连接独立 MeowWiki :8020）
+# 3. 启动 HTTP 服务（可按需连接独立 MeowWiki :8020 与 MeowOntology :8050）
 uv run meowrag serve 127.0.0.1 8000
-uv run meowrag serve --wiki-url http://127.0.0.1:8020 127.0.0.1 8000
+MEOWONTOLOGY_URL=http://127.0.0.1:8050 uv run meowrag serve --wiki-url http://127.0.0.1:8020 127.0.0.1 8000
 
-# 4. 以标准 MCP Stdio 模式接入外部 Agent（日志纯走 stderr）
+# 4. 运行离线黄金集评测 CLI 或以标准 MCP Stdio 模式接入外部 Agent
+uv run meowrag eval --help
 uv run meowrag mcp-stdio
 ```
 

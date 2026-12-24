@@ -1,11 +1,11 @@
-# MeowAI — 企业级 AI 智能体通用服务模板全家桶（8 大独立模板 + 1 个共享工程底座）
+# MeowAI — 企业级 AI 智能体通用服务模板全家桶（9 大独立模板 + 1 个共享工程底座）
 
-`MeowAI` 沉淀了一套覆盖 **前端交互控制面、实时音视频网关、多 Harness 统一托管平台、编排与纯 Harness 执行层、System-1 高频网关、独立知识层（RAG + LLM Wiki）以及共享工程底座** 的完整企业级 AI 服务模板套件。
+`MeowAI` 沉淀了一套覆盖 **前端交互控制面、实时音视频网关、多 Harness 统一托管平台、编排与纯 Harness 执行层、System-1 高频网关、独立知识与本体层（RAG + LLM Wiki + Ontology）以及共享工程底座** 的完整企业级 AI 服务模板套件。
 
 所有模板均遵循以下核心架构原则：
-- **零 Docker 本地秒级可跑**：默认内建 SQLite WAL / 内存 / 脚本化离线引擎；生产环境按需切换 PostgreSQL 16（`MeowRAG` `pgvector` + FTS + RLS、`MeowWiki` `PostgresWikiStore`、`MeowFlow` `PsycopgDbosStore`）+ Redis 8（分布式限流与 `MeowVoice` 会话存储）+ MinIO（S3 兼容对象存储基础设施）。
-- **单仓独立可用**：全部 9 个目录均为独立项目，7 个 Python 服务通过 `[tool.uv.sources] meowcore = { path = "../MeowCore", editable = true }` 引用共享底座；任意单个模板抽离到独立业务仓时，仅需将 `pyproject.toml` 中的 `meowcore` 源改为 Git Tag 或私有 PyPI Wheel 即可脱离本目录独立部署。详细分层与契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
-- **跨语言密码学与协议字节级对齐**：Python `MeowCore` 与 TypeScript `MeowConsole` 通过 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json) 锁定 RFC 8785 UTF-16 JCS 与无状态 HMAC-SHA256 审批挑战字对齐，全部 7 个后端统一暴露 `GET /healthz` 与 `POST /v1/admin/kill-switch`（同时 100% 保留原有历史别名路由）。
+- **零 Docker 本地秒级可跑**：默认内建 SQLite WAL / 内存 / 脚本化离线引擎；根目录通过 `.python-version`（`3.11.15`）统一钉死 `uv` 托管 Python 解释器；生产环境按需切换 PostgreSQL 16（`MeowRAG` `pgvector` + FTS + RLS、`MeowWiki` `PostgresWikiStore`、`MeowFlow` `PsycopgDbosStore`）+ Redis 8（分布式限流与 `MeowVoice` 会话存储）+ MinIO（S3 兼容对象存储基础设施）。
+- **单仓独立可用**：全部 10 个目录均为独立项目，8 个 Python 服务通过 `[tool.uv.sources] meowcore = { path = "../MeowCore", editable = true }` 引用共享底座；任意单个模板抽离到独立业务仓时，仅需将 `pyproject.toml` 中的 `meowcore` 源改为 Git Tag 或私有 PyPI Wheel 即可脱离本目录独立部署。详细分层与契约见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+- **跨语言密码学与协议字节级对齐**：Python `MeowCore` 与 TypeScript `MeowConsole` 通过 [jcs_hmac_golden_vectors.json](MeowCore/contracts/jcs_hmac_golden_vectors.json) 锁定 RFC 8785 UTF-16 JCS 与无状态 HMAC-SHA256 审批挑战字对齐，全部后端统一暴露 `GET /healthz`，核心服务统一暴露 `POST /v1/admin/kill-switch`（同时 100% 保留原有历史别名路由）。
 
 ---
 
@@ -52,9 +52,10 @@ flowchart TB
         Harness["MeowHarness (:8090)<br/>纯 Harness（极简 while 循环 + 8 大重型外围载具 + Daemon）"]
     end
 
-    subgraph L4["Layer 4 · 独立知识层（Knowledge Plane · 对外 REST + Stateless MCP）"]
-        RAG["MeowRAG (:8000)<br/>企业级混合检索 / Agentic RAG（动态文档切片溯源）"]
+    subgraph L4["Layer 4 · 独立知识与本体层（Knowledge & Ontology Plane · REST + Stateless MCP）"]
+        RAG["MeowRAG (:8000)<br/>企业级混合检索 / Agentic RAG（Stages 1-8 完整闭环）"]
         Wiki["MeowWiki (:8020)<br/>零 RAG 依赖企业 LLM Wiki（Obsidian Vault + SKILL.md 导出）"]
+        Ontology["MeowOntology (:8050)<br/>独立企业业务本体底座（对象/有向关系/因果规则/L1-L2 动作门禁）"]
     end
 
     subgraph L0["Layer 0 · 共享工程底座（Pure Library · 非独立微服务）"]
@@ -68,22 +69,24 @@ flowchart TB
     Hub -.->|"外部 CLI 适配器"| ExtCLI["Claude Code / Codex / Gemini CLI / OpenHands"]
     Gate -->|"System-1 → System-2 升级"| Flow & Harness
     Flow & Harness -->|"前置守门/裁判"| Gate
-    Flow & Harness -->|"标准 Stateless MCP / REST"| RAG & Wiki
+    Flow & Harness -->|"标准 Stateless MCP / REST"| RAG & Wiki & Ontology
+    RAG -.->|"松耦合 HTTP/JWT 桥"| Wiki & Ontology
 
-    Gate & Flow & Harness & RAG & Wiki & Voice & Hub -.->|"本地 editable import (零网络跳)"| Core
+    Gate & Flow & Harness & RAG & Wiki & Ontology & Voice & Hub -.->|"本地 editable import (零网络跳)"| Core
     Console -.->|"跨语言 JCS/HMAC 黄金向量验签"| Core
 ```
 
 ---
 
-## 3. 九仓端口、定位与标准化协议矩阵
+## 3. 十仓端口、定位与标准化协议矩阵
 
 | 仓库 | 类型 | 默认端口 | 核心定位 | 统一健康探针 | 统一 Kill Switch |
 | --- | --- | --- | --- | --- | --- |
 | [`MeowCore`](./MeowCore) | 共享库 (Python) | —（库） | 跨仓加密/SSRF/DLP/FinOps/OTel/OPA/协议/Eval 底座 | — | 提供 `StandardKillSwitchController` |
-| [`MeowConsole`](./MeowConsole) | 全栈前端 (Next.js) | `:3000` / `:3001` | 统一流式交互壳 + 加密 HITL 审批台 + Ops 熔断控制面 | `/api/ops/health` | 统一向 7 后端下发 `{level, reason}` |
-| [`MeowRAG`](./MeowRAG) | 知识服务 (Python) | `:8000` | 企业级文档解析、混合检索与 Agentic RAG + MCP | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
+| [`MeowConsole`](./MeowConsole) | 全栈前端 (Next.js) | `:3000` / `:3001` | 统一流式交互壳 + 加密 HITL 审批台 + Ops 熔断控制面 | `/api/ops/health` | 统一向后端下发 `{level, reason}` |
+| [`MeowRAG`](./MeowRAG) | 知识服务 (Python) | `:8000` | 企业级文档解析、混合检索（BM25+向量+精排+GraphRAG+Text2SQL）与 Agentic RAG + MCP | `GET /healthz` | `POST /v1/admin/kill-switch`（兼容 `{level}` 与 `{active}`） |
 | [`MeowWiki`](./MeowWiki) | 知识服务 (Python) | `:8020` | 独立零 RAG 企业 LLM Wiki + Obsidian Vault + `SKILL.md` | `GET /healthz` | `POST /v1/admin/kill-switch` |
+| [`MeowOntology`](./MeowOntology) | 本体服务 (Python) | `:8050` | 独立企业业务本体底座：对象类型/实例、有向关系遍历、确定性因果规则、L1/L2 动作校验与 Text2SQL Schema 导出 | `GET /healthz` | 动作层 Fail-Closed HITL 预检门禁 |
 | [`MeowFlow`](./MeowFlow) | 编排执行 (Python) | `:8010` | 确定性状态图编排 + 持久化检查点 + 可插拔 Harness | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
 | [`MeowHarness`](./MeowHarness) | 纯 Harness (Python) | `:8090` | 极简 `while` 循环 + 沙箱/压缩/Hooks/PlanMode/Verifier | `GET /healthz`（兼容 `/health`） | `POST /v1/admin/kill-switch` |
 | [`MeowGate`](./MeowGate) | System-1 网关 (Python) | `:8095` | 零循环路由、Strict JSON 抽取、50% 批处理与低成本裁判 | `GET /healthz`（兼容 `/v1/health`） | `POST /v1/admin/kill-switch` |
@@ -103,7 +106,8 @@ flowchart TB
 | 仓库 | `Production-Ready`（已实装并通过门禁） | `Local-Reference`（零 Docker 本地闭环） | `Extension-Hook`（可选重依赖 / 外置集群 · 按需激活） | 测试证据（CI 门禁路径） |
 | --- | --- | --- | --- | --- |
 | **`MeowCore`** | RFC 8785 JCS / HMAC / Ed25519 / AES-GCM、IMDSv6 SSRF、8-Enc DLP、Fail-Closed 弱密钥/低熵校验、池化 OpenAI-Compat 适配器（支持推理思考块与 Schema 校验；定位为统一 OpenAI-Compatible 网关，可经 LiteLLM/One-API 接入 Anthropic/Gemini）、统一 IP 预鉴权限流 + RFC 3986 DNS-Rebinding Host 守卫 + JSON 脱敏日志 + `/metrics` + `/mcp` 401/Principal 守卫、共享 CJK 压缩摘要、轻量 `meow_schema_versions`、OTLP/HTTP 导出、SQLite WAL FinOps 账本、Golden Eval Runner | 内存 OTel 采集、本地滑动窗口限流与 FinOps 账本 | 原生 OTel SDK (`--extra otel`)、外部 KMS/HSM、分布式 Redis 限流器 | `MeowCore/tests/test_meowcore_full.py`, `test_wave4_p5_otel_billing_eval.py`, `test_wave_a_core.py`, `test_wave_b_core_ops.py`, `test_wave_c_core_primitives.py`, `test_audit_remediation_core.py`, `scripts/run_eval_gate.py` |
-| **`MeowRAG`** | JWT/RBAC 鉴权、租户/ACL 预过滤、CJK 感知递归分块 + FTS5/PG `search_tokens`、Rerank 熔断降级 + 块级增量嵌入缓存、0-LLM `QueryPlanner` + 参数化过滤 AST + 三段 `retrieval_ledger` + `chunk://N` 预览句柄、PDF/DOCX/Docling/MinerU 解析插件、`MeowRAG ↔ MeowWiki` JWT 桥、PG16+Redis8 装配、GraphRAG 社区摘要与 PageIndex 树检索 | 异步卸载 SQLite WAL + FTS5、轻量 Hybrid RRF、离线解析与 Fail-Closed PDF/DOCX 守卫 | 可选重依赖按需安装：`--extra pdf` / `--extra docling` / `--extra graph` / `--extra storage`（真实 PG16+Redis8） | `MeowRAG/tests/unit/test_wave_a_*.py`, `test_wave_b_rerank_and_incremental_embed.py`, `test_wave_c_retrieval_deepening.py`, `tests/security/test_http_security_negative.py` |
+| **`MeowRAG`** | Stages 1–8 全链路闭环：PDF/DOCX/表格/图片解析与流式防 OOM、层级/语义/上下文增强切块、非对称 Embedding 探活与 CDC 增量重刷、4 类查询变换 + Self-Query + 索引层 ACL 预过滤、纯算法 Okapi BM25 + RRF + 6 步精排（MMR/RSE/压缩/防丢首尾）、逐字引用 + NLI 忠实度门禁 + 4 模式合成器、RAGAS/P01–P12 排障漏斗/运营飞轮 + `meowrag eval` CLI、GraphRAG 路径剪枝与 `kb_graph_global`、Text2SQL ER/公式库 + Chain-of-Table + 多表只读 SQL 守卫、CRAG/Self-RAG/双触发 FLARE/TC-RAG、`RemoteWikiHotBrainClient` / `RemoteOntologyClient` / 通用 `POST /retrieval` 联邦检索、RAFT/Search-R1 离线数据集构造器 | 异步卸载 SQLite WAL + FTS5、纯算法 `OkapiBM25Index`、离线解析与 Fail-Closed PDF/DOCX 守卫 | 可选重依赖按需安装：`--extra pdf` / `--extra docling` / `--extra graph` / `--extra storage`（真实 PG16+Redis8） | `MeowRAG/tests/unit/test_phase_*.py`, `test_stage2_*.py`..`test_stage8_*.py`, `tests/security/test_http_security_negative.py`（共 122 项离线门禁） |
+| **`MeowOntology`** | 租户 + ACL 前置过滤四元组引擎（对象类型/实例、有向关系多跳遍历、零 `eval()` 确定性因果规则、L1/L2 动作预检与 HITL 门禁）、Text2SQL Schema/ER Hints 导出、HS256 JWT REST 服务（`:8050`）与 `meowontology` CLI | 内存 / SQLite WAL 双持久参考引擎，零 Docker 秒启 | 外置独立部署并通过 `MEOWONTOLOGY_URL` 供 `MeowRAG`/`MeowFlow`/`MeowHarness` 松耦合调用 | `MeowOntology/tests/test_ontology_engine_and_api.py` |
 | **`MeowWiki`** | 租户/ACL SQL 预过滤、路径穿越防逃逸、YAML Alias Bomb 防护、Ed25519 审批回执、非 ASCII 防碰撞 slug、`retract` 重建实体页、`PostgresWikiStore`（单一 `pg_schema.sql` + `pg_advisory_xact_lock` + 乐观锁 + `meow_schema_versions`）、统一限流 + `/metrics` + `/mcp` 401 | 异步卸载 SQLite WAL + FTS5 权威存储、Obsidian 双向 Vault、五视图编译、`SKILL.md` 导出 | 启用 PG16 分布式存储：`--extra storage` + `DATABASE_URL` | `MeowWiki/tests/unit/test_wave4_postgres_store.py`, `test_wave_c_pg_locks_and_schema.py`, `tests/security/test_http_security_negative.py` |
 | **`MeowFlow`** | 确定性 `StateGraph`（并行中断/Send/子图/Double-Texting/过期租约/Outbox 锁）、沙箱 Fail-Closed、Webhook ±300s 防重放 + 持久化去重、端到端 HITL 第 4 决策 `respond`、共享 CJK 压缩摘要、工具参数 Schema 预检 + SQLite 记忆持久化、真实 `DockerCliSandboxRunner`、`PsycopgDbosStore` 与 `TemporalLiveRuntimeBridge`、统一限流 + `/metrics` + `/mcp` 401 | SQLite WAL Checkpointer + 会话/事件/记忆持久化、本地 OS 沙箱 | 激活外置集群：`--extra durable` (PG16)、`--extra temporal` (Temporal Server)、宿主机 Docker Daemon | `MeowFlow/tests/unit/test_wave_b_webhook_antireplay.py`, `test_wave_c_respond_decision.py`, `tests/security/test_http_security_negative.py` |
 | **`MeowHarness`** | `PureHarnessLoop` 单次运行隔离、工具参数 Schema 预检、共享 CJK 压缩摘要、SQLite 记忆与 Hook 墓碑持久化、HITL `respond` 零副作用跳过工具、沙箱 Fail-Closed、真实 `DockerCliSandboxRunner`、统一限流 + `/metrics` + `/mcp` 401 | SQLite WAL 会话/运行/事件持久化、`LocalWorkspaceFS`、本地诊断工具 | **Browser 槽 (`browser_slot.py` · 仅安全校验协议钩子，不内置 Playwright 驱动)**、宿主机 Docker / MicroVM 运行时 | `MeowHarness/tests/unit/test_wave_a_validation_and_memory.py`, `test_wave_c_respond_decision.py`, `tests/security/test_http_security_negative.py` |
@@ -114,12 +118,12 @@ flowchart TB
 
 ---
 
-## 4. 业务按需拼装清单（切勿默认 8 仓全上）
+## 4. 业务按需拼装清单（切勿默认全仓全上）
 
 | 目标业务场景 | 必选模板组合 | 一键本地启动 | 不需要启动 |
 | --- | --- | --- | --- |
-| **A. 企业知识库 / 客服问答** | `MeowCore` + `MeowRAG` + `MeowWiki` + `MeowConsole` | `make up-kb` | `MeowHub`、`MeowVoice`、`MeowHarness` |
-| **B. 严肃审批 / 业务自动化 SOP** | `MeowCore` + `MeowGate` + `MeowFlow` + `MeowRAG`/`MeowWiki` + `MeowConsole` | `make up-sop` | `MeowHub`、`MeowVoice` |
+| **A. 企业知识库 / 客服问答** | `MeowCore` + `MeowRAG` + `MeowWiki`（按需加 `MeowOntology`）+ `MeowConsole` | `make up-kb` | `MeowHub`、`MeowVoice`、`MeowHarness` |
+| **B. 严肃审批 / 业务自动化 SOP** | `MeowCore` + `MeowGate` + `MeowFlow` + `MeowRAG`/`MeowWiki` + `MeowOntology`（按需）+ `MeowConsole` | `make up-sop` | `MeowHub`、`MeowVoice` |
 | **C. 高频分类 / 票据抽取 / 百万级批清洗** | `MeowCore` + `MeowGate`（可单独立项） | `make up-gate` | 其余所有重型 Agent 模板 |
 | **D. 研发代码自治 / 深度调研交付** | `MeowCore` + `MeowHarness` + `MeowGate` + `MeowWiki` + `MeowConsole` | `make up-harness` | `MeowVoice`、`MeowHub` |
 | **E. 语音客服 / 智能外呼 / 实时音视频陪练** | `MeowCore` + `MeowVoice` + `MeowGate` + `MeowRAG`/`MeowWiki` + `MeowFlow` + `MeowConsole` | `make up-voice` | `MeowHub`、`MeowHarness` |
