@@ -211,9 +211,9 @@ def infer_heading_from_font_size(text: str, *, max_pt: float, body_median_pt: fl
 
 
 def _import_fitz() -> Any:
-    import fitz  # type: ignore[import-not-found]
+    import importlib
 
-    return fitz
+    return importlib.import_module("fitz")
 
 
 def _csv_to_markdown_table(raw_csv: str) -> str:
@@ -403,8 +403,10 @@ class HybridDocumentParser:
         return "\n\n".join(slides_out).strip(), meta
 
     def _parse_docx_bytes(self, docx_bytes: bytes, meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        import importlib
+
         try:
-            import docx  # type: ignore[import-not-found]
+            docx: Any = importlib.import_module("docx")
         except ImportError as exc:
             if docx_bytes.startswith(b"PK\x03\x04"):
                 raise ValueError(

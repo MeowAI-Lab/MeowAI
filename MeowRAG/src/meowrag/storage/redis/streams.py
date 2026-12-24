@@ -36,8 +36,10 @@ class RedisEventStore:
         ttl_seconds: int = 86400,
     ) -> RedisEventStore:
         """Create a RedisEventStore connected to a Redis 8 server via `redis.asyncio`."""
+        import importlib
+
         try:
-            import redis.asyncio as aioredis  # type: ignore[import-not-found]
+            aioredis: Any = importlib.import_module("redis.asyncio")
         except ImportError as exc:
             raise RuntimeError(
                 "redis>=5.2.0 is required for RedisEventStore.from_url(). "

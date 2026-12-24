@@ -13,3 +13,4 @@ build/
 *.sqlite3-wal
 *.sqlite3-shm
 *.lock
+!uv.lock

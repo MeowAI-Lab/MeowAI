@@ -85,14 +85,17 @@ class PostgresKnowledgeStore:
         self._pool: Any = None
 
     async def open(self) -> None:
+        import importlib
+
         try:
-            from psycopg_pool import AsyncConnectionPool  # type: ignore[import-not-found]
+            psycopg_pool: Any = importlib.import_module("psycopg_pool")
+            async_pool_cls: Any = psycopg_pool.AsyncConnectionPool
         except ImportError as exc:
             raise RuntimeError(
                 "psycopg[binary,pool] is required for PostgresKnowledgeStore. "
                 "Install via `uv sync --extra storage`."
             ) from exc
-        self._pool = AsyncConnectionPool(
+        self._pool = async_pool_cls(
             conninfo=self._dsn,
             min_size=self._pool_min_size,
             max_size=self._pool_max_size,

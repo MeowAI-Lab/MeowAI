@@ -41,8 +41,9 @@ jobs:
         run: |
           for repo in MeowCore MeowRAG MeowWiki MeowFlow MeowHarness MeowGate MeowVoice MeowHub; do
             echo "=== pip-audit: ${repo} ==="
-            (cd "${repo}" && uv run --with pip-audit pip-audit --strict)
+            (cd "${repo}" && uv export -q --frozen --no-hashes --no-emit-project --no-emit-local --no-dev -o /tmp/meow_audit_reqs.txt && uvx pip-audit --strict --no-deps -r /tmp/meow_audit_reqs.txt)
           done
+          rm -f /tmp/meow_audit_reqs.txt
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
