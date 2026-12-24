@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import importlib
 import io
 import re
 import statistics
@@ -369,7 +370,7 @@ class HybridDocumentParser:
 
     def _parse_pptx_bytes(self, pptx_bytes: bytes, meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         try:
-            from pptx import Presentation  # type: ignore[import-not-found]
+            presentation_cls = importlib.import_module("pptx").Presentation
         except ImportError as exc:
             if pptx_bytes.startswith(b"PK\x03\x04"):
                 raise ValueError(
@@ -378,7 +379,7 @@ class HybridDocumentParser:
             meta["route"] = "pptx_fallback_utf8_text"
             return pptx_bytes.decode("utf-8").strip(), meta
 
-        prs = Presentation(io.BytesIO(pptx_bytes))
+        prs = presentation_cls(io.BytesIO(pptx_bytes))
         slides_out: list[str] = []
         for idx, slide in enumerate(prs.slides, start=1):
             parts: list[str] = []

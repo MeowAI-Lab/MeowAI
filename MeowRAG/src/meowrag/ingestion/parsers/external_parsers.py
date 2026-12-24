@@ -9,6 +9,7 @@ Keeps core MeowRAG lightweight and zero-GPU while allowing any downstream projec
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import tempfile
 from pathlib import Path
@@ -42,7 +43,7 @@ class DoclingDocumentParser:
             stripped = bool(info.get("stripped", False))
 
         try:
-            from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
+            document_converter_cls = importlib.import_module("docling.document_converter").DocumentConverter
         except ImportError as exc:
             raise ValueError(
                 "DOCLING_PARSER_UNAVAILABLE: Install optional extra via `uv sync --extra docling`."
@@ -54,7 +55,7 @@ class DoclingDocumentParser:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
                 tmp.write(payload)
                 tmp.flush()
-                converter = DocumentConverter()
+                converter = document_converter_cls()
                 result = converter.convert(tmp.name)
                 return str(result.document.export_to_markdown()).strip()
 

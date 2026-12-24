@@ -8,6 +8,7 @@ the async event loop.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import re
 import time
 from typing import Any
@@ -98,7 +99,7 @@ def validate_safe_regex(pattern: str, *, max_length: int = 256) -> None:
 def _compile_linear_regex(pattern: str) -> Any:
     validate_safe_regex(pattern)
     try:
-        import re2  # type: ignore[import-not-found]
+        re2 = importlib.import_module("re2")
 
         return re2.compile(pattern, re2.Options(case_sensitive=False))
     except ImportError:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import re
 import socket
@@ -181,7 +182,7 @@ def strip_document_metadata(raw_bytes: bytes, *, filename: str) -> tuple[bytes, 
     if lower.endswith(".pdf"):
         cleaned = raw_bytes
         try:
-            import fitz  # type: ignore[import-not-found]
+            fitz = importlib.import_module("fitz")
 
             doc = fitz.open(stream=raw_bytes, filetype="pdf")
             try:

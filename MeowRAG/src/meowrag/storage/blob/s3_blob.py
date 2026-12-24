@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import json
 import re
 import time
@@ -59,7 +60,7 @@ def _create_boto3_client(
     secret_access_key: str | None = None,
 ) -> Any:
     try:
-        import boto3  # type: ignore[import-not-found]
+        boto3 = importlib.import_module("boto3")
     except ImportError as exc:
         raise RuntimeError(
             "boto3 is required for S3/MinIO object storage adapters. "

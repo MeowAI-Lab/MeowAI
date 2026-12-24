@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import importlib
 import io
 import zipfile
 from collections.abc import Awaitable, Callable, Sequence
@@ -96,7 +97,7 @@ def extract_docx_images(
 
 
 def _extract_pdf_images_sync(pdf_bytes: bytes, *, max_images: int = 50) -> list[ExtractedImage]:
-    import fitz  # type: ignore[import-not-found]
+    fitz = importlib.import_module("fitz")
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     out: list[ExtractedImage] = []

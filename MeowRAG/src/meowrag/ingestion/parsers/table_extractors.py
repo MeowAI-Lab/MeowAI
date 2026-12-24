@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import importlib
 import io
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -163,7 +164,7 @@ class PdfPlumberTableExtractor:
         if pdf_bytes is None:
             return []
         try:
-            import pdfplumber  # type: ignore[import-not-found]
+            pdfplumber = importlib.import_module("pdfplumber")
         except ImportError as exc:
             raise ValueError(
                 "PDFPLUMBER_UNAVAILABLE: pdfplumber is required for PdfPlumberTableExtractor."

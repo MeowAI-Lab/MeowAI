@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
 import json
 from pathlib import Path
 from typing import Any
@@ -57,12 +58,12 @@ class PostgresWikiStore:
         if self._pool is not None:
             return
         try:
-            from psycopg_pool import AsyncConnectionPool  # type: ignore[import-not-found]
+            async_pool_cls = importlib.import_module("psycopg_pool").AsyncConnectionPool
         except ImportError as exc:
             raise RuntimeError(
                 "psycopg[binary,pool] is required for PostgresWikiStore. Install via `uv sync --extra storage`."
             ) from exc
-        self._pool = AsyncConnectionPool(
+        self._pool = async_pool_cls(
             conninfo=self._dsn,
             min_size=self._pool_min_size,
             max_size=self._pool_max_size,
