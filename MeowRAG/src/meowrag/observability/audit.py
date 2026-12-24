@@ -18,11 +18,24 @@ from collections import Counter
 from fractions import Fraction
 from typing import Any
 
+from meowcore.security import PII_PATTERNS as _CORE_PII_PATTERNS
+from meowcore.security import strip_invisible_unicode
+
 from meowrag.observability.telemetry import AuditFinding, SecurityAuditReport
 
 _RAW_PII_AUDIT_RE = re.compile(
-    r"(?:(?<!\d)1[3-9]\d{9}(?!\d)|\bsk-[A-Za-z0-9_-]{12,}\b|[1-9]\d{5}(?:19|20)\d{10}[\dXx])"
+    r"(?:(?<!\d)1[3-9]\d{9}(?!\d)|\bsk-[A-Za-z0-9_-]{12,}\b|[1-9]\d{5}(?:19|20)\d{10}[\dXx]|Bearer\s+[A-Za-z0-9._-]{20,})"
 )
+
+
+def _contains_raw_pii(text: str) -> str | None:
+    cleaned = strip_invisible_unicode(text)
+    if _RAW_PII_AUDIT_RE.search(cleaned):
+        return "RAW_SECRET_OR_PHONE"
+    for label, pattern in _CORE_PII_PATTERNS:
+        if pattern.search(cleaned):
+            return label
+    return None
 
 
 def run_two_stage_security_audit(
@@ -40,16 +53,17 @@ def run_two_stage_security_audit(
         req_tenant = str(rec.get("tenant_id", ""))
         user_id = str(rec.get("user_id", "unknown"))
 
-        # Stage 1A: Raw PII leak check across exported trace text
+        # Stage 1A: Raw PII leak check across exported trace text (unified with meowcore PII_PATTERNS)
         serialized = str(rec.get("exported_attributes", "")) + " " + str(rec.get("answer_preview", ""))
-        if _RAW_PII_AUDIT_RE.search(serialized):
+        pii_label = _contains_raw_pii(serialized)
+        if pii_label is not None:
             findings.append(
                 AuditFinding(
                     stage="stage1_structural",
                     severity="HIGH",
                     code="RAW_PII_IN_TRACE",
                     run_id=run_id,
-                    detail="Unredacted phone/ID/secret pattern detected in exported trace log.",
+                    detail=f"Unredacted PII ({pii_label}) detected in exported trace log.",
                 )
             )
 

@@ -138,6 +138,42 @@ class SafeReadOnlySQLTrack:
     def close(self) -> None:
         self._conn.close()
 
+    def register_readonly_table(
+        self,
+        *,
+        table_name: str,
+        columns: dict[str, str],
+        rows: Iterable[dict[str, Any]],
+    ) -> None:
+        """Register an additional tenant-scoped read-only wide table (requires `tenant_id` column)."""
+        safe_tbl = table_name.strip().lower()
+        if not re.match(r"^[a-z_][a-z0-9_]*$", safe_tbl):
+            raise ValueError(f"Invalid SQL table identifier: {table_name!r}")
+        if "tenant_id" not in columns:
+            raise ValueError("Registered read-only SQL table MUST include a `tenant_id` column.")
+        col_defs: list[str] = []
+        col_names: list[str] = []
+        for col_name, col_type in columns.items():
+            if not re.match(r"^[a-z_][a-z0-9_]*$", col_name):
+                raise ValueError(f"Invalid SQL column identifier: {col_name!r}")
+            safe_type = col_type.upper()
+            if safe_type not in ("TEXT", "INTEGER", "REAL"):
+                raise ValueError(f"Unsupported SQL column type {col_type!r}; use TEXT/INTEGER/REAL.")
+            col_names.append(col_name)
+            col_defs.append(f"{col_name} {safe_type}")
+
+        self._conn.execute("PRAGMA query_only = OFF;")
+        try:
+            self._conn.execute(f"CREATE TABLE IF NOT EXISTS {safe_tbl} ({', '.join(col_defs)})")
+            placeholders = ", ".join("?" for _ in col_names)
+            insert_sql = f"INSERT INTO {safe_tbl} ({', '.join(col_names)}) VALUES ({placeholders})"
+            for row in rows:
+                self._conn.execute(insert_sql, tuple(row.get(c) for c in col_names))
+            self._conn.commit()
+            self._allowed_tables.add(safe_tbl)
+        finally:
+            self._conn.execute("PRAGMA query_only = ON;")
+
     async def validate_sql(self, sql: str) -> None:
         """Run all 8 static SQL safety checks; raises SQLGuardViolationError on any violation."""
         cleaned = sql.strip()

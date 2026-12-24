@@ -23,7 +23,6 @@ from meowrag.domain.models import (
     RetrievedEvidence,
     RunEvent,
 )
-from meowrag.gateway.mock_provider import _tokenize_cjk_and_words
 
 
 def utf8_truncate_lines(lines: list[str], *, start_line_no: int, max_bytes: int) -> tuple[str, int | None]:
@@ -75,6 +74,7 @@ class InMemoryKnowledgeStore:
         # Keyed by (tenant_id, doc_id) to prevent any cross-tenant key collision
         self._docs: dict[tuple[str, str], Document] = {}
         self._chunks: dict[tuple[str, str], list[Chunk]] = {}
+        self._meta_kv: dict[str, str] = {}
 
     async def upsert_document(self, doc: Document, chunks: list[Chunk]) -> None:
         for ch in chunks:
@@ -136,6 +136,19 @@ class InMemoryKnowledgeStore:
         if doc is None or not ctx.can_access_roles(doc.acl_roles):
             return None
         return doc
+
+    async def get_document_chunks(self, ctx: RequestContext, doc_id: str) -> list[Chunk]:
+        """Return persisted chunks (with embeddings) for an authorized document."""
+        doc = await self.get_document(ctx, doc_id)
+        if doc is None:
+            return []
+        return list(self._chunks.get((ctx.tenant_id, doc_id), []))
+
+    async def get_meta_kv(self, key: str) -> str | None:
+        return self._meta_kv.get(key)
+
+    async def set_meta_kv(self, key: str, value: str) -> None:
+        self._meta_kv[key] = value
 
     async def list_documents(
         self,
@@ -266,8 +279,13 @@ class InMemoryKnowledgeStore:
         *,
         top_k: int = 10,
         category: str | None = None,
+        metadata_filter: Any | None = None,
     ) -> list[RetrievedEvidence]:
         """Hybrid BM25 + Dense Vector search with MANDATORY index-level Pre-Filtering."""
+        from meowrag.retrieval.query_intelligence import FilterGroup, evaluate_filter_ast
+
+        active_filter = metadata_filter if isinstance(metadata_filter, FilterGroup) else None
+
         # 1. Index-level Pre-Filtering (strictly BEFORE any scoring/ranking)
         authorized_chunks: list[Chunk] = []
         for (tenant_id, doc_id), chunk_list in self._chunks.items():
@@ -279,30 +297,37 @@ class InMemoryKnowledgeStore:
             if category is not None and doc.category != category:
                 continue
             for ch in chunk_list:
-                if ctx.can_access_roles(ch.acl_roles):
-                    authorized_chunks.append(ch)
+                if not ctx.can_access_roles(ch.acl_roles):
+                    continue
+                if active_filter is not None:
+                    merged_meta = dict(ch.metadata)
+                    merged_meta.setdefault("category", doc.category)
+                    probe_ev = RetrievedEvidence(
+                        chunk=ch.model_copy(update={"metadata": merged_meta}),
+                        score=0.0,
+                        source_engine="prefilter",
+                    )
+                    if not evaluate_filter_ast(probe_ev, active_filter):
+                        continue
+                authorized_chunks.append(ch)
 
         if not authorized_chunks:
             return []
 
-        # 2. Lexical BM25-style ranking
-        q_tokens = _tokenize_cjk_and_words(query)
-        q_set = set(q_tokens)
-        exact_codes = re.findall(r"[A-Z]{2,}(?:-[A-Z0-9]+)+", query)
+        # 2. Standalone Okapi BM25 lexical ranking (IDF + dl/avgdl normalization + exact-code boost)
+        from meowrag.retrieval.bm25 import OkapiBM25Index
 
-        lexical_scores: list[tuple[Chunk, float]] = []
-        for ch in authorized_chunks:
-            c_tokens = _tokenize_cjk_and_words(f"{ch.title} {ch.section_path} {ch.content}")
-            if not c_tokens or not q_set:
-                lex = 0.0
-            else:
-                hits = sum(1 for t in q_set if t in c_tokens)
-                lex = hits / len(q_set)
-            if exact_codes and any(code in ch.content for code in exact_codes):
-                lex += 0.5
-            if lex > 0:
-                lexical_scores.append((ch, lex))
-        lexical_scores.sort(key=lambda pair: pair[1], reverse=True)
+        bm25 = OkapiBM25Index()
+        bm25_hits = bm25.search(
+            ctx,
+            query,
+            top_k=max(top_k * 3, 20),
+            authorized_chunks=authorized_chunks,
+        )
+        lexical_scores: list[tuple[Chunk, float]] = [
+            (ev.chunk, float(ev.chunk.metadata.get("raw_lexical_score", ev.score)))
+            for ev in bm25_hits
+        ]
 
         # 3. Dense Vector ranking
         dense_scores: list[tuple[Chunk, float]] = []
@@ -317,12 +342,16 @@ class InMemoryKnowledgeStore:
         # 4. RRF Fusion (k=60) + Recency Decay BEFORE Top-K cut
         rrf_scores: dict[str, float] = defaultdict(float)
         chunk_by_id: dict[str, Chunk] = {}
-        for rank, (ch, _) in enumerate(lexical_scores[: max(top_k * 3, 20)], start=1):
+        raw_lex_map: dict[str, float] = {}
+        raw_dense_map: dict[str, float] = {}
+        for rank, (ch, lex_s) in enumerate(lexical_scores[: max(top_k * 3, 20)], start=1):
             rrf_scores[ch.chunk_id] += 1.0 / (self._rrf_k + rank)
             chunk_by_id[ch.chunk_id] = ch
-        for rank, (ch, _) in enumerate(dense_scores[: max(top_k * 3, 20)], start=1):
+            raw_lex_map[ch.chunk_id] = lex_s
+        for rank, (ch, dense_s) in enumerate(dense_scores[: max(top_k * 3, 20)], start=1):
             rrf_scores[ch.chunk_id] += 1.0 / (self._rrf_k + rank)
             chunk_by_id[ch.chunk_id] = ch
+            raw_dense_map[ch.chunk_id] = dense_s
 
         if not rrf_scores:
             return []
@@ -335,9 +364,14 @@ class InMemoryKnowledgeStore:
             age_days = max(0.0, (now - ch.updated_at).total_seconds() / 86400.0)
             recency_factor = 0.85 + 0.15 * math.exp(-math.log(2) * age_days / self._recency_half_life_days)
             normalized_score = (raw_rrf / max_rrf) * recency_factor
+            meta = dict(ch.metadata)
+            if cid in raw_dense_map:
+                meta["raw_dense_cosine"] = round(raw_dense_map[cid], 6)
+            if cid in raw_lex_map:
+                meta["raw_lexical_score"] = round(raw_lex_map[cid], 6)
             fused.append(
                 RetrievedEvidence(
-                    chunk=ch,
+                    chunk=ch.model_copy(update={"metadata": meta}),
                     score=round(normalized_score, 6),
                     source_engine="hybrid_rrf",
                 )

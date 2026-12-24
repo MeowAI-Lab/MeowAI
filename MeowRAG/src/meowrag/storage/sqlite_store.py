@@ -15,10 +15,11 @@ import math
 import re
 import sqlite3
 import threading
+from array import array
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from meowcore.schema_version import ensure_sqlite_schema_version
 from meowcore.text_search import build_cjk_search_tokens, build_fts5_match_expr
@@ -95,6 +96,11 @@ CREATE TABLE IF NOT EXISTS run_events (
     timestamp  TEXT NOT NULL,
     PRIMARY KEY (run_id, seq)
 );
+
+CREATE TABLE IF NOT EXISTS store_metadata (
+    meta_key   TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
 """
 
 
@@ -108,6 +114,8 @@ class SQLiteKnowledgeStore:
         rrf_k: int = 60,
         recency_half_life_days: float = 365.0,
         max_dense_scan: int = 500,
+        dense_scan_mode: Literal["recent_bounded", "full_authorized"] = "recent_bounded",
+        binary_embeddings: bool = True,
     ) -> None:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
@@ -115,6 +123,8 @@ class SQLiteKnowledgeStore:
         self._rrf_k = rrf_k
         self._recency_half_life_days = recency_half_life_days
         self._max_dense_scan = max(50, max_dense_scan)
+        self._dense_scan_mode = dense_scan_mode
+        self._binary_embeddings = binary_embeddings
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -176,14 +186,40 @@ class SQLiteKnowledgeStore:
         )
 
     @staticmethod
+    def _encode_embedding(vec: list[float] | None, *, binary: bool) -> bytes | str | None:
+        if vec is None:
+            return None
+        if binary:
+            arr = array("f", vec)
+            return arr.tobytes()
+        return json.dumps(vec)
+
+    @staticmethod
+    def _decode_embedding(raw: Any) -> list[float] | None:
+        if raw is None:
+            return None
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            arr = array("f")
+            arr.frombytes(bytes(raw))
+            return [float(x) for x in arr]
+        if isinstance(raw, str):
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [float(x) for x in parsed]
+        return None
+
+    @staticmethod
     def _row_to_chunk(row: sqlite3.Row) -> Chunk:
         raw_emb = row["embedding"]
         row_cols = set(row.keys())
         idx_text = str(row["index_text"]) if "index_text" in row_cols else ""
+        meta = json.loads(row["metadata"])
+        parent_id = meta.get("parent_chunk_id") if isinstance(meta, dict) else None
         return Chunk(
             tenant_id=row["tenant_id"],
             chunk_id=row["chunk_id"],
             doc_id=row["doc_id"],
+            parent_chunk_id=str(parent_id) if parent_id else None,
             title=row["title"],
             section_path=row["section_path"],
             content=row["content"],
@@ -194,9 +230,9 @@ class SQLiteKnowledgeStore:
             acl_roles=frozenset(json.loads(row["acl_roles"])),
             updated_at=datetime.fromisoformat(row["updated_at"]),
             content_hash=row["content_hash"],
-            embedding=json.loads(raw_emb) if raw_emb is not None else None,
+            embedding=SQLiteKnowledgeStore._decode_embedding(raw_emb),
             taint_level=TaintLevel(row["taint_level"]),
-            metadata=json.loads(row["metadata"]),
+            metadata=meta,
         )
 
     def _upsert_document_sync(self, doc: Document, chunks: list[Chunk]) -> None:
@@ -249,6 +285,9 @@ class SQLiteKnowledgeStore:
                     toks = build_cjk_search_tokens(
                         ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
                     )
+                    ch_meta = dict(ch.metadata)
+                    if ch.parent_chunk_id:
+                        ch_meta["parent_chunk_id"] = ch.parent_chunk_id
                     cur.execute(
                         """
                         INSERT INTO chunks (
@@ -272,9 +311,9 @@ class SQLiteKnowledgeStore:
                             json.dumps(sorted(ch.acl_roles)),
                             ch.updated_at.isoformat(),
                             ch.content_hash,
-                            json.dumps(ch.embedding) if ch.embedding is not None else None,
+                            self._encode_embedding(ch.embedding, binary=self._binary_embeddings),
                             ch.taint_level.value,
-                            json.dumps(ch.metadata, ensure_ascii=False),
+                            json.dumps(ch_meta, ensure_ascii=False),
                         ),
                     )
                     cur.execute(
@@ -311,6 +350,9 @@ class SQLiteKnowledgeStore:
                     toks = build_cjk_search_tokens(
                         ch.index_text or f"{ch.title} {ch.section_path} {ch.content}"
                     )
+                    ch_meta = dict(ch.metadata)
+                    if ch.parent_chunk_id:
+                        ch_meta["parent_chunk_id"] = ch.parent_chunk_id
                     cur.execute(
                         """
                         INSERT INTO chunks (
@@ -349,9 +391,9 @@ class SQLiteKnowledgeStore:
                             json.dumps(sorted(ch.acl_roles)),
                             ch.updated_at.isoformat(),
                             ch.content_hash,
-                            json.dumps(ch.embedding) if ch.embedding is not None else None,
+                            self._encode_embedding(ch.embedding, binary=self._binary_embeddings),
                             ch.taint_level.value,
-                            json.dumps(ch.metadata, ensure_ascii=False),
+                            json.dumps(ch_meta, ensure_ascii=False),
                         ),
                     )
                     cur.execute(
@@ -392,6 +434,44 @@ class SQLiteKnowledgeStore:
         if doc is None or not ctx.can_access_roles(doc.acl_roles):
             return None
         return doc
+
+    def _get_document_chunks_sync(self, tenant_id: str, doc_id: str) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chunks WHERE tenant_id = ? AND doc_id = ? ORDER BY start_line ASC, chunk_id ASC",
+                (tenant_id, doc_id),
+            ).fetchall()
+        return [self._row_to_chunk(r) for r in rows]
+
+    async def get_document_chunks(self, ctx: RequestContext, doc_id: str) -> list[Chunk]:
+        """Return persisted chunks (with embeddings) for incremental embedding reuse across restarts."""
+        doc = await self.get_document(ctx, doc_id)
+        if doc is None:
+            return []
+        return await asyncio.to_thread(self._get_document_chunks_sync, ctx.tenant_id, doc_id)
+
+    def _get_meta_kv_sync(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM store_metadata WHERE meta_key = ?",
+                (key,),
+            ).fetchone()
+        return str(row["meta_value"]) if row is not None else None
+
+    def _set_meta_kv_sync(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO store_metadata (meta_key, meta_value) VALUES (?, ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+                (key, value),
+            )
+            self._conn.commit()
+
+    async def get_meta_kv(self, key: str) -> str | None:
+        return await asyncio.to_thread(self._get_meta_kv_sync, key)
+
+    async def set_meta_kv(self, key: str, value: str) -> None:
+        await asyncio.to_thread(self._set_meta_kv_sync, key, value)
 
     def _delete_document_sync(self, tenant_id: str, doc_id: str) -> bool:
         with self._lock:
@@ -560,6 +640,8 @@ class SQLiteKnowledgeStore:
     @staticmethod
     def _sql_acl_clause(col: str, roles: list[str]) -> tuple[str, list[Any]]:
         """Build SQLite JSON ACL pre-filter predicate evaluated strictly BEFORE SQL LIMIT."""
+        if "admin" in roles:
+            return "1 = 1", []
         if roles:
             placeholders = ", ".join("?" for _ in roles)
             clause = (
@@ -580,7 +662,10 @@ class SQLiteKnowledgeStore:
         query_embedding: list[float] | None,
         top_k: int,
         category: str | None,
+        metadata_filter: Any | None = None,
     ) -> list[RetrievedEvidence]:
+        from meowrag.retrieval.query_intelligence import FilterGroup, compile_filter_ast_sql
+
         fts_expr = build_fts5_match_expr(query)
         fts_limit = max(top_k * 8, 64)
         lexical: list[tuple[Chunk, float]] = []
@@ -589,8 +674,13 @@ class SQLiteKnowledgeStore:
         c_acl_sql, c_acl_params = self._sql_acl_clause("c.acl_roles", caller_roles)
         d_acl_sql, d_acl_params = self._sql_acl_clause("d.acl_roles", caller_roles)
 
+        filter_sql = ""
+        filter_params: list[Any] = []
+        if isinstance(metadata_filter, FilterGroup):
+            filter_sql, filter_params = compile_filter_ast_sql(metadata_filter, dialect="sqlite")
+
         with self._lock:
-            # 1. SQL-level FTS5 BM25 + ACL Pre-Filtered Candidate Retrieval BEFORE LIMIT (zero recall starvation!)
+            # 1. SQL-level FTS5 BM25 + ACL + Metadata Pre-Filtered Candidate Retrieval BEFORE LIMIT
             if fts_expr:
                 fts_sql = (
                     "SELECT c.*, d.acl_roles AS doc_acl_roles, bm25(chunks_fts) AS bm25_rank "
@@ -603,6 +693,9 @@ class SQLiteKnowledgeStore:
                 if category is not None:
                     fts_sql += " AND d.category = ?"
                     fts_params.append(category)
+                if filter_sql:
+                    fts_sql += f" AND ({filter_sql})"
+                    fts_params.extend(filter_params)
                 fts_sql += " ORDER BY bm25_rank ASC LIMIT ?"
                 fts_params.append(fts_limit)
                 fts_rows = self._conn.execute(fts_sql, tuple(fts_params)).fetchall()
@@ -619,7 +712,7 @@ class SQLiteKnowledgeStore:
                         lex_score += 0.5
                     lexical.append((ch, lex_score))
 
-            # 2. Bounded Dense Vector Candidate Fetch with SQL ACL Pre-Filtering BEFORE LIMIT
+            # 2. Dense Vector Candidate Fetch with SQL ACL + Metadata Pre-Filtering BEFORE LIMIT
             dense_candidates: list[Chunk] = list(seen_chunks.values())
             if query_embedding is not None:
                 dense_sql = (
@@ -631,8 +724,12 @@ class SQLiteKnowledgeStore:
                 if category is not None:
                     dense_sql += " AND d.category = ?"
                     dense_params.append(category)
-                dense_sql += " ORDER BY c.updated_at DESC LIMIT ?"
-                dense_params.append(self._max_dense_scan)
+                if filter_sql:
+                    dense_sql += f" AND ({filter_sql})"
+                    dense_params.extend(filter_params)
+                if self._dense_scan_mode == "recent_bounded":
+                    dense_sql += " ORDER BY c.updated_at DESC LIMIT ?"
+                    dense_params.append(self._max_dense_scan)
                 for r in self._conn.execute(dense_sql, tuple(dense_params)).fetchall():
                     cid = str(r["chunk_id"])
                     if cid in seen_chunks:
@@ -656,12 +753,16 @@ class SQLiteKnowledgeStore:
 
         rrf: dict[str, float] = defaultdict(float)
         by_id: dict[str, Chunk] = {}
-        for rank, (ch, _) in enumerate(lexical[: max(top_k * 3, 20)], start=1):
+        raw_lex_map: dict[str, float] = {}
+        raw_dense_map: dict[str, float] = {}
+        for rank, (ch, lex_s) in enumerate(lexical[: max(top_k * 3, 20)], start=1):
             rrf[ch.chunk_id] += 1.0 / (self._rrf_k + rank)
             by_id[ch.chunk_id] = ch
-        for rank, (ch, _) in enumerate(dense[: max(top_k * 3, 20)], start=1):
+            raw_lex_map[ch.chunk_id] = lex_s
+        for rank, (ch, dense_s) in enumerate(dense[: max(top_k * 3, 20)], start=1):
             rrf[ch.chunk_id] += 1.0 / (self._rrf_k + rank)
             by_id[ch.chunk_id] = ch
+            raw_dense_map[ch.chunk_id] = dense_s
 
         if not rrf:
             return []
@@ -673,9 +774,14 @@ class SQLiteKnowledgeStore:
             ch = by_id[cid]
             age_days = max(0.0, (now - ch.updated_at).total_seconds() / 86400.0)
             recency = 0.85 + 0.15 * math.exp(-math.log(2) * age_days / self._recency_half_life_days)
+            meta = dict(ch.metadata)
+            if cid in raw_dense_map:
+                meta["raw_dense_cosine"] = round(raw_dense_map[cid], 6)
+            if cid in raw_lex_map:
+                meta["raw_lexical_score"] = round(raw_lex_map[cid], 6)
             out.append(
                 RetrievedEvidence(
-                    chunk=ch,
+                    chunk=ch.model_copy(update={"metadata": meta}),
                     score=round((raw / max_rrf) * recency, 6),
                     source_engine="sqlite_fts5_hybrid_rrf",
                 )
@@ -691,9 +797,16 @@ class SQLiteKnowledgeStore:
         *,
         top_k: int = 10,
         category: str | None = None,
+        metadata_filter: Any | None = None,
     ) -> list[RetrievedEvidence]:
         return await asyncio.to_thread(
-            self._search_hybrid_sync, ctx, query, query_embedding, top_k, category
+            self._search_hybrid_sync,
+            ctx,
+            query,
+            query_embedding,
+            top_k,
+            category,
+            metadata_filter,
         )
 
     def _append_sync(self, run_id: str, event_type: str, payload: dict[str, Any]) -> RunEvent:

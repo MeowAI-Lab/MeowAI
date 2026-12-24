@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Literal
 
@@ -26,21 +27,28 @@ from meowrag.domain.models import (
 _INLINE_CITATION_RE = re.compile(
     r"\[([A-Za-z0-9_.:/-]+)#([A-Za-z0-9_.:/-]+)\s*:\s*[\"“]([^\"”\n]{2,500})[\"”]\]"
 )
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 
 
-def _extract_citations_from_text(content: str) -> list[Citation]:
-    """Extract structured citations from JSON `citations` block or inline `[doc_id#chunk_id: "quote"]` tags."""
+def _extract_answer_and_citations(content: str) -> tuple[str, list[Citation]]:
+    """Extract clean answer text and structured citations from JSON or inline citation tags."""
     if not content:
-        return []
+        return "", []
     citations: list[Citation] = []
-    # 1. Try JSON block if the model returned structured JSON with `citations`
     stripped = content.strip()
-    if stripped.startswith("{") and '"citations"' in stripped:
+    fence_m = _JSON_FENCE_RE.match(stripped)
+    candidate_json = fence_m.group(1).strip() if fence_m else stripped
+    if candidate_json.startswith("{") and '"citations"' in candidate_json:
         try:
-            obj = json.loads(stripped)
+            obj = json.loads(candidate_json)
             if isinstance(obj, dict) and isinstance(obj.get("citations"), list):
                 for item in obj["citations"]:
-                    if isinstance(item, dict) and item.get("doc_id") and item.get("chunk_id") and item.get("verbatim_quote"):
+                    if (
+                        isinstance(item, dict)
+                        and item.get("doc_id")
+                        and item.get("chunk_id")
+                        and item.get("verbatim_quote")
+                    ):
                         citations.append(
                             Citation(
                                 doc_id=str(item["doc_id"]),
@@ -48,11 +56,11 @@ def _extract_citations_from_text(content: str) -> list[Citation]:
                                 verbatim_quote=str(item["verbatim_quote"]),
                             )
                         )
-                if citations:
-                    return citations
+                unpacked_answer = str(obj["answer"]) if isinstance(obj.get("answer"), str) else content
+                if citations or isinstance(obj.get("answer"), str):
+                    return unpacked_answer, citations
         except (ValueError, TypeError):
             pass
-    # 2. Inline citation tag extraction
     for m in _INLINE_CITATION_RE.finditer(content):
         citations.append(
             Citation(
@@ -61,6 +69,12 @@ def _extract_citations_from_text(content: str) -> list[Citation]:
                 verbatim_quote=m.group(3),
             )
         )
+    return content, citations
+
+
+def _extract_citations_from_text(content: str) -> list[Citation]:
+    """Backward-compatible wrapper returning extracted citations from text."""
+    _, citations = _extract_answer_and_citations(content)
     return citations
 
 
@@ -146,9 +160,13 @@ class OpenAICompatibleRAGModel:
             if allowed is None or tc.name in allowed
         ]
         status = _map_finish_reason_to_status(res.finish_reason, res.refusal)
-        citations = _extract_citations_from_text(res.content) if not calls else []
+        citations: list[Citation]
+        if calls:
+            clean_content, citations = res.content, []
+        else:
+            clean_content, citations = _extract_answer_and_citations(res.content)
         return LLMResponse(
-            content=res.content,
+            content=clean_content,
             tool_calls=calls,
             stop_reason="tool_use" if calls else (res.finish_reason or "end_turn"),
             status=status,
@@ -167,19 +185,55 @@ class OpenAICompatibleRAGModel:
 
 
 class OpenAICompatibleRAGEmbedding:
-    """Implements `EmbeddingProvider` using MeowCore's OpenAI-compatible `/embeddings` adapter."""
+    """Implements `EmbeddingProvider` using MeowCore's OpenAI-compatible `/embeddings` adapter.
+
+    Supports 3 asymmetric retrieval protocols:
+    - `prefix`: prepends `query_instruction` / `document_instruction` (BGE/E5/Qwen-Embedding)
+    - `gemini_task_type`: sends `task_type: RETRIEVAL_QUERY | RETRIEVAL_DOCUMENT` in JSON body
+    - `input_type`: sends `input_type: search_query | search_document` in JSON body (Cohere/Voyage/Jina)
+    Plus automatic batching and per-item character truncation.
+    """
 
     def __init__(
         self,
         config: OpenAICompatibleConfig | None = None,
         *,
         dimension: int = 1536,
+        query_instruction: str = "",
+        document_instruction: str = "",
+        task_type_mode: Literal["prefix", "gemini_task_type", "input_type"] = "prefix",
+        batch_size: int = 64,
+        max_input_chars: int = 8192,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = config or OpenAICompatibleConfig.from_env()
         self.model_id = self._cfg.embedding_model
         self.dimension = dimension
+        self._query_instruction = query_instruction
+        self._document_instruction = document_instruction
+        self._task_type_mode = task_type_mode
+        self._batch_size = max(1, int(batch_size))
+        self._max_input_chars = max(64, int(max_input_chars))
         self._adapter = OpenAICompatibleEmbeddingAdapter(self._cfg, transport=transport)
+
+    async def _embed_batch_with_extra(
+        self,
+        batch: list[str],
+        extra_fields: dict[str, Any],
+    ) -> list[list[float]]:
+        if not extra_fields:
+            return await self._adapter.embed(batch, model=self.model_id)
+        payload: dict[str, Any] = {
+            "model": self.model_id,
+            "input": batch,
+            **extra_fields,
+        }
+        client = self._adapter._get_client()
+        resp = await client.post("/embeddings", json=payload)
+        if not (200 <= resp.status_code < 300):
+            raise RuntimeError(f"Embedding HTTP {resp.status_code}: {resp.text[:300]}")
+        items = sorted(resp.json().get("data") or [], key=lambda x: int(x.get("index", 0)))
+        return [[float(v) for v in item["embedding"]] for item in items]
 
     async def embed(
         self,
@@ -187,32 +241,81 @@ class OpenAICompatibleRAGEmbedding:
         *,
         role: Literal["document", "query"],
     ) -> list[list[float]]:
-        del role
-        vecs = await self._adapter.embed(texts, model=self.model_id)
-        for v in vecs:
-            if len(v) != self.dimension:
-                raise ValueError(
-                    f"EMBEDDING_DIMENSION_MISMATCH: expected {self.dimension}, got {len(v)} "
-                    f"from model {self.model_id!r}."
-                )
-        return vecs
+        if not texts:
+            return []
+        extra_fields: dict[str, Any] = {}
+        if self._task_type_mode == "gemini_task_type":
+            extra_fields["task_type"] = "RETRIEVAL_QUERY" if role == "query" else "RETRIEVAL_DOCUMENT"
+            prepared = [t[: self._max_input_chars] for t in texts]
+        elif self._task_type_mode == "input_type":
+            extra_fields["input_type"] = "search_query" if role == "query" else "search_document"
+            prepared = [t[: self._max_input_chars] for t in texts]
+        else:
+            prefix = self._query_instruction if role == "query" else self._document_instruction
+            prepared = [
+                (f"{prefix}{t}" if prefix else t)[: self._max_input_chars]
+                for t in texts
+            ]
+        all_vecs: list[list[float]] = []
+        for start in range(0, len(prepared), self._batch_size):
+            batch = prepared[start : start + self._batch_size]
+            vecs = await self._embed_batch_with_extra(batch, extra_fields)
+            for v in vecs:
+                if len(v) != self.dimension:
+                    raise ValueError(
+                        f"EMBEDDING_DIMENSION_MISMATCH: expected {self.dimension}, got {len(v)} "
+                        f"from model {self.model_id!r}."
+                    )
+            all_vecs.extend(vecs)
+        return all_vecs
 
     async def aclose(self) -> None:
         await self._adapter.aclose()
 
 
 class HttpRAGReranker:
-    """Implements `RerankerProvider` using MeowCore's `/rerank` HTTP adapter."""
+    """Implements `RerankerProvider` using MeowCore's `/rerank` HTTP adapter.
+
+    Stage 5A.2 upgrades:
+    - Feeds full chunk body (`title + section_path + content`, truncated safely) by default
+      so Cross-Encoders never lose answer semantics on FAQ/Q2P chunks whose `index_text`
+      contains only a short question or summary.
+    - Guards against non-finite scores and optionally normalizes unbounded raw logits
+      (e.g., BGE/BCE logits outside `[0, 1]`) via Sigmoid into `(0, 1)`.
+    """
 
     def __init__(
         self,
         config: OpenAICompatibleConfig | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        use_index_text: bool = False,
+        max_doc_chars: int = 2048,
+        normalize_logits: bool = True,
     ) -> None:
         self._cfg = config or OpenAICompatibleConfig.from_env()
         self.model_id = self._cfg.rerank_model
         self._adapter = HttpRerankAdapter(self._cfg, transport=transport)
+        self._use_index_text = use_index_text
+        self._max_doc_chars = max(128, int(max_doc_chars))
+        self._normalize_logits = normalize_logits
+
+    def _format_doc_for_rerank(self, ev: RetrievedEvidence) -> str:
+        ch = ev.chunk
+        if self._use_index_text and ch.index_text:
+            return ch.index_text[: self._max_doc_chars]
+        header_parts = [p for p in (ch.title.strip(), ch.section_path.strip()) if p]
+        header = " | ".join(dict.fromkeys(header_parts))
+        body = f"{header}\n{ch.content}" if header else ch.content
+        return body[: self._max_doc_chars]
+
+    @staticmethod
+    def _sigmoid(x: float) -> float:
+        if x >= 0.0:
+            z = math.exp(-min(x, 60.0))
+            return 1.0 / (1.0 + z)
+        z = math.exp(max(x, -60.0))
+        return z / (1.0 + z)
 
     async def rerank(
         self,
@@ -223,12 +326,21 @@ class HttpRAGReranker:
     ) -> list[RetrievedEvidence]:
         if not items:
             return []
-        docs = [it.chunk.index_text or it.chunk.content for it in items]
+        docs = [self._format_doc_for_rerank(it) for it in items]
         ranked = await self._adapter.rerank(query, docs, top_n=top_k, model=self.model_id)
+        finite_scores = [float(s) for _, s in ranked if math.isfinite(float(s))]
+        needs_sigmoid = self._normalize_logits and any(s < 0.0 or s > 1.0 for s in finite_scores)
+
         out: list[RetrievedEvidence] = []
-        for idx, score in ranked[:top_k]:
+        for idx, raw_score in ranked[:top_k]:
             if 0 <= idx < len(items):
-                out.append(items[idx].model_copy(update={"score": score}))
+                val = float(raw_score)
+                if not math.isfinite(val):
+                    val = 0.0
+                elif needs_sigmoid:
+                    val = self._sigmoid(val)
+                val = round(max(0.0, min(1.0, val)), 6)
+                out.append(items[idx].model_copy(update={"score": val}))
         return out
 
     async def aclose(self) -> None:

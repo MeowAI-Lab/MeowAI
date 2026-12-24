@@ -83,3 +83,52 @@
   - 将内嵌 LLM Wiki 完整拆分迁移至同级独立模板 **[MeowWiki](../MeowWiki)**（端口 `:8020`），并彻底移除 `src/meowrag/wiki/`、`wiki_router.py`、`wiki_server.py`、`wiki_eval.py` 与旧内嵌测试。
   - 新增解耦外部适配器 `src/meowrag/integrations/wiki_client.py`（`RemoteWikiHotBrainClient`），实现 `GraphOrTreeRetrieverProtocol`、保留 WeKnora `pre_boost_score` 拒答底线并在 `SixStepRerankPipeline` 强检、外部 Wiki 不可达时自动降级跳过不拖垮主 RAG。
   - **瘦身后终验**：`uv run pytest -v` **45/45 全绿**，`uv run ruff check src tests` **0 错误**，`uv run mypy src`（strict）**68 个源码文件 0 错误**。
+- **Phase A 解析与安全摄取加固（2026-12-23）**：
+  - 修复 `HybridDocumentParser` DOCX 表格脱离章节（按 `<w:body>` 顺序交错解析并探测无样式标题锚点）、PDF 表格区域 bbox 去重与阅读顺序交错、以及 `fitz`/`python-docx` 解析 `asyncio.to_thread` 非阻塞化。
+  - 升级 `chunk_markdown_document` 提取 `<!-- page:N -->` 回填 `Chunk.page_no` 并剥离注释，支持超长表复制表外计量单位与表头、HTML `<table>` 保护与编号步骤防腰斩。
+  - 新增二进制/ZIP 上传端点 `POST /v1/documents/upload`（流式 413 限流 + `safe_extract_zip_bytes` + ACL 防越权），`IngestionWorker` 自动清除隐藏控制符并在命中间接注入时自动降级 `TaintLevel.UNTRUSTED`，无 `fitz` 时 PDF 元数据剥离改用等长空格保留 `xref` 偏移。
+- **Phase B 版面还原、清洗、复杂表与流式持久化（2026-12-23）**：
+  - 新增独立清洗器 `ingestion/cleaner.py`（标准库结构化 HTML→Markdown 并保留合并单元格 HTML `<table>`、跨页页眉/页脚/页码/水印与目录/版权页过滤、`.tex` 源码直解）及复杂表格插件 `ingestion/parsers/table_extractors.py`（`PyMuPDFTableExtractor`、`PdfPlumberTableExtractor` 自动 lattice/stream、`format_merged_cells_html`）。
+  - 升级 `HybridDocumentParser` 支持双指标页级探针（字符数 + 大图面积占比）、双栏 `Δx` 重排、字号聚类 H1/H2/H3、`.pptx` 源格式优先钩子与 `StreamingDocumentParserProtocol.iter_parse_pages()` 逐页流式防 OOM。
+  - `IngestionWorker` 从存储预热旧 Chunk 向量实现重启后增量复用；`ServiceContainer.startup()` 接入 8 探针 `VectorSpaceProvenanceGate` 持久化基线自检。
+- **Phase C 表格/FAQ 分库、标量过滤、Track 0 SQL 闭环与标准联邦检索（2026-12-23）**：
+  - 新增 `ingestion/tabular_ingestor.py`：FAQ 模式按行切分且仅向量化问题列（防长答案稀释相似度，同步预热 `System1Router` 公开 FAQ 缓存）；目录模式自动提取数值/字符串标量列至 `Chunk.metadata["attrs"]`。
+  - 升级 `retrieval/query_intelligence.py` 过滤 AST 支持受控 `attr.<key>` 数值/标量预过滤与 PG/SQLite 参数化 SQL 编译；在 `AgenticRAGHarness` 中静态接入只读 `kb_sql_query` 工具（受 8 项 SQL 守卫与逐字引用校验保护）。
+  - 新增标准 External Knowledge API 客户端 `integrations/external_kb.py`（`POST /retrieval`，SSRF + 独立 Key + 熔断降级 + `pre_boost_score`）并升级 `OptionalPluginRegistry.federated_retrievers` 支持多源并发联邦召回。
+- **Phase D 多模态图片入库双路线与冷热分层图片库（2026-12-23）**：
+  - 扩展 `ImageAssetRef`、`Citation.image_assets`、`MediaAssetStore` 与 `MultimodalEmbeddingProvider` Protocol，并落地防路径穿越的 `InMemoryMediaAssetStore` / `LocalFileMediaAssetStore`。
+  - 新增 `ingestion/image_ingestor.py`：支持 DOCX/PDF 抽图 → 可选预处理钩子（纠偏/去红章）→ EXIF 剥离 → 路线 ①（存媒体库 + VLM 文本化向量入库 + 结构化 `image_url` 引用，严守 `VerbatimCitationGate` 防外泄红线）与路线 ②（跨模态以图搜图），以及实现 `GraphOrTreeRetrieverProtocol` 的冷热分层 `TieredImageLibrary`。
+- **Stage 2 切块策略与索引增强全量落地（Phase 2A–2D，2026-12-24）**：
+  - Phase 2A：统一 `seeding.py`/`memory_store.py`/`postgres/store.py` 三端 `index_text`；修复 PG `plainto_tsquery` 全 AND 召回坑为安全 OR `to_tsquery` 并新增 `ensure_hnsw_index`；标量 `metadata_filter` 下推三套存储 `search_hybrid` 索引层预过滤；`OpenAICompatibleRAGEmbedding` 启用非对称 `role` 前缀/分批/截断；双语 8 探针 + `query` 角色血统门禁；`chunking.py` 补齐 Python AST 函数/类边界切分、LaTeX 原子保护（强设 `overlap=0`）、块间 prose 重叠、中文逗号次级拆分与跨页续段选项。
+  - Phase 2B：新增 `ingestion/hierarchical_chunker.py`（Parent-Child 父子块、Sentence-Window 句子窗口与 `expand_retrieved_context` 自动去重折叠展开），接入 `IngestionWorker` 与 `AgenticRAGHarness`。
+  - Phase 2C：新增 `ingestion/enricher.py`（带 `prompt_cache_key` 复用的 `ContextualRetrievalEnricher`、`SummaryIndexingEnricher`、`Q2PMultiVectorEnricher` 1:N Multi-Vector 与 `CompositeChunkEnricher`）；`IngestionWorker` 自动联动图/树辅助索引器；`PageIndexTreeRetriever`/`LightweightGraphRAGRetriever` 新增 `rebuild_from_store` 重启重建与安全跨角色社区分桶。
+  - Phase 2D：新增 `ingestion/semantic_chunker.py`（`SemanticChunker` 句向量谷值切分与 `CoherenceSegmentMerger` 可插拔 NSP 跨段合并）及 `SQLiteKnowledgeStore` `full_authorized` 全授权稠密扫描模式。
+- **Stage 3 Embedding、存储选型与增量同步全量落地（Phase 3A–3D，2026-12-24）**：
+  - Phase 3A：将 `validate_embedding_provider` 归口至 `embedding_guard.py` 并在 `ServiceContainer.startup()` 无条件强制执行；新增生成/推理模型误配拦截与 8 探针各向异性坍缩检测；补齐 PG16 `store_metadata`/`get_document_chunks`/RLS `admin`/HNSW 查询参数；移除 REST 重复辅助索引并补全 `DELETE` 全量联邦索引与独立向量库清理；三端保留未归一化原始匹配分。
+  - Phase 3B：新增 `RedisStreamIngestionQueue`（`XREADGROUP`/`XAUTOCLAIM`/DLQ Stream）；Worker 支持 DLQ 原始字节落盘保护（`raw_blob_uri`）、告警钩子与 `replay_dlq_job`；REST 新增 `async_mode` 与 `/v1/admin/ingestion/dlq` 查看/重放端点；修复 `local_blob.py` 并发临时文件名冲突并支持生产容器持久化目录。
+  - Phase 3C：`OpenAICompatibleRAGEmbedding` 支持 `prefix`/`gemini_task_type`/`input_type` 3 种非对称协议；SQLite 升级为向下兼容的紧凑 `float32` BLOB 向量存储；新增 `storage/blob/s3_blob.py`（S3/MinIO 适配器）与 `System1Router` Redis 8 分布式热 FAQ 镜像/失效钩子。
+  - Phase 3D：新增 `ingestion/reindex.py` 与 `meowrag reindex` 蓝绿全量重刷 CLI，以及 `evals/metrics.py` 中 SimANS 过渡环困难负例三元组挖掘出口。
+- **Stage 4 在线查询理解、路由与安全前置过滤全量落地（Phase 4A–4D，2026-12-24）**：
+  - Phase 4A：统一 `RequestContext.can_access_roles` 与 `SQLiteKnowledgeStore._sql_acl_clause` 的同租户 `admin` 语义；过滤 AST `contains` 补齐 SQL LIKE 通配符转义（`ESCAPE '\'`）与 `updated_at` ISO-8601 预校验；GraphRAG / PageIndex / ExternalKnowledgeAPIClient 与 `loop.py` 补齐 `category`/`metadata_filter`/`X-Meow-Acl-Roles` 前置下推；打通 `QueryPlanner` 原始问句锚定（`build_retrieval_queries`）与 `asyncio.gather` 并行 RAG-Fusion；打通 `System1Router` 6 路路由到 `ServiceContainer` 与 `AgenticRAGHarness`。
+  - Phase 4B：新增独立模块 `retrieval/query_transform.py`（`QueryRewriter` 多轮指代消解与口语纠偏、`QueryExpander` 领域同义词典扩展、`SelfQueryExtractor` 自然语言→参数化 `FilterGroup` 且严格 `AND` 单调收紧、`HyDEGenerator` 概念问答假设文档生成与精确编号/微调模型防误触发门禁），全面集成至 `QueryPlanner` 与 `RetrievalLedger`。
+  - Phase 4C：加固 `System1Router` 语义缓存全部红线（`is_faq_cache_eligible` 拦截否定词/写意图/订单流水号/实时库存/个性化/过滤请求、本地条目短 TTL、可选向量余弦 `≥ 0.93` 与 Redis 8 `route_async` 双向回源读取），并在 `execute_query()` 入口短路前强制执行直接提示注入校验。
+  - Phase 4D：MCP `kb_search`/`kb_ask` 对齐 `metadata_filter` 与并行多子查询；`SessionStore.get_authorized_history()` 挂接 `scrub_revoked_evidence` 实现跨轮次权限撤销自动擦除，REST `/v1/query` 与 `/v1/query/stream` 自动透传 `session_id`；`config.py` 新增 Stage 4 配置项。
+- **Stage 5 多路混合召回、精排与后检索提纯全量落地（Phase 5A–5D，2026-12-24）**：
+  - Phase 5A：修复 `SixStepRerankPipeline` 降级回退 RRF 时批内归一化导致 `score_floor` 失效的隐患（检查 `raw_dense_cosine`/`raw_lexical_score` 真实信号），支持可配置送排池上限与 `max_chunks_per_doc`；修复 `HttpRAGReranker` 喂完整正文（防 FAQ/Q2P 丢失答案语义）+ 非法分保护与 Sigmoid logit 归一化；`apply_recency_decay` 补齐 naive datetime UTC 安全归一化与 `recency_exempt` 经典文档豁免；增强 `MockRerankerProvider` 精确符号与否定极性冲突感知。
+  - Phase 5B：新增独立模块 `retrieval/post_retrieval.py`，完整闭环 6 步后检索提纯严格协作顺序：① 前置内容去重/压池 `deduplicate_candidates` → ② Cross-Encoder 精排 → ③ 截断前时效衰减 → ④ 向量融合 MMR（`mmr_select_hybrid`）或长文档 RSE 连续段动态缝合（`extract_relevant_segments`）→ ⑤ 按需引用保真抽取式压缩（`compress_evidence_context`，100% 兼容 `VerbatimCitationGate` 且保留 `kb_fetch` 全文展开）→ ⑥ `LongContextReorder`。
+  - Phase 5C：新增独立模块 `retrieval/advanced_scoring.py`，提供零重依赖的 `SparseVectorProvider`/`LearnedSparseRetriever`（SPLADE / BGE-M3 稀疏词权通道，含严格前置过滤）与 `TokenVectorProvider`/`colbert_maxsim_score`/`ColBERTLateInteractionReranker`（ColBERT Token 级 MaxSim 晚交互精排器）。
+  - Phase 5D：新增 Stage 5 `RAGSettings` 配置项并贯通 `ServiceContainer`、`AgenticRAGHarness` 与 `ChunkHandleRegistry`。
+- **2026-12-24（Stage 6 上下文编排、接地生成与防幻觉/防注入护栏 Phase 6A–6D）**：
+  - Phase 6A：`UnicodeAndInjectionProcessor` 按 `tool_call_id` 缓存稳定 128-bit Nonce 幂等围栏（消除多轮 Prompt Cache 击穿）+ 全量外源数据边界声明 + 闭合标签逃逸与注入正则加固；`VerbatimCitationGate` 修复 PII 占位符引用误杀、新增陌生外链与危险 URI 拦截、防极短停用词投机引用与 `page_no`/`line_range`/`image_assets` 自动回填；`OpenAICompatibleRAGModel` 支持 JSON `answer` 解包与行内编号引用解析。
+  - Phase 6B：新增前置零 LLM 拒答门（`enable_pre_llm_refusal_gate`，精排低于 `score_floor` 零调用直接短路拒答）；新增独立轻量 NLI 忠实度门禁 [nli_gate.py](src/meowrag/retrieval/nli_gate.py)（数字/代码篡改检测、否定极性翻转拦截 + 可插拔 `NLIEntailmentProvider`）。
+  - Phase 6C：新增独立多模式长证据响应合成器 [synthesizer.py](src/meowrag/harness/synthesizer.py)（`stuff` / `refine` / `compact` / `tree_summarize` / `auto`），全流程守恒 Prompt Cache、硬预算与逐字+NLI 双门禁。
+  - Phase 6D：补齐 `compaction.py` Step 3 `micro_compact_tool_history` 与中英混排精确 Token 估算（含 `thinking_blocks`），贯通多轮历史注入、控制面 Tier-3 开关（`forced_fallback_model` / `force_human_escalation`）与 Stage 6 `RAGSettings`。
+- **2026-12-24（Stage 7 量化评测、故障排障与持续运维飞轮 Phase 7A–7D）**：
+  - Phase 7A：扩展 [metrics.py](src/meowrag/evals/metrics.py) 支持分级 `ndcg_at_k`、Judge 防闭合标签逃逸、生成侧 **RAG Triad**（`faithfulness_score`/`answer_relevance_score`/`context_precision_score`）、**RGB 四维鲁棒性** 与 **ARES 95% 统计置信区间**；统一 [audit.py](src/meowrag/observability/audit.py) PII 扫描规则并补全 [telemetry.py](src/meowrag/observability/telemetry.py) `kb_sql_query` 白名单、`p95/p99` 及 `summary()`。
+  - Phase 7B：增强 `RetrievalLedger`（`recall slice` 原始分、丢弃统计、Prompt 摘要）；新增独立诊断模块 [diagnostics.py](src/meowrag/evals/diagnostics.py)（低召回三步排障漏斗 + 12 类标准故障矩阵 `P01–P12`）并升级 [macro_evals.py](evals/macro_evals.py)。
+  - Phase 7C：新增运营自进化飞轮 [flywheel.py](src/meowrag/observability/flywheel.py)（持久化 `FeedbackStore`、自动知识盲区聚类 `cluster_knowledge_blind_spots`、黄金集导出），将 `telemetry` 与 `flywheel` 接入 `ServiceContainer.execute_query()`，新增 5 个薄运维/反馈 REST 端点。
+  - Phase 7D：新增统一黄金集跑分器 [runner.py](src/meowrag/evals/runner.py)（兼容 RAGAS JSONL 导出与 Keep/Revert 棘轮）与 `meowrag eval` CLI 子命令。
+- **2026-12-24（Stage 8 独立 MeowOntology + Okapi BM25 + 高阶 Agentic 范式 Phase 8A–8E）**：
+  - 独立平级项目：`MeowOntology`（`:8050`，四元组对象/有向关系/因果规则/L1-L2 动作绑定 + SQLite WAL + FastAPI），`MeowRAG` 经 [ontology_client.py](src/meowrag/integrations/ontology_client.py) 零耦合接入。
+  - Phase 8A–8B：新增独立 Okapi BM25 模块 [bm25.py](src/meowrag/retrieval/bm25.py)；升级 [graph_rag.py](src/meowrag/storage/adapters/graph_rag.py) 路径剪枝防爆炸并在 `loop.py` 暴露 `kb_graph_global`；新增 [text2sql_rag.py](src/meowrag/retrieval/text2sql_rag.py)（ER/公式库 RAG + `ChainOfTableExecutor`）并扩展 `SafeReadOnlySQLTrack` 多宽表注册。
+  - Phase 8C & 8E：新增 [agentic_paradigms.py](src/meowrag/harness/agentic_paradigms.py)（CRAG 状态机、Self-RAG 四维自省、双触发 FLARE、TC-RAG 栈式异常出栈清脏上下文并接入 `loop.py`）与 [training_export.py](src/meowrag/evals/training_export.py)（RAFT / Search-R1 离线样本构造器）。

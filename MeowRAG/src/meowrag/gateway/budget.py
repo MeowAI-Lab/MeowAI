@@ -72,12 +72,26 @@ class BudgetReservation:
     model_id: str
 
 
+def _estimate_cjk_aware_tokens(text: str) -> int:
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, int(cjk * 1.5 + other * 0.35))
+
+
 def estimate_request_input_tokens(request: LLMRequest) -> int:
-    """Conservative offline token estimator (CJK chars ~1.5 tokens, ASCII ~0.35 tokens)."""
-    total_chars = sum(len(m.content) for m in request.messages)
-    total_chars += sum(len(t.description) + len(str(t.input_schema)) for t in request.tools)
-    # Conservative multiplier so pre-reservation safely covers CJK + JSON overhead.
-    return max(16, int(total_chars * 1.2) + 64)
+    """Conservative offline CJK-aware token estimator including tool calls & thinking blocks."""
+    total = 64
+    for m in request.messages:
+        total += _estimate_cjk_aware_tokens(m.content) + 4
+        for tc in m.tool_calls:
+            total += _estimate_cjk_aware_tokens(tc.name) + _estimate_cjk_aware_tokens(str(tc.arguments))
+        for tb in m.thinking_blocks:
+            total += _estimate_cjk_aware_tokens(str(tb))
+    for t in request.tools:
+        total += _estimate_cjk_aware_tokens(t.description) + _estimate_cjk_aware_tokens(str(t.input_schema))
+    return max(16, total)
 
 
 class RunBudgetController:

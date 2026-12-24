@@ -7,6 +7,7 @@ by shared suites under tests/conformance/.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from meowrag.domain.context import RequestContext
@@ -17,6 +18,7 @@ from meowrag.domain.models import (
     LLMRequest,
     LLMResponse,
     OutlineItem,
+    ParsedPage,
     RetrievedEvidence,
     RunEvent,
 )
@@ -123,6 +125,7 @@ class VectorIndex(Protocol):
         *,
         top_k: int = 10,
         category: str | None = None,
+        metadata_filter: Any | None = None,
     ) -> list[RetrievedEvidence]: ...
 
 
@@ -133,6 +136,41 @@ class BlobSpillStore(Protocol):
     async def put_spill(self, key: str, content: str, *, ttl_seconds: int = 604800) -> str: ...
 
     async def get_spill(self, spill_uri: str) -> str | None: ...
+
+
+@runtime_checkable
+class MediaAssetStore(Protocol):
+    """Tenant-scoped binary media/image asset store (local disk substitute or MinIO/S3)."""
+
+    async def put_asset(
+        self,
+        tenant_id: str,
+        asset_id: str,
+        data: bytes,
+        *,
+        mime_type: str = "image/png",
+        metadata: dict[str, Any] | None = None,
+    ) -> tuple[str, str | None]:
+        """Store binary bytes and return `(asset_uri, optional_signed_or_public_image_url)`."""
+        ...
+
+    async def get_asset(self, tenant_id: str, asset_id: str) -> tuple[bytes, str] | None:
+        """Return `(raw_bytes, mime_type)` if present under `tenant_id`, else None."""
+        ...
+
+    async def delete_asset(self, tenant_id: str, asset_id: str) -> bool: ...
+
+
+@runtime_checkable
+class MultimodalEmbeddingProvider(Protocol):
+    """Optional Route-2 cross-modal embedding slot (CLIP / SigLIP / GME) for text-to-image & image-to-image."""
+
+    model_id: str
+    dimension: int
+
+    async def embed_text(self, texts: list[str]) -> list[list[float]]: ...
+
+    async def embed_image(self, images: list[bytes]) -> list[list[float]]: ...
 
 
 @runtime_checkable
@@ -193,6 +231,21 @@ class DocumentParserProtocol(Protocol):
 
 
 @runtime_checkable
+class StreamingDocumentParserProtocol(Protocol):
+    """OOM-safe streaming page parser yielding one `ParsedPage` at a time and freeing page memory."""
+
+    parser_name: str
+
+    def iter_parse_pages(
+        self,
+        raw_bytes: bytes,
+        *,
+        filename: str,
+        strip_metadata: bool = True,
+    ) -> AsyncIterator[ParsedPage]: ...
+
+
+@runtime_checkable
 class StructuredSQLTrackProtocol(Protocol):
     """Optional Module 4 (Track 0): Read-only deterministic SQL guard & executor."""
 
@@ -204,3 +257,31 @@ class StructuredSQLTrackProtocol(Protocol):
         sql: str,
         params: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class OntologyClientProtocol(Protocol):
+    """Loose-coupled client contract for standalone MeowOntology (:8050)."""
+
+    engine_name: str
+
+    async def index_document(self, ctx: RequestContext, doc: Document, chunks: list[Chunk]) -> None: ...
+
+    async def retrieve(
+        self,
+        ctx: RequestContext,
+        query: str,
+        *,
+        top_k: int = 6,
+    ) -> list[RetrievedEvidence]: ...
+
+    async def fetch_schema_hints(self, ctx: RequestContext) -> dict[str, Any]: ...
+
+    async def validate_action(
+        self,
+        ctx: RequestContext,
+        *,
+        action_name: str,
+        target_object_id: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...

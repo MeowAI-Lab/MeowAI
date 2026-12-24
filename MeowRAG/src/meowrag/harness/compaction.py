@@ -1,9 +1,10 @@
-"""4-Step Deterministic-First Context Compaction (Ch 5 / Ch 17 / Ch 22).
+"""4-Step Deterministic-First Context Compaction (Ch 5 / Ch 17 / Ch 22 / Stage 6D).
 
 1. Spill >30KB tool outputs to TTL BlobSpillStore (keep pointer + preview).
-2. Sawtooth `snip_compact` (high watermark -> low watermark) strictly preserving
+2. Micro-compact (`micro_compact_tool_history`) older large tool retrieval payloads down to
+   compact `chunk_id` / `handle` pointers at the 65% soft watermark before dropping turns.
+3. Sawtooth `snip_compact` (80% high watermark -> 50% low watermark) strictly preserving
    pinned L1 system prompts AND atomic `(assistant tool_calls, tool results)` pairs!
-3. Micro-compact old raw retrieval payloads down to concise chunk_id pointers.
 4. Structured read-only summary checkpoint (`truncate_to_last_compaction`).
 """
 
@@ -16,10 +17,25 @@ from meowrag.domain.models import Message
 from meowrag.domain.protocols import BlobSpillStore
 
 
+def estimate_text_tokens(text: str) -> int:
+    """CJK-aware fast deterministic token estimator (~1.5 tok/CJK char, ~0.35 tok/ASCII char)."""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return max(1, int(cjk * 1.5 + other * 0.35))
+
+
 def estimate_message_tokens(msg: Message) -> int:
-    """Fast conservative token estimate for compaction watermarks."""
-    size = len(msg.content) + sum(len(str(tc.arguments)) + len(tc.name) for tc in msg.tool_calls)
-    return max(4, int(size * 1.1))
+    """Fast conservative CJK-aware token estimate including tool_calls and thinking_blocks."""
+    total = estimate_text_tokens(msg.content)
+    for tc in msg.tool_calls:
+        total += estimate_text_tokens(tc.name) + estimate_text_tokens(
+            json.dumps(tc.arguments, ensure_ascii=False)
+        )
+    for tb in msg.thinking_blocks:
+        total += estimate_text_tokens(json.dumps(tb, ensure_ascii=False))
+    return max(4, total + 4)
 
 
 async def spill_large_tool_output(
@@ -49,6 +65,92 @@ async def spill_large_tool_output(
         ensure_ascii=False,
     )
     return stub, True, uri
+
+
+def micro_compact_tool_history(
+    messages: list[Message],
+    *,
+    context_limit_tokens: int,
+    observed_context_tokens: int | None = None,
+    soft_watermark: float = 0.65,
+    keep_recent_tool_messages: int = 2,
+    min_compact_chars: int = 600,
+) -> list[Message]:
+    """Step 3: Compact older bulky retrieval tool messages to compact handle/chunk_id pointers.
+
+    Triggered at the 65% soft watermark so older tool bodies are slimmed before Sawtooth
+    has to drop whole conversation turns. Never mutates pinned messages or recent tool turns.
+    """
+    estimated_total = sum(estimate_message_tokens(m) for m in messages)
+    current_tokens = max(observed_context_tokens or 0, estimated_total)
+    if current_tokens < int(context_limit_tokens * soft_watermark):
+        return list(messages)
+
+    tool_indices = [i for i, m in enumerate(messages) if m.role == "tool"]
+    if len(tool_indices) <= keep_recent_tool_messages:
+        return list(messages)
+    compactable = set(tool_indices[:-keep_recent_tool_messages])
+
+    out: list[Message] = []
+    for idx, msg in enumerate(messages):
+        if idx not in compactable or len(msg.content) < min_compact_chars:
+            out.append(msg)
+            continue
+        compact_stub = _try_compact_tool_json(msg.content, tool_name=msg.tool_name or "tool")
+        if compact_stub is None:
+            out.append(msg)
+            continue
+        out.append(
+            msg.model_copy(
+                update={
+                    "content": compact_stub,
+                    "metadata": {**msg.metadata, "micro_compacted": True},
+                }
+            )
+        )
+    return out
+
+
+def _try_compact_tool_json(raw: str, *, tool_name: str) -> str | None:
+    stripped = raw.strip()
+    if stripped.startswith("<untrusted_"):
+        lines = stripped.splitlines()
+        if len(lines) >= 3:
+            stripped = "\n".join(lines[1:-1]).strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        payload = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("micro_compacted"):
+        return None
+
+    items = payload.get("items") or payload.get("matches") or []
+    if not isinstance(items, list) or not items:
+        return None
+    pointers: list[dict[str, object]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ptr: dict[str, object] = {}
+        for k in ("handle", "doc_id", "chunk_id", "score", "line_range", "page_no"):
+            if k in it and it[k] is not None:
+                ptr[k] = it[k]
+        if ptr:
+            pointers.append(ptr)
+    if not pointers:
+        return None
+    return json.dumps(
+        {
+            "micro_compacted": True,
+            "tool": tool_name,
+            "count": len(pointers),
+            "pointers": pointers,
+            "note": "Older tool payload micro-compacted to chunk pointers; use kb_fetch(handle) if needed.",
+        },
+        ensure_ascii=False,
+    )
 
 
 def _group_atomic_units(messages: list[Message]) -> list[list[Message]]:

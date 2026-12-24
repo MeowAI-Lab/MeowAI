@@ -28,10 +28,12 @@ class LocalFileBlobSpillStore:
 
     def _put_sync(self, target: Path, content: str, ttl_seconds: int) -> None:
         import os
+        import secrets
 
         meta = self._meta_path(target)
-        tmp_data = Path(f"{target}.tmp.{os.getpid()}")
-        tmp_meta = Path(f"{meta}.tmp.{os.getpid()}")
+        nonce = f"{os.getpid()}.{secrets.token_hex(6)}"
+        tmp_data = Path(f"{target}.tmp.{nonce}")
+        tmp_meta = Path(f"{meta}.tmp.{nonce}")
         tmp_data.write_text(content, encoding="utf-8")
         os.replace(tmp_data, target)
         tmp_meta.write_text(json.dumps({"expires_at": time.time() + ttl_seconds}), encoding="utf-8")

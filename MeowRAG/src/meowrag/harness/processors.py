@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -9,6 +10,7 @@ from meowrag.domain.models import LLMRequest, Message, TaintLevel
 from meowrag.security.injection import (
     assert_no_direct_injection,
     fence_untrusted_evidence,
+    inject_json_data_boundary,
     strip_invisible_controls,
 )
 from meowrag.security.pii import DualEndPIIGateway
@@ -25,25 +27,78 @@ class RequestProcessor(Protocol):
 
 
 class UnicodeAndInjectionProcessor:
-    """Normalizes user inputs (strips BiDi/zero-width chars) and blocks direct injections."""
+    """Normalizes user inputs, blocks direct injections, and applies cache-stable Nonce fencing to tool data.
+
+    Stage 6A.1 invariants:
+    - Caches a per-`tool_call_id` 128-bit Nonce in `state["tool_nonces"]` so re-running
+      `run_before_model` on subsequent turns produces 100% byte-identical prefixes (zero KV Prompt Cache busting).
+    - Idempotent: messages already marked `metadata["fenced"] = True` are never double-wrapped.
+    - Zero-trust boundaries: `UNTRUSTED` always gets XML `<untrusted_document_data>` fencing;
+      `TRUSTED` JSON payloads receive `_data_boundary` (or full XML `<untrusted_context>` when
+      `strict_xml_fence_all_tools=True` or non-JSON).
+    """
 
     name = "unicode_and_injection"
 
+    def __init__(self, *, strict_xml_fence_all_tools: bool = False) -> None:
+        self._strict_xml_fence_all_tools = strict_xml_fence_all_tools
+
     async def process_request(self, request: LLMRequest, state: dict[str, Any]) -> LLMRequest:
+        tool_nonces: dict[str, str] = state.setdefault("tool_nonces", {})
         updated: list[Message] = []
-        for msg in request.messages:
+        for idx, msg in enumerate(request.messages):
             if msg.role == "user":
+                # Skip re-checking harness-injected pre-fenced context blocks
+                if msg.metadata.get("fenced") is True:
+                    updated.append(msg)
+                    continue
                 safe = assert_no_direct_injection(msg.content)
                 updated.append(msg.model_copy(update={"content": safe}))
             elif msg.role == "tool":
+                if msg.metadata.get("fenced") is True:
+                    updated.append(msg)
+                    continue
                 taint = TaintLevel(msg.metadata.get("taint", TaintLevel.TRUSTED.value))
-                chunk_id = str(msg.metadata.get("chunk_id", msg.tool_call_id or "tool"))
-                fenced = fence_untrusted_evidence(
-                    strip_invisible_controls(msg.content),
-                    chunk_id=chunk_id,
-                    taint_level=taint,
+                chunk_id = str(msg.metadata.get("chunk_id", msg.tool_call_id or f"tool_{idx}"))
+                nonce_key = msg.tool_call_id or f"tool_pos_{idx}"
+                stable_nonce = tool_nonces.get(nonce_key)
+                if stable_nonce is None:
+                    stable_nonce = secrets.token_hex(16)
+                    tool_nonces[nonce_key] = stable_nonce
+
+                cleaned = strip_invisible_controls(msg.content)
+                if taint == TaintLevel.UNTRUSTED or self._strict_xml_fence_all_tools:
+                    fenced = fence_untrusted_evidence(
+                        cleaned,
+                        chunk_id=chunk_id,
+                        taint_level=taint,
+                        nonce=stable_nonce,
+                        fence_trusted=self._strict_xml_fence_all_tools,
+                    )
+                else:
+                    json_enveloped = inject_json_data_boundary(cleaned, nonce=stable_nonce)
+                    if json_enveloped is not None:
+                        fenced = json_enveloped
+                    else:
+                        fenced = fence_untrusted_evidence(
+                            cleaned,
+                            chunk_id=chunk_id,
+                            taint_level=taint,
+                            nonce=stable_nonce,
+                            fence_trusted=True,
+                        )
+                updated.append(
+                    msg.model_copy(
+                        update={
+                            "content": fenced,
+                            "metadata": {
+                                **msg.metadata,
+                                "fenced": True,
+                                "fence_nonce": stable_nonce,
+                            },
+                        }
+                    )
                 )
-                updated.append(msg.model_copy(update={"content": fenced}))
             else:
                 updated.append(msg)
         return request.model_copy(update={"messages": updated})

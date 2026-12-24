@@ -10,6 +10,7 @@ set -euo pipefail
 #   ./scripts/bootstrap.sh --recreate  # Force clean recreate of all 8 Python .venv dirs
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export UV_PYTHON_PREFERENCE="${UV_PYTHON_PREFERENCE:-only-managed}"
 FORCE_RECREATE=false
 if [[ "${1:-}" == "--recreate" ]]; then
   FORCE_RECREATE=true

@@ -149,10 +149,28 @@ def safe_extract_zip_bytes(
 
 
 _SENSITIVE_PDF_META_RE = re.compile(
-    rb"/(Author|Creator|Producer|Title|Subject|Keywords)\s*(?:\((?:\\.|[^()\\])*\)|<[0-9A-Fa-f\s]*>)",
+    rb"/(Author|Creator|Producer|Title|Subject|Keywords)(\s*)(?:(\()((?:\\.|[^()\\])*)(\))|(<)([0-9A-Fa-f\s]*)(>))",
     re.IGNORECASE,
 )
 _XMP_PACKET_RE = re.compile(rb"<x:xmpmeta\b.*?</x:xmpmeta>", re.IGNORECASE | re.DOTALL)
+
+
+def _blank_pdf_meta_preserve_len(match: re.Match[bytes]) -> bytes:
+    """Blank sensitive PDF metadata values in-place with equal-length bytes so xref offsets stay intact."""
+    key = match.group(1)
+    ws = match.group(2)
+    if match.group(3) is not None:
+        inner = match.group(4)
+        return b"/" + key + ws + b"(" + (b" " * len(inner)) + b")"
+    hex_inner = match.group(7)
+    # Replace hex payload with equal-length ASCII space hex pairs ('20') or spaces
+    even_len = (len(hex_inner) // 2) * 2
+    replacement = (b"20" * (even_len // 2)) + (b" " * (len(hex_inner) - even_len))
+    return b"/" + key + ws + b"<" + replacement + b">"
+
+
+def _blank_xmp_preserve_len(match: re.Match[bytes]) -> bytes:
+    return b" " * len(match.group(0))
 
 
 def strip_document_metadata(raw_bytes: bytes, *, filename: str) -> tuple[bytes, dict[str, bool]]:
@@ -176,8 +194,8 @@ def strip_document_metadata(raw_bytes: bytes, *, filename: str) -> tuple[bytes, 
             finally:
                 doc.close()
         except Exception:
-            cleaned = _SENSITIVE_PDF_META_RE.sub(rb"/\1 ()", raw_bytes)
-            cleaned = _XMP_PACKET_RE.sub(b"", cleaned)
+            cleaned = _SENSITIVE_PDF_META_RE.sub(_blank_pdf_meta_preserve_len, raw_bytes)
+            cleaned = _XMP_PACKET_RE.sub(_blank_xmp_preserve_len, cleaned)
             stripped_info["stripped"] = cleaned != raw_bytes
         return cleaned, stripped_info
 

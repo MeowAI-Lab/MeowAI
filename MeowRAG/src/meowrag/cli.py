@@ -128,7 +128,148 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional external MeowWiki base URL for Hot-Brain channel",
     )
+
+    p_reindex = sub.add_parser(
+        "reindex",
+        help="Blue-green full corpus reindex into a fresh SQLite store under the active EmbeddingProvider",
+    )
+    p_reindex.add_argument("--source-sqlite", required=True, help="Source SQLite DB path")
+    p_reindex.add_argument("--target-sqlite", required=True, help="Target fresh SQLite DB path")
+    p_reindex.add_argument("--tenant-id", default="tenant_default")
+    p_reindex.add_argument(
+        "--chunk-strategy",
+        default="recursive",
+        choices=("recursive", "parent_child", "sentence_window", "semantic"),
+    )
+    p_reindex.add_argument("--dry-run", action="store_true")
+
+    p_eval = sub.add_parser(
+        "eval",
+        help="Run offline golden JSONL evaluation (Retrieval 4 metrics + RAG Triad + RGB + Keep/Revert ratchet)",
+    )
+    p_eval.add_argument("--dataset", required=True, help="Path to golden JSONL evaluation dataset")
+    p_eval.add_argument("--sqlite-path", default=None, help="Optional SQLite DB path for target KB")
+    p_eval.add_argument("--top-k", type=int, default=5)
+    p_eval.add_argument("--baseline-pass-rate", type=float, default=None)
+    p_eval.add_argument("--baseline-cost", type=float, default=None)
+    p_eval.add_argument("--export-ragas", default=None, help="Optional output path for RAGAS JSONL export")
     return parser
+
+
+def _run_reindex(
+    *,
+    source_sqlite: str,
+    target_sqlite: str,
+    tenant_id: str,
+    chunk_strategy: str,
+    dry_run: bool,
+) -> None:
+    import json
+
+    from meowcore.adapters import OpenAICompatibleConfig, resolve_llm_provider_mode
+
+    from meowrag.config import RAGSettings
+    from meowrag.domain.context import RequestContext
+    from meowrag.domain.protocols import EmbeddingProvider
+    from meowrag.gateway.mock_provider import MockEmbeddingProvider
+    from meowrag.ingestion.reindex import reindex_corpus
+    from meowrag.storage.sqlite_store import SQLiteKnowledgeStore
+
+    cfg = RAGSettings()
+    embedding: EmbeddingProvider
+    if resolve_llm_provider_mode() == "openai_compat":
+        from meowrag.gateway.openai_compat import OpenAICompatibleRAGEmbedding
+
+        embedding = OpenAICompatibleRAGEmbedding(
+            OpenAICompatibleConfig.from_env(),
+            dimension=cfg.embedding_dimension,
+            query_instruction=cfg.embedding_query_instruction,
+            document_instruction=cfg.embedding_document_instruction,
+            task_type_mode=cfg.embedding_task_type_mode,
+        )
+    else:
+        embedding = MockEmbeddingProvider()
+
+    src = SQLiteKnowledgeStore(source_sqlite)
+    dst = SQLiteKnowledgeStore(target_sqlite)
+    ctx = RequestContext(tenant_id=tenant_id, user_id="cli_reindex", acl_roles=frozenset({"admin", "public"}))
+    try:
+        report = asyncio.run(
+            reindex_corpus(
+                ctx=ctx,
+                source_doc_store=src,
+                target_doc_store=dst,
+                target_vector_index=dst,
+                new_embedding=embedding,
+                chunk_strategy=chunk_strategy,  # type: ignore[arg-type]
+                dry_run=dry_run,
+            )
+        )
+        print(
+            json.dumps(
+                {
+                    "tenant_id": report.tenant_id,
+                    "embedding_model_id": report.embedding_model_id,
+                    "docs_total": report.docs_total,
+                    "docs_reindexed": report.docs_reindexed,
+                    "docs_failed": report.docs_failed,
+                    "chunks_written": report.chunks_written,
+                    "provenance_updated": report.provenance_updated,
+                    "dry_run": report.dry_run,
+                },
+                ensure_ascii=False,
+            )
+        )
+    finally:
+        src.close()
+        dst.close()
+
+
+def _run_eval(
+    *,
+    dataset: str,
+    sqlite_path: str | None,
+    top_k: int,
+    baseline_pass_rate: float | None,
+    baseline_cost: float | None,
+    export_ragas: str | None,
+) -> int:
+    import json
+
+    from meowrag.evals.runner import (
+        export_ragas_jsonl,
+        load_golden_dataset,
+        run_golden_evaluation,
+    )
+
+    async def _exec() -> int:
+        container = await ServiceContainer.create_local_offline(
+            storage_mode="sqlite" if sqlite_path else "memory",
+            sqlite_path=sqlite_path or ":memory:",
+        )
+        try:
+            cases = load_golden_dataset(dataset)
+            report = await run_golden_evaluation(
+                container,
+                cases,
+                top_k=top_k,
+                baseline_pass_rate=baseline_pass_rate,
+                baseline_cost_per_task=baseline_cost,
+            )
+            if export_ragas:
+                export_ragas_jsonl(report, export_ragas)
+            print(
+                json.dumps(
+                    report.model_dump(mode="json", exclude={"outcomes"}),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1 if report.ratchet_decision == "REVERT" else 0
+        finally:
+            await container.shutdown()
+
+    return asyncio.run(_exec())
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -144,6 +285,27 @@ def main(argv: list[str] | None = None) -> None:
         return
     if ns.command == "mcp-stdio":
         _run_mcp_stdio(wiki_url=ns.wiki_url, sqlite_path=ns.sqlite_path)
+        return
+    if ns.command == "reindex":
+        _run_reindex(
+            source_sqlite=ns.source_sqlite,
+            target_sqlite=ns.target_sqlite,
+            tenant_id=ns.tenant_id,
+            chunk_strategy=ns.chunk_strategy,
+            dry_run=bool(ns.dry_run),
+        )
+        return
+    if ns.command == "eval":
+        exit_code = _run_eval(
+            dataset=ns.dataset,
+            sqlite_path=ns.sqlite_path,
+            top_k=ns.top_k,
+            baseline_pass_rate=ns.baseline_pass_rate,
+            baseline_cost=ns.baseline_cost,
+            export_ragas=ns.export_ragas,
+        )
+        if exit_code != 0:
+            raise SystemExit(exit_code)
         return
 
 

@@ -111,20 +111,91 @@ def build_mcp_server(
         query: str,
         top_k: int = 6,
         category: str | None = None,
+        metadata_filter: dict[str, Any] | None = None,
         response_format: Literal["concise", "detailed"] = "concise",
     ) -> dict[str, Any]:
-        """Hybrid search (BM25 + Dense + 6-Step Rerank) over authorized enterprise knowledge base."""
+        """Hybrid search (BM25 + Dense + Multi-Query RAG-Fusion + 6-Step Rerank) over authorized enterprise KB."""
         try:
+            from pydantic import ValidationError
+
+            from meowrag.retrieval.query_intelligence import FilterGroup, evaluate_filter_ast
+            from meowrag.retrieval.query_transform import merge_filter_groups
+
             container.control_plane.assert_tool_available("kb_search")
             ctx = _active_ctx()
             safe_k = max(1, min(top_k, 12))
-            q_vecs = await container.embedding.embed([query], role="query")
-            candidates = await container.vector_index.search_hybrid(
-                ctx, query, q_vecs[0], top_k=max(safe_k * 3, 15), category=category
+            try:
+                explicit_filter = (
+                    FilterGroup.model_validate(metadata_filter) if metadata_filter is not None else None
+                )
+            except ValidationError as exc:
+                raise ToolError(f"Invalid metadata_filter: {exc}") from None
+
+            plan = await container.harness._query_planner.plan(query)
+            extracted_filter = (
+                FilterGroup.model_validate(plan.extracted_filter)
+                if plan.extracted_filter is not None
+                else None
             )
-            ranked = await container.rerank_pipeline.execute(
-                query, [(1.0, candidates)], top_k=safe_k
+            effective_filter = merge_filter_groups(explicit_filter, extracted_filter)
+            effective_category = category if category is not None else plan.extracted_category
+
+            retrieval_queries = plan.build_retrieval_queries()
+            q_vecs = await container.embedding.embed(retrieval_queries, role="query")
+            per_branch_k = max(safe_k * 3, 15)
+            branch_results = await asyncio.gather(
+                *(
+                    container.vector_index.search_hybrid(
+                        ctx,
+                        sq,
+                        q_vec,
+                        top_k=per_branch_k,
+                        category=effective_category,
+                        metadata_filter=effective_filter,
+                    )
+                    for sq, q_vec in zip(retrieval_queries, q_vecs, strict=True)
+                )
             )
+            channels: list[tuple[float, list[Any]]] = []
+            for idx, cands in enumerate(branch_results):
+                filtered = (
+                    [e for e in cands if evaluate_filter_ast(e, effective_filter)]
+                    if effective_filter is not None
+                    else list(cands)
+                )
+                if filtered:
+                    channels.append((1.0 if idx == 0 else 0.8, filtered))
+
+            aux_retrievers = container.plugins.all_aux_retrievers()
+            if aux_retrievers:
+                aux_results = await asyncio.gather(
+                    *(
+                        container.harness._call_aux_retriever(
+                            r,
+                            ctx,
+                            retrieval_queries[0] if retrieval_queries else query,
+                            top_k=safe_k,
+                            category=effective_category,
+                            metadata_filter=effective_filter,
+                        )
+                        for r in aux_retrievers
+                    ),
+                    return_exceptions=True,
+                )
+                for retriever, aux_res in zip(aux_retrievers, aux_results, strict=True):
+                    if isinstance(aux_res, BaseException):
+                        continue
+                    filtered_aux = list(aux_res)
+                    if effective_category is not None:
+                        filtered_aux = [
+                            e for e in filtered_aux if str(e.chunk.metadata.get("category", "")) == effective_category
+                        ]
+                    if effective_filter is not None:
+                        filtered_aux = [e for e in filtered_aux if evaluate_filter_ast(e, effective_filter)]
+                    if filtered_aux:
+                        channels.append((float(getattr(retriever, "channel_weight", 0.7)), filtered_aux))
+
+            ranked = await container.rerank_pipeline.execute(query, channels, top_k=safe_k)
             items: list[dict[str, Any]] = []
             budget_bytes = max_response_bytes
             for ev in ranked:
@@ -246,6 +317,8 @@ def build_mcp_server(
     async def kb_ask(
         question: str,
         mode: Literal["auto", "fast", "deep"] = "auto",
+        category_filter: str | None = None,
+        metadata_filter: dict[str, Any] | None = None,
         continuation_token: str | None = None,
     ) -> dict[str, Any]:
         """Run full Agentic RAG with verbatim citation verification and 50s anti-timeout continuation."""
@@ -261,7 +334,12 @@ def build_mcp_server(
                 token = continuation_token
             else:
                 token = f"cont_{secrets.token_urlsafe(32)}"
-                req = QueryRequest(question=question, mode=mode)
+                req = QueryRequest(
+                    question=question,
+                    mode=mode,
+                    category_filter=category_filter,
+                    metadata_filter=metadata_filter,
+                )
                 task = asyncio.create_task(container.execute_query(ctx, req))
                 container.active_runs.register_task(
                     token,

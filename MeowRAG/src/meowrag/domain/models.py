@@ -62,6 +62,7 @@ class Chunk(BaseModel):
     chunk_id: str = Field(min_length=1)
     doc_id: str = Field(min_length=1)
     tenant_id: str = Field(min_length=1)
+    parent_chunk_id: str | None = Field(default=None)
     title: str = Field(default="")
     section_path: str = Field(default="")
     content: str = Field(min_length=1)
@@ -95,6 +96,20 @@ class RetrievedEvidence(BaseModel):
             self.artifact_hash = compute_sha256(raw)[:16]
 
 
+class ImageAssetRef(BaseModel):
+    """Structured reference to an authorized image asset (rendered safely by UI; never raw LLM markdown URLs)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str = Field(min_length=1)
+    asset_uri: str = Field(min_length=1)
+    image_url: str | None = Field(default=None)
+    mime_type: str = Field(default="image/png")
+    page_no: int | None = Field(default=None, ge=1)
+    caption: str = Field(default="")
+    tier: Literal["hot_curated", "long_tail"] = Field(default="long_tail")
+
+
 class Citation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,6 +118,7 @@ class Citation(BaseModel):
     verbatim_quote: str = Field(min_length=2)
     page_no: int | None = Field(default=None, ge=1)
     line_range: str | None = Field(default=None)
+    image_assets: list[ImageAssetRef] = Field(default_factory=list)
 
 
 class ToolDefinition(BaseModel):
@@ -223,6 +239,19 @@ class OutlineItem(BaseModel):
     heading: str
     start_line: int = Field(ge=1)
     end_line: int = Field(ge=1)
+
+
+class ParsedPage(BaseModel):
+    """Single streamed page yielded by `StreamingDocumentParserProtocol.iter_parse_pages`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    page_no: int = Field(ge=1)
+    text: str = Field(default="")
+    route: str = Field(default="digital")
+    failed: bool = Field(default=False)
+    image_area_ratio: float = Field(default=0.0, ge=0.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class GrepMatch(BaseModel):

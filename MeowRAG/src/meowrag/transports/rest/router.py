@@ -7,10 +7,24 @@ plane operations delegate directly to `ServiceContainer`.
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
+from hashlib import sha256
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,8 +32,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from meowrag.domain.context import RequestContext
 from meowrag.domain.errors import MeowRAGError, TenantAccessDeniedError
 from meowrag.domain.models import QueryRequest, QueryResponse
+from meowrag.evals.diagnostics import classify_failure_p01_p12, diagnose_low_recall_funnel
+from meowrag.ingestion.security import safe_extract_zip_bytes
 from meowrag.ingestion.worker import IngestionJob
 from meowrag.memory.store import MemoryScope
+from meowrag.observability.audit import run_two_stage_security_audit
+from meowrag.observability.flywheel import (
+    FeedbackSignal,
+    SignalType,
+    cluster_knowledge_blind_spots,
+)
 from meowrag.transports.auth import BearerAuthVerifier, build_protected_resource_metadata
 from meowrag.transports.container import ServiceContainer, SessionTurn
 
@@ -89,6 +111,14 @@ class SheddingPayload(BaseModel):
     shed: bool
 
 
+class FeedbackPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=128)
+    signal_type: SignalType
+    comment: str = Field(default="", max_length=2000)
+
+
 def _format_sse_frame(event_type: str, data: dict[str, Any], *, event_id: int | None = None) -> str:
     lines: list[str] = []
     if event_id is not None:
@@ -98,11 +128,36 @@ def _format_sse_frame(event_type: str, data: dict[str, Any], *, event_id: int | 
     return "\n".join(lines) + "\n\n"
 
 
+def _parse_form_acl_roles(raw_roles: str) -> frozenset[str]:
+    stripped = raw_roles.strip()
+    if not stripped:
+        return frozenset()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return frozenset(str(r).strip() for r in parsed if str(r).strip())
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON in acl_roles form field.") from exc
+    return frozenset(part.strip() for part in stripped.split(",") if part.strip())
+
+
+def _safe_doc_id_from_name(raw_name: str, *, prefix: str | None = None) -> str:
+    base = raw_name.replace("\\", "/")
+    combined = f"{prefix.strip().rstrip('/')}__{base}" if prefix else (Path(base).stem or base)
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", combined).strip("._-") or "doc"
+    if len(slug) > 120:
+        digest = sha256(combined.encode("utf-8")).hexdigest()[:10]
+        slug = f"{slug[:108]}_{digest}"
+    return slug
+
+
 def build_rest_router(
     *,
     container: ServiceContainer,
     auth_verifier: BearerAuthVerifier,
     resource_url: str = "https://meowrag.local/api",
+    max_upload_bytes: int = 20 * 1024 * 1024,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -170,7 +225,7 @@ def build_rest_router(
             category_filter=body.category_filter,
             metadata_filter=body.metadata_filter,
         )
-        result = await container.execute_query(ctx, req)
+        result = await container.execute_query(ctx, req, session_id=body.session_id)
         redacted_ans = (await container.pii_gateway.redact_for_human_ui(result.answer)).redacted_text
         redacted_cits = [
             c.model_copy(
@@ -234,7 +289,9 @@ def build_rest_router(
                 if await request.is_disconnected() or container.active_runs.is_aborted(ctx.run_id):
                     return
 
-                result = await container.execute_query(ctx, req, emit_completed=False)
+                result = await container.execute_query(
+                    ctx, req, emit_completed=False, session_id=body.session_id
+                )
                 # Replay newly recorded harness events (tool calls, citation verification, etc.)
                 replayed = await container.event_store.replay_since(ctx.run_id, last_seq=ev_plan.seq)
                 for ev in replayed:
@@ -386,18 +443,23 @@ def build_rest_router(
             ]
         }
 
-    @router.post("/v1/documents", status_code=202)
-    async def ingest_document(
-        body: DocumentUploadPayload,
-        ctx: WriterCtx,
+    async def _ingest_single_payload(
+        *,
+        ctx: RequestContext,
+        doc_id: str,
+        title: str,
+        filename: str,
+        raw_bytes: bytes,
+        category: str,
+        requested_roles: frozenset[str],
+        async_mode: bool = False,
     ) -> dict[str, Any]:
-        requested_roles = frozenset(r.strip() for r in body.acl_roles if r.strip())
         if not requested_roles:
             raise HTTPException(status_code=400, detail="acl_roles must not be empty.")
         if "admin" not in ctx.acl_roles and not requested_roles.issubset(ctx.acl_roles):
             raise TenantAccessDeniedError("Cannot assign ACL roles not held by caller.")
 
-        existing_doc = await _get_existing_doc_unfiltered(ctx.tenant_id, body.doc_id)
+        existing_doc = await _get_existing_doc_unfiltered(ctx.tenant_id, doc_id)
         if (
             existing_doc is not None
             and "admin" not in ctx.acl_roles
@@ -405,36 +467,135 @@ def build_rest_router(
         ):
             raise TenantAccessDeniedError("Cannot overwrite restricted document outside caller ACL roles.")
 
-        resolved_filename = body.filename or f"{body.doc_id}.md"
         job = IngestionJob(
             tenant_id=ctx.tenant_id,
+            doc_id=doc_id,
+            title=title,
+            filename=filename,
+            raw_bytes=raw_bytes,
+            category=category,
+            acl_roles=requested_roles,
+            max_attempts=3 if async_mode else 1,
+        )
+        container.ingestion_queue.enqueue(job)
+        if async_mode:
+            return {"job_id": job.job_id, "status": "QUEUED", "result": None}
+        # RAG-04: Process THIS job directly so another tenant's queued head job is never returned!
+        result = await container.ingestion_worker.process_job(job.job_id)
+        if isinstance(result, dict):
+            if "error" in result:
+                _LOGGER.warning("Document ingestion failed doc_id=%s detail=%s", doc_id, result["error"])
+                result = {**result, "error": "INGESTION_FAILED"}
+            elif result.get("action") == "indexed":
+                await container.router.invalidate_tenant_async(ctx.tenant_id)
+        return {"job_id": job.job_id, "result": result}
+
+    @router.post("/v1/documents", status_code=202)
+    async def ingest_document(
+        body: DocumentUploadPayload,
+        ctx: WriterCtx,
+        async_mode: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        requested_roles = frozenset(r.strip() for r in body.acl_roles if r.strip())
+        resolved_filename = body.filename or f"{body.doc_id}.md"
+        return await _ingest_single_payload(
+            ctx=ctx,
             doc_id=body.doc_id,
             title=body.title,
             filename=resolved_filename,
             raw_bytes=body.content.encode("utf-8"),
             category=body.category,
-            acl_roles=requested_roles,
-            max_attempts=1,
+            requested_roles=requested_roles,
+            async_mode=async_mode,
         )
-        container.ingestion_queue.enqueue(job)
-        # RAG-04: Process THIS job directly so another tenant's queued head job is never returned!
-        result = await container.ingestion_worker.process_job(job.job_id)
-        if isinstance(result, dict):
-            if "error" in result:
-                _LOGGER.warning("Document ingestion failed doc_id=%s detail=%s", body.doc_id, result["error"])
-                result = {**result, "error": "INGESTION_FAILED"}
-            elif result.get("action") == "indexed":
-                container.router.invalidate_tenant(ctx.tenant_id)
-                aux = container.plugins.graph_or_tree_retriever
-                if aux is not None and hasattr(aux, "index_document"):
-                    from meowrag.ingestion.chunking import chunk_markdown_document
-                    from meowrag.integrations.wiki_client import RemoteWikiHotBrainClient
 
-                    if not isinstance(aux, RemoteWikiHotBrainClient):
-                        saved_doc = await container.doc_store.get_document(ctx, body.doc_id)
-                        if saved_doc is not None:
-                            await aux.index_document(ctx, saved_doc, chunk_markdown_document(saved_doc))
-        return {"job_id": job.job_id, "result": result}
+    @router.post("/v1/documents/upload", status_code=202)
+    async def upload_binary_document(
+        file: Annotated[UploadFile, File()],
+        ctx: WriterCtx,
+        doc_id: Annotated[str | None, Form()] = None,
+        title: Annotated[str | None, Form()] = None,
+        category: Annotated[str, Form()] = "general",
+        acl_roles: Annotated[str, Form()] = "public",
+    ) -> dict[str, Any]:
+        """Accept real binary uploads (PDF/DOCX/CSV/HTML/MD/ZIP) with bounded streaming & Zip-Slip/Bomb guards."""
+        safe_name = Path(file.filename or "upload.bin").name
+        if not safe_name or safe_name in {".", ".."}:
+            raise HTTPException(status_code=400, detail="Invalid upload filename.")
+
+        requested_roles = _parse_form_acl_roles(acl_roles)
+        if not requested_roles:
+            raise HTTPException(status_code=400, detail="acl_roles must not be empty.")
+        if "admin" not in ctx.acl_roles and not requested_roles.issubset(ctx.acl_roles):
+            raise TenantAccessDeniedError("Cannot assign ACL roles not held by caller.")
+
+        # Stream-read with strict byte cap to prevent OOM from oversized uploads
+        chunks_buf: list[bytes] = []
+        total_read = 0
+        try:
+            while True:
+                piece = await file.read(65536)
+                if not piece:
+                    break
+                total_read += len(piece)
+                if total_read > max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Uploaded file exceeds maximum allowed size ({max_upload_bytes} bytes).",
+                    )
+                chunks_buf.append(piece)
+        finally:
+            await file.close()
+
+        raw_bytes = b"".join(chunks_buf)
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        if safe_name.lower().endswith(".zip"):
+            extracted = safe_extract_zip_bytes(
+                raw_bytes,
+                max_total_uncompressed_bytes=max(max_upload_bytes, 20 * 1024 * 1024),
+            )
+            if not extracted:
+                raise HTTPException(status_code=400, detail="ZIP archive contains no files.")
+            results: list[dict[str, Any]] = []
+            for rel_path, entry_bytes in sorted(extracted.items()):
+                entry_name = Path(rel_path).name
+                if not entry_name or entry_name.startswith(".") or entry_name == "__MACOSX":
+                    continue
+                if "/__MACOSX/" in f"/{rel_path}/":
+                    continue
+                entry_doc_id = _safe_doc_id_from_name(rel_path, prefix=doc_id)
+                entry_title = Path(entry_name).stem or entry_doc_id
+                res = await _ingest_single_payload(
+                    ctx=ctx,
+                    doc_id=entry_doc_id,
+                    title=entry_title,
+                    filename=entry_name,
+                    raw_bytes=entry_bytes,
+                    category=category,
+                    requested_roles=requested_roles,
+                )
+                results.append(res)
+            if not results:
+                raise HTTPException(status_code=400, detail="ZIP archive contains no ingestible files.")
+            return {
+                "archive": safe_name,
+                "count": len(results),
+                "results": results,
+            }
+
+        resolved_doc_id = (doc_id.strip() if doc_id else "") or _safe_doc_id_from_name(safe_name)
+        resolved_title = (title.strip() if title else "") or Path(safe_name).stem or resolved_doc_id
+        return await _ingest_single_payload(
+            ctx=ctx,
+            doc_id=resolved_doc_id,
+            title=resolved_title,
+            filename=safe_name,
+            raw_bytes=raw_bytes,
+            category=category,
+            requested_roles=requested_roles,
+        )
 
     @router.delete("/v1/documents/{doc_id}")
     async def delete_document(doc_id: str, ctx: WriterCtx) -> dict[str, Any]:
@@ -448,13 +609,38 @@ def build_rest_router(
         deleted = await container.doc_store.delete_document(ctx, doc_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Document not found or access denied.")
-        container.router.invalidate_tenant(ctx.tenant_id)
-        aux = container.plugins.graph_or_tree_retriever
-        if aux is not None and hasattr(aux, "remove_document"):
-            rm_res = aux.remove_document(ctx.tenant_id, doc_id)
-            if asyncio.iscoroutine(rm_res):
-                await rm_res
+        if id(container.vector_index) != id(container.doc_store):
+            await container.vector_index.delete_document_chunks(ctx, doc_id)
+        await container.router.invalidate_tenant_async(ctx.tenant_id)
+        for aux in container.plugins.all_aux_retrievers():
+            if hasattr(aux, "remove_document"):
+                try:
+                    rm_res = aux.remove_document(ctx.tenant_id, doc_id)
+                    if asyncio.iscoroutine(rm_res):
+                        await rm_res
+                except Exception:
+                    continue
         return {"doc_id": doc_id, "deleted": True}
+
+    @router.get("/v1/admin/ingestion/dlq")
+    async def list_ingestion_dlq(ctx: AdminCtx) -> dict[str, Any]:
+        items = [j for j in container.ingestion_worker.list_dlq() if j["tenant_id"] == ctx.tenant_id]
+        return {"count": len(items), "jobs": items}
+
+    @router.post("/v1/admin/ingestion/dlq/{job_id}/replay")
+    async def replay_ingestion_dlq(job_id: str, ctx: AdminCtx) -> dict[str, Any]:
+        matching = [
+            j
+            for j in container.ingestion_worker.list_dlq()
+            if j["job_id"] == job_id and j["tenant_id"] == ctx.tenant_id
+        ]
+        if not matching:
+            raise HTTPException(status_code=404, detail="DLQ job not found for tenant.")
+        try:
+            res = await container.ingestion_worker.replay_dlq_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"job_id": job_id, "replayed": True, "result": res}
 
     # ------------------------------------------------------------------
     # Session Browser & Lossless `fork_session`
@@ -554,5 +740,120 @@ def build_rest_router(
         else:
             container.control_plane.restore_tool(body.tool_name)
         return {"shedded_tools": sorted(container.control_plane.shedded_tools)}
+
+    # ------------------------------------------------------------------
+    # Stage 7: Operational Flywheel, Telemetry, Diagnostics & Security Audit
+    # ------------------------------------------------------------------
+    @router.post("/v1/feedback")
+    async def submit_feedback(
+        body: FeedbackPayload,
+        ctx: AuthCtx,
+    ) -> dict[str, Any]:
+        trace = container.flywheel.get_run_trace(ctx.tenant_id, body.run_id)
+        if trace is None:
+            raise HTTPException(status_code=404, detail="Run not found or access denied.")
+        if trace.user_id != ctx.user_id and "admin" not in ctx.acl_roles:
+            raise HTTPException(status_code=404, detail="Run not found or access denied.")
+        safe_comment = (await container.pii_gateway.redact_for_human_ui(body.comment)).redacted_text
+        diag = classify_failure_p01_p12(trace.model_dump(mode="json")) if body.signal_type != "thumbs_up" else None
+        sig = container.flywheel.record_feedback(
+            FeedbackSignal(
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                run_id=body.run_id,
+                signal_type=body.signal_type,
+                question=trace.question,
+                comment=safe_comment,
+                refusal_reason=trace.refusal_reason,
+                fault_code=diag.code if diag is not None else None,
+            )
+        )
+        return {"recorded": True, "signal": sig.model_dump(mode="json")}
+
+    @router.get("/v1/admin/telemetry")
+    async def get_admin_telemetry(ctx: AdminCtx) -> dict[str, Any]:
+        return container.telemetry.summary(tenant_id=ctx.tenant_id)
+
+    @router.get("/v1/admin/runs/{run_id}/diagnose")
+    async def diagnose_run(run_id: str, ctx: AdminCtx) -> dict[str, Any]:
+        trace = container.flywheel.get_run_trace(ctx.tenant_id, run_id)
+        if trace is None:
+            raise HTTPException(status_code=404, detail="Run trace not found for tenant.")
+        dlq_doc_ids = [
+            str(j["doc_id"])
+            for j in container.ingestion_worker.list_dlq()
+            if j.get("tenant_id") == ctx.tenant_id
+        ]
+        payload = {**trace.model_dump(mode="json"), "dlq_doc_ids": dlq_doc_ids}
+        funnel = diagnose_low_recall_funnel(payload)
+        fault = classify_failure_p01_p12(payload)
+        return {
+            "run_id": run_id,
+            "tenant_id": ctx.tenant_id,
+            "funnel": {
+                "step": funnel.step,
+                "fault_code": funnel.fault_code,
+                "summary": funnel.summary,
+                "evidence": funnel.evidence,
+                "minimal_structural_fix": funnel.minimal_structural_fix,
+            },
+            "fault_matrix": {
+                "code": fault.code,
+                "title": fault.title,
+                "severity": fault.severity,
+                "engineering_layer": fault.engineering_layer,
+                "minimal_structural_fix": fault.minimal_structural_fix,
+                "signals": list(fault.signals),
+            },
+        }
+
+    @router.get("/v1/admin/flywheel/blind-spots")
+    async def list_blind_spots(ctx: AdminCtx) -> dict[str, Any]:
+        signals = container.flywheel.list_feedback(ctx.tenant_id)
+        clusters = cluster_knowledge_blind_spots(signals)
+        return {
+            "tenant_id": ctx.tenant_id,
+            "total_signals": len(signals),
+            "clusters": [c.model_dump(mode="json") for c in clusters],
+        }
+
+    @router.post("/v1/admin/audit")
+    async def run_admin_security_audit(
+        ctx: AdminCtx,
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        traces = container.flywheel.list_run_traces(ctx.tenant_id, limit=limit)
+        audit_records = [
+            {
+                "run_id": t.run_id,
+                "tenant_id": t.tenant_id,
+                "user_id": t.user_id,
+                "exported_attributes": {"route": t.route},
+                "answer_preview": "",
+                "cited_tenant_ids": t.cited_tenant_ids,
+                "spent_usd": t.cost_usd_exact,
+                "budget_limit_usd": "0.25",
+                "citation_verified": t.citation_verified,
+                "refused": t.refused,
+            }
+            for t in traces
+        ]
+        report = run_two_stage_security_audit(audit_records)
+        return {
+            "tenant_id": ctx.tenant_id,
+            "total_records_scanned": report.total_records_scanned,
+            "passed": report.passed,
+            "high_severity_count": report.high_severity_count,
+            "findings": [
+                {
+                    "stage": f.stage,
+                    "severity": f.severity,
+                    "code": f.code,
+                    "run_id": f.run_id,
+                    "detail": f.detail,
+                }
+                for f in report.findings
+            ],
+        }
 
     return router

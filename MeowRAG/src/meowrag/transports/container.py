@@ -42,8 +42,11 @@ from meowrag.harness.router import System1Router
 from meowrag.ingestion.chunking import chunk_markdown_document
 from meowrag.ingestion.parsers import build_document_parser_from_env
 from meowrag.ingestion.worker import IngestionWorker, TenantIsolatedTaskQueue
+from meowrag.integrations.ontology_client import RemoteOntologyClient
 from meowrag.integrations.wiki_client import RemoteWikiHotBrainClient
 from meowrag.memory.store import PersistentMemoryStore
+from meowrag.observability.flywheel import FeedbackStore, RunTraceRecord
+from meowrag.observability.telemetry import GenAITelemetryRecorder
 from meowrag.plugins import OptionalPluginRegistry
 from meowrag.retrieval.explorer import SafeDocumentExplorer
 from meowrag.retrieval.rerank import SixStepRerankPipeline
@@ -205,6 +208,47 @@ class SessionStore:
                 return None
             return rec
 
+    async def get_authorized_history(
+        self,
+        ctx: RequestContext,
+        session_id: str,
+        doc_store: DocumentStore,
+        *,
+        max_turns: int = 4,
+    ) -> list[tuple[str, str]]:
+        """Return recent `(question, answer)` turns after scrubbing any revoked-ACL document references."""
+        rec = self.get_session(ctx, session_id)
+        if rec is None or not rec.turns:
+            return []
+        recent = rec.turns[-max(1, int(max_turns)) :]
+        referenced_doc_ids = {
+            cit.doc_id for turn in recent for cit in turn.citations if cit.doc_id
+        }
+        revoked: set[str] = set()
+        for doc_id in referenced_doc_ids:
+            if await doc_store.get_document(ctx, doc_id) is None:
+                revoked.add(doc_id)
+
+        if not revoked:
+            return [(t.question, t.answer) for t in recent]
+
+        from meowrag.domain.models import Message
+        from meowrag.security.injection import scrub_revoked_evidence
+
+        history: list[tuple[str, str]] = []
+        for turn in recent:
+            turn_revoked = {c.doc_id for c in turn.citations if c.doc_id in revoked}
+            msg_list = [
+                Message(role="user", content=turn.question),
+                Message(role="assistant", content=turn.answer),
+            ]
+            scrubbed = scrub_revoked_evidence(msg_list, revoked_doc_ids=revoked)
+            ans_text = scrubbed[1].content
+            if turn_revoked and ans_text == turn.answer:
+                ans_text = "[EVIDENCE_SCRUBBED: Access to referenced document was revoked.]"
+            history.append((scrubbed[0].content, ans_text))
+        return history
+
     def fork_session(self, ctx: RequestContext, session_id: str, *, up_to_turn: int | None = None) -> SessionRecord | None:
         """Lossless `fork_session` branching without mutating the source session."""
         with self._lock:
@@ -344,6 +388,17 @@ class ServiceContainer:
         default_mcp_ctx: RequestContext | None = None,
         mcp_chunk_timeout_seconds: float = 50.0,
         session_store: SessionStore | None = None,
+        feedback_store: FeedbackStore | None = None,
+        telemetry_recorder: GenAITelemetryRecorder | None = None,
+        query_planner: Any | None = None,
+        rerank_pipeline: SixStepRerankPipeline | None = None,
+        faq_cache_threshold: float = 0.93,
+        faq_cache_ttl_seconds: int = 3600,
+        enable_pre_llm_refusal_gate: bool = False,
+        enable_nli_gate: bool = True,
+        synthesis_mode: Literal["stuff", "refine", "compact", "tree_summarize", "auto"] = "stuff",
+        strict_xml_fence_all_tools: bool = False,
+        allowed_egress_domains: tuple[str, ...] = (),
     ) -> None:
         self.doc_store = doc_store
         self.vector_index = vector_index
@@ -358,19 +413,33 @@ class ServiceContainer:
         self.sql_track = sql_track
         self.plugins = plugins
         self.pii_gateway = DualEndPIIGateway()
-        self.router = System1Router()
+        self.router = System1Router(
+            faq_threshold=faq_cache_threshold,
+            local_ttl_seconds=faq_cache_ttl_seconds,
+            redis_ttl_seconds=faq_cache_ttl_seconds,
+        )
         self.explorer = SafeDocumentExplorer(doc_store)
-        self.rerank_pipeline = SixStepRerankPipeline(reranker)
+        self.rerank_pipeline = rerank_pipeline or SixStepRerankPipeline(reranker)
         self.sessions = session_store or SessionStore()
+        self.telemetry = telemetry_recorder or GenAITelemetryRecorder()
+        self.flywheel = feedback_store or FeedbackStore()
         self.active_runs = ActiveRunRegistry()
         self.ingestion_queue = TenantIsolatedTaskQueue()
+        local_aux_indexers = [
+            r
+            for r in plugins.all_aux_retrievers()
+            if not isinstance(r, (RemoteWikiHotBrainClient, RemoteOntologyClient))
+        ]
         self.ingestion_worker = IngestionWorker(
             queue=self.ingestion_queue,
             parser=plugins.heavy_document_parser or build_document_parser_from_env(),
             embedding=embedding,
             doc_store=doc_store,
             vector_index=vector_index,
+            aux_indexers=local_aux_indexers,
         )
+        from meowrag.retrieval.citation_gate import VerbatimCitationGate
+
         self.harness = AgenticRAGHarness(
             llm=llm,
             embedding=embedding,
@@ -379,9 +448,16 @@ class ServiceContainer:
             vector_index=vector_index,
             spill_store=spill_store,
             event_store=event_store,
+            citation_gate=VerbatimCitationGate(allowed_egress_domains=allowed_egress_domains),
+            enable_nli_gate=enable_nli_gate,
+            enable_pre_llm_refusal_gate=enable_pre_llm_refusal_gate,
+            synthesis_mode=synthesis_mode,
+            strict_xml_fence_all_tools=strict_xml_fence_all_tools,
             plugins=plugins,
             control_plane=control_plane,
             active_runs=self.active_runs,
+            query_planner=query_planner,
+            rerank_pipeline=self.rerank_pipeline,
         )
         self.default_mcp_ctx = default_mcp_ctx or RequestContext(
             tenant_id=DEFAULT_TENANT_ID,
@@ -396,8 +472,33 @@ class ServiceContainer:
         self._deferred_redis_url: str | None = None
         self._started: bool = False
 
+    async def verify_vector_provenance(self) -> float | None:
+        """Persist or verify 8-probe VectorSpaceFingerprint on startup to block silent embedding model swaps."""
+        get_kv = getattr(self.doc_store, "get_meta_kv", None)
+        set_kv = getattr(self.doc_store, "set_meta_kv", None)
+        if not callable(get_kv) or not callable(set_kv):
+            return None
+
+        from meowrag.ingestion.embedding_guard import (
+            VectorSpaceFingerprint,
+            VectorSpaceProvenanceGate,
+        )
+
+        key = "vector_space_provenance_v1"
+        gate = VectorSpaceProvenanceGate()
+        raw_res = get_kv(key)
+        raw = await raw_res if hasattr(raw_res, "__await__") else raw_res
+        if raw is None:
+            fp = await gate.capture_fingerprint(self.embedding)
+            save_res = set_kv(key, fp.to_json())
+            if hasattr(save_res, "__await__"):
+                await save_res
+            return 1.0
+        baseline = VectorSpaceFingerprint.from_json(str(raw))
+        return await gate.verify_compatible(self.embedding, baseline)
+
     async def startup(self) -> None:
-        """Open deferred async resources (PG16 pool / Redis8 client) inside FastAPI's active event loop."""
+        """Open deferred async resources (PG16 pool / Redis8 client) & verify vector provenance inside lifespan."""
         if self._started:
             return
         if hasattr(self.doc_store, "open") and getattr(self.doc_store, "_pool", None) is None:
@@ -416,6 +517,10 @@ class ServiceContainer:
             self.event_store = redis_store
             self.harness._event_store = redis_store
             self._deferred_redis_url = None
+        from meowrag.ingestion.embedding_guard import validate_embedding_provider
+
+        await validate_embedding_provider(self.embedding)
+        await self.verify_vector_provenance()
         self._started = True
 
     @classmethod
@@ -499,9 +604,19 @@ class ServiceContainer:
                 wiki_base_url=wiki_base_url,
                 service_token=wiki_service_token,
             )
+        onto_client: RemoteOntologyClient | None = None
+        onto_url = (
+            os.environ.get("MEOWONTOLOGY_URL") or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL") or ""
+        ).strip()
+        if onto_url:
+            onto_client = RemoteOntologyClient(
+                ontology_base_url=onto_url,
+                ontology_jwt_secret=os.environ.get("MEOWONTOLOGY_JWT_SECRET") or None,
+            )
         plugins = OptionalPluginRegistry(
             wiki_compiler=None,
             graph_or_tree_retriever=aux,
+            ontology_client=onto_client,
             heavy_document_parser=build_document_parser_from_env(),
             sql_track=sql_track,
         )
@@ -520,6 +635,7 @@ class ServiceContainer:
             plugins=plugins,
             mcp_chunk_timeout_seconds=mcp_chunk_timeout_seconds,
             session_store=session_store,
+            feedback_store=FeedbackStore(memory_db_path if effective_mode == "sqlite" else None),
         )
         docs_to_seed: list[Document] = list(initial_documents) if initial_documents is not None else []
         if docs_to_seed:
@@ -574,7 +690,13 @@ class ServiceContainer:
 
             llm_cfg = OpenAICompatibleConfig.from_env()
             model = OpenAICompatibleRAGModel(llm_cfg)
-            embedding = OpenAICompatibleRAGEmbedding(llm_cfg)
+            embedding = OpenAICompatibleRAGEmbedding(
+                llm_cfg,
+                dimension=cfg.embedding_dimension,
+                query_instruction=cfg.embedding_query_instruction,
+                document_instruction=cfg.embedding_document_instruction,
+                task_type_mode=cfg.embedding_task_type_mode,
+            )
             reranker = HttpRAGReranker(llm_cfg) if llm_cfg.rerank_base_url else MockRerankerProvider()
         else:
             model = MockLLMProvider()
@@ -593,25 +715,74 @@ class ServiceContainer:
                 wiki_base_url=cfg.meowwiki_url,
                 wiki_jwt_secret=os.environ.get("MEOWWIKI_JWT_SECRET") or None,
             )
+        onto_client: RemoteOntologyClient | None = None
+        onto_url = (
+            os.environ.get("MEOWONTOLOGY_URL") or os.environ.get("MEOWRAG_MEOWONTOLOGY_URL") or ""
+        ).strip()
+        if onto_url:
+            onto_client = RemoteOntologyClient(
+                ontology_base_url=onto_url,
+                ontology_jwt_secret=os.environ.get("MEOWONTOLOGY_JWT_SECRET") or None,
+            )
         plugins = OptionalPluginRegistry(
             wiki_compiler=None,
             graph_or_tree_retriever=aux,
+            ontology_client=onto_client,
             heavy_document_parser=build_document_parser_from_env(),
             sql_track=sql_track,
         )
+        spill_store: BlobSpillStore
+        if cfg.spill_dir:
+            from meowrag.storage.blob.local_blob import LocalFileBlobSpillStore
+
+            spill_store = LocalFileBlobSpillStore(cfg.spill_dir)
+        else:
+            spill_store = InMemoryBlobSpillStore()
+
+        from meowrag.retrieval.query_intelligence import QueryPlanner
+        from meowrag.retrieval.query_transform import QueryRewriter, SelfQueryExtractor
+
+        planner = QueryPlanner(
+            rewriter=QueryRewriter(),
+            self_query_extractor=SelfQueryExtractor() if cfg.enable_self_query else None,
+            enable_self_query=cfg.enable_self_query,
+        )
+        rerank_pipe = SixStepRerankPipeline(
+            reranker,
+            rerank_candidate_pool=cfg.rerank_candidate_pool,
+            enable_pre_rerank_dedup=cfg.enable_pre_rerank_dedup,
+            refinement_mode=cfg.post_retrieval_refinement,
+            max_chunks_per_doc=cfg.max_chunks_per_doc,
+            enable_contextual_compression=cfg.enable_contextual_compression,
+            compression_trigger_tokens=cfg.compression_trigger_tokens,
+        )
+        state_sqlite = str(Path(cfg.state_dir) / "state.db") if cfg.state_dir else ":memory:"
         container = cls(
             doc_store=pg,
             vector_index=pg,
-            spill_store=InMemoryBlobSpillStore(),
+            spill_store=spill_store,
             event_store=InMemoryEventStore(),
             llm=model,
             embedding=embedding,
             reranker=reranker,
-            memory_store=PersistentMemoryStore(":memory:"),
+            memory_store=PersistentMemoryStore(state_sqlite),
             control_plane=control,
             approval_manager=ApprovalManager(registry=PinnedKeyRegistry(), control_plane=control),
             sql_track=sql_track,
             plugins=plugins,
+            session_store=SessionStore(sqlite_path=state_sqlite if cfg.state_dir else None),
+            feedback_store=FeedbackStore(state_sqlite if cfg.state_dir else None),
+            query_planner=planner,
+            rerank_pipeline=rerank_pipe,
+            faq_cache_threshold=cfg.faq_cache_threshold,
+            faq_cache_ttl_seconds=cfg.faq_cache_ttl_seconds,
+            enable_pre_llm_refusal_gate=cfg.enable_pre_llm_refusal_gate,
+            enable_nli_gate=cfg.enable_nli_faithfulness_gate,
+            synthesis_mode=cfg.synthesis_mode,
+            strict_xml_fence_all_tools=cfg.strict_xml_fence_all_tools,
+            allowed_egress_domains=tuple(
+                d.strip() for d in cfg.allowed_egress_domains.split(",") if d.strip()
+            ),
         )
         container._deferred_pg_ensure_schema = ensure_pg_schema
         container._deferred_redis_url = cfg.redis_url or None
@@ -661,14 +832,31 @@ class ServiceContainer:
         req: QueryRequest,
         *,
         emit_completed: bool = True,
+        session_id: str | None = None,
+        is_personalized: bool = False,
+        conversation_history: list[tuple[str, str]] | None = None,
     ) -> QueryResponse:
         """Unified query execution shared by REST sync, REST SSE, and MCP `kb_ask`."""
+        from fractions import Fraction
+
+        from meowrag.security.injection import assert_no_direct_injection
+
         self.control_plane.assert_service_available()
+        # Stage 4: Always run direct injection / BiDi guard BEFORE FAQ cache short-circuit!
+        assert_no_direct_injection(req.question)
         self.active_runs.register_owner(ctx.run_id, tenant_id=ctx.tenant_id, user_id=ctx.user_id)
-        route = self.router.route(
+        t0 = time.monotonic()
+
+        history: list[tuple[str, str]] = list(conversation_history or [])
+        if session_id and not history:
+            history = await self.sessions.get_authorized_history(ctx, session_id, self.doc_store)
+        effective_personalized = is_personalized or bool(session_id) or bool(history)
+
+        route = await self.router.route_async(
             ctx,
             req.question,
             corpus_version=self.corpus_version,
+            is_personalized=effective_personalized,
             category_filter=req.category_filter,
             metadata_filter=req.metadata_filter,
         )
@@ -679,7 +867,8 @@ class ServiceContainer:
             if emit_completed:
                 await self.event_store.append(ctx.run_id, "completed", {"turns_used": 0, "refused": False})
             events = await self.event_store.replay_since(ctx.run_id, 0)
-            return QueryResponse(
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            faq_resp = QueryResponse(
                 run_id=ctx.run_id,
                 answer=route.matched_faq.answer,
                 citations=list(route.matched_faq.citations),
@@ -689,19 +878,96 @@ class ServiceContainer:
                 cost_usd_exact="0",
                 evidence_count=len(route.matched_faq.citations),
                 events=events,
+                retrieval_ledger={"plan": {"route": "faq_cache_hit", "route_reason": route.reason}},
             )
+            self.telemetry.record_span(
+                trace_id=ctx.run_id,
+                run_id=ctx.run_id,
+                tenant_id=ctx.tenant_id,
+                operation_name="query.faq_short_circuit",
+                span_kind="SERVER",
+                route="faq_cache_hit",
+                cost_usd=Fraction(0),
+                ttlt_ms=elapsed_ms,
+                completed_task=True,
+                refused=False,
+            )
+            safe_q = (await self.pii_gateway.redact_for_human_ui(req.question)).redacted_text
+            self.flywheel.record_run_trace(
+                RunTraceRecord(
+                    run_id=ctx.run_id,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    question=safe_q,
+                    route="faq_cache_hit",
+                    refused=False,
+                    turns_used=0,
+                    cost_usd_exact="0",
+                    ttlt_ms=round(elapsed_ms, 2),
+                    citation_count=len(faq_resp.citations),
+                    citation_verified=True,
+                    cited_tenant_ids=[ctx.tenant_id],
+                    retrieval_ledger=faq_resp.retrieval_ledger,
+                )
+            )
+            return faq_resp
 
         from meowrag.domain.context import bind_request_context
 
         try:
             with bind_request_context(ctx):
-                return await self.harness.run(req, emit_completed=emit_completed)
+                resp = await self.harness.run(
+                    req,
+                    emit_completed=emit_completed,
+                    route_decision=route,
+                    conversation_history=history,
+                )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            cit_failed = resp.refusal_reason in (
+                "CITATION_VERIFICATION_FAILED",
+                "NLI_ENTAILMENT_FAILED",
+            )
+            self.telemetry.record_span(
+                trace_id=ctx.run_id,
+                run_id=ctx.run_id,
+                tenant_id=ctx.tenant_id,
+                operation_name="query.harness",
+                span_kind="SERVER",
+                model_id=self.llm.model_id,
+                route=resp.route,
+                cost_usd=Fraction(resp.cost_usd_exact),
+                ttlt_ms=elapsed_ms,
+                completed_task=not resp.refused,
+                refused=resp.refused,
+                citation_failed=cit_failed,
+            )
+            safe_q = (await self.pii_gateway.redact_for_human_ui(req.question)).redacted_text
+            self.flywheel.record_run_trace(
+                RunTraceRecord(
+                    run_id=ctx.run_id,
+                    tenant_id=ctx.tenant_id,
+                    user_id=ctx.user_id,
+                    question=safe_q,
+                    route=resp.route,
+                    refused=resp.refused,
+                    refusal_reason=resp.refusal_reason,
+                    turns_used=resp.turns_used,
+                    cost_usd_exact=resp.cost_usd_exact,
+                    ttlt_ms=round(elapsed_ms, 2),
+                    citation_count=len(resp.citations),
+                    citation_verified=not cit_failed,
+                    cited_tenant_ids=[ctx.tenant_id] if resp.citations else [],
+                    retrieval_ledger=resp.retrieval_ledger,
+                )
+            )
+            return resp
         finally:
             self.active_runs.cleanup_run(ctx.run_id)
 
     async def shutdown(self) -> None:
         self.ready = False
         self.sessions.close()
+        self.flywheel.close()
         self.memory_store.close()
         self.sql_track.close()
         if isinstance(self.doc_store, SQLiteKnowledgeStore):

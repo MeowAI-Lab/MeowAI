@@ -23,7 +23,7 @@ async def seed_documents(
     total_chunks = 0
     for doc in documents:
         chunks = chunk_markdown_document(doc)
-        vectors = await embedding.embed([c.content for c in chunks], role="document")
+        vectors = await embedding.embed([c.index_text or c.content for c in chunks], role="document")
         embedded_chunks = [
             c.model_copy(update={"embedding": vec})
             for c, vec in zip(chunks, vectors, strict=True)

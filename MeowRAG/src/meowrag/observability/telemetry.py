@@ -31,6 +31,8 @@ REGISTERED_TOOL_LABELS: frozenset[str] = frozenset(
         "kb_fetch",
         "kb_grep",
         "kb_ask",
+        "kb_sql_query",
+        "kb_graph_global",
         "track0_sql",
         "wiki_map",
         "wiki_search",
@@ -232,8 +234,42 @@ class GenAITelemetryRecorder:
         return {
             "p50_ttlt_ms": _pct(ttlts, 0.50),
             "p90_ttlt_ms": _pct(ttlts, 0.90),
+            "p95_ttlt_ms": _pct(ttlts, 0.95),
+            "p99_ttlt_ms": _pct(ttlts, 0.99),
             "p50_ttft_ms": _pct(ttfts, 0.50),
             "p90_ttft_ms": _pct(ttfts, 0.90),
+            "p95_ttft_ms": _pct(ttfts, 0.95),
+            "p99_ttft_ms": _pct(ttfts, 0.99),
+        }
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        """Return operational telemetry snapshot (optionally scoped to a single tenant)."""
+        server_spans = [
+            s
+            for s in self._spans
+            if s.span_kind == "SERVER" and (tenant_id is None or s.tenant_id == tenant_id)
+        ]
+        total = len(server_spans)
+        refused_cnt = sum(1 for s in server_spans if s.refused)
+        cit_fail_cnt = sum(1 for s in server_spans if s.citation_failed)
+        faq_hits = sum(
+            1 for s in server_spans if s.attributes.get("meowrag.route") == "faq_cache_hit"
+        )
+        tail_sampled = sum(1 for s in server_spans if self.should_tail_sample(s))
+        completed = sum(1 for s in server_spans if s.completed_task)
+        billed = sum((s.cost_usd for s in server_spans), Fraction(0))
+        cost_per_task = (billed / completed) if completed > 0 else Fraction(0)
+        return {
+            "tenant_id": tenant_id or "all",
+            "total_server_spans": total,
+            "completed_tasks": completed,
+            "refusal_rate": round(refused_cnt / total, 4) if total else 0.0,
+            "citation_failure_rate": round(cit_fail_cnt / total, 4) if total else 0.0,
+            "faq_cache_hit_rate": round(faq_hits / total, 4) if total else 0.0,
+            "tail_sampled_count": tail_sampled,
+            "total_billed_usd": str(billed),
+            "cost_per_completed_task": str(cost_per_task),
+            "latency_percentiles": self.latency_percentiles(),
         }
 
     def record_wiki_span(

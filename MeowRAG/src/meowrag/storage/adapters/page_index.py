@@ -15,7 +15,9 @@ from typing import Any
 
 from meowrag.domain.context import RequestContext
 from meowrag.domain.models import Chunk, Document, RetrievedEvidence
+from meowrag.domain.protocols import DocumentStore
 from meowrag.gateway.mock_provider import _tokenize_cjk_and_words
+from meowrag.ingestion.chunking import chunk_markdown_document
 
 LLMBranchSelector = Callable[[str, list[dict[str, str]]], Awaitable[list[str]]]
 
@@ -28,6 +30,7 @@ class TreeNode:
     tenant_id: str
     doc_id: str
     acl_roles: frozenset[str]
+    category: str = ""
     depth: int = 0
     chunk: Chunk | None = None
     children: list[TreeNode] = field(default_factory=list)
@@ -51,6 +54,22 @@ class PageIndexTreeRetriever:
     async def remove_document(self, tenant_id: str, doc_id: str) -> None:
         self._roots.pop((tenant_id, doc_id), None)
 
+    async def rebuild_from_store(self, doc_store: DocumentStore, ctx: RequestContext) -> int:
+        """Hydrate in-memory document trees from persistent `doc_store` after service restart."""
+        docs = await doc_store.list_documents(ctx)
+        rebuilt = 0
+        get_chunks_fn = getattr(doc_store, "get_document_chunks", None)
+        for doc in docs:
+            chunks: list[Chunk] = []
+            if callable(get_chunks_fn):
+                res = get_chunks_fn(ctx, doc.doc_id)
+                chunks = await res if hasattr(res, "__await__") else list(res)
+            if not chunks:
+                chunks = chunk_markdown_document(doc)
+            await self.index_document(ctx, doc, chunks)
+            rebuilt += 1
+        return rebuilt
+
     async def index_document(
         self,
         ctx: RequestContext,
@@ -67,13 +86,19 @@ class PageIndexTreeRetriever:
             tenant_id=doc.tenant_id,
             doc_id=doc.doc_id,
             acl_roles=doc.acl_roles,
+            category=doc.category,
             depth=0,
         )
         # Build true multi-level nested tree along " › " heading path segments
         node_index: dict[str, TreeNode] = {doc.title: root}
         counter = 0
 
-        for ch in chunks:
+        for raw_ch in chunks:
+            ch = (
+                raw_ch.model_copy(update={"metadata": {**raw_ch.metadata, "category": doc.category}})
+                if "category" not in raw_ch.metadata
+                else raw_ch
+            )
             raw_path = ch.section_path or doc.title
             segments = [s.strip() for s in raw_path.split(" › ") if s.strip()] or [doc.title]
             parent = root
@@ -94,6 +119,7 @@ class PageIndexTreeRetriever:
                         tenant_id=doc.tenant_id,
                         doc_id=doc.doc_id,
                         acl_roles=ch.acl_roles,
+                        category=doc.category,
                         depth=depth_idx,
                     )
                     node_index[key] = existing
@@ -110,6 +136,7 @@ class PageIndexTreeRetriever:
                 tenant_id=ch.tenant_id,
                 doc_id=ch.doc_id,
                 acl_roles=ch.acl_roles,
+                category=doc.category,
                 depth=parent.depth + 1,
                 chunk=ch,
             )
@@ -155,8 +182,13 @@ class PageIndexTreeRetriever:
         query: str,
         *,
         top_k: int = 6,
+        category: str | None = None,
+        metadata_filter: Any | None = None,
     ) -> list[RetrievedEvidence]:
-        """Vectorless beam-pruned top-down tree navigation with optional LLM branch selection."""
+        """Vectorless beam-pruned top-down tree navigation with strict tenant/ACL/category/metadata Pre-Filtering."""
+        from meowrag.retrieval.query_intelligence import FilterGroup, evaluate_filter_ast
+
+        active_filter = metadata_filter if isinstance(metadata_filter, FilterGroup) else None
         q_tokens = set(_tokenize_cjk_and_words(query))
         if not q_tokens:
             return []
@@ -164,6 +196,8 @@ class PageIndexTreeRetriever:
         scored_leaves: list[RetrievedEvidence] = []
         for (tenant_id, _), root in self._roots.items():
             if tenant_id != ctx.tenant_id or not ctx.can_access_roles(root.acl_roles):
+                continue
+            if category is not None and root.category != category:
                 continue
 
             root_tokens = set(_tokenize_cjk_and_words(root.title))
@@ -209,6 +243,10 @@ class PageIndexTreeRetriever:
             for branch_score, leaf in candidate_leaves:
                 if leaf.chunk is None:
                     continue
+                if active_filter is not None:
+                    probe = RetrievedEvidence(chunk=leaf.chunk, score=0.0, source_engine=self.engine_name)
+                    if not evaluate_filter_ast(probe, active_filter):
+                        continue
                 leaf_tokens = set(_tokenize_cjk_and_words(leaf.chunk.content))
                 leaf_overlap = len(q_tokens & leaf_tokens) / len(q_tokens)
                 total = root_bonus + branch_score + 0.65 * leaf_overlap

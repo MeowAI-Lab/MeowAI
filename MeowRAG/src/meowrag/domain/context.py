@@ -31,7 +31,9 @@ class RequestContext(BaseModel):
     inference_geo: str | None = Field(default=None)
 
     def can_access_roles(self, required_roles: frozenset[str] | set[str]) -> bool:
-        """Return True if document has no role restriction or intersects caller's ACL."""
+        """Return True if caller is tenant admin, document is public/unrestricted, or roles intersect."""
+        if "admin" in self.acl_roles:
+            return True
         if not required_roles or "public" in required_roles:
             return True
         return bool(self.acl_roles.intersection(required_roles))

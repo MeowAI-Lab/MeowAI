@@ -31,6 +31,7 @@ from meowrag.domain.errors import (
     TenantAccessDeniedError,
     ToolSheddedError,
 )
+from meowrag.ingestion.security import IngestionSecurityError
 from meowrag.security.approval import ReceiptVerificationError
 from meowrag.transports.auth import (
     DEFAULT_RESOURCE_AUD,
@@ -118,6 +119,8 @@ class MCPBearerBindingMiddleware(BaseHTTPMiddleware):
 
 
 def _status_code_for_error(exc: MeowRAGError) -> int:
+    if isinstance(exc, IngestionSecurityError):
+        return 400
     if isinstance(exc, AuthContextError):
         return 401
     if isinstance(
@@ -147,6 +150,7 @@ def create_app(
     environment: str | None = None,
     jwt_secret: str | None = None,
     cors_allow_credentials: bool = True,
+    max_upload_bytes: int = 20 * 1024 * 1024,
 ) -> FastAPI:
     """Create unified FastAPI + FastMCP ASGI app for pure Enterprise Agentic RAG.
 
@@ -237,6 +241,7 @@ def create_app(
         container=container,
         auth_verifier=verifier,
         resource_url=resource_url,
+        max_upload_bytes=max_upload_bytes,
     )
     app.include_router(rest_router)
     app.mount("/mcp", mcp_http_app)

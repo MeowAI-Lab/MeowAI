@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from meowrag.domain.models import RetrievedEvidence
 
@@ -36,7 +36,11 @@ _SQLITE_COLUMN_MAP: dict[str, str] = {
     "updated_at": "c.updated_at",
 }
 
-FilterField = Literal["category", "doc_id", "title", "section_path", "taint_level", "updated_at"]
+_CORE_FILTER_FIELDS: frozenset[str] = frozenset(_POSTGRES_COLUMN_MAP.keys())
+_ATTR_FIELD_RE = re.compile(r"^attr\.([a-zA-Z_][a-zA-Z0-9_]{0,47})$")
+
+FilterField = str
+FilterScalar = str | int | float
 FilterOp = Literal["eq", "neq", "in", "contains", "gte", "lte"]
 
 
@@ -50,23 +54,56 @@ class QueryPlan(BaseModel):
 
     original_query: str
     normalized_query: str
+    rewritten_query: str | None = None
     sub_queries: list[str] = Field(default_factory=list)
+    expanded_queries: list[str] = Field(default_factory=list)
     exact_codes: list[str] = Field(default_factory=list)
     intent: Literal["exact_code", "comparison", "multi_hop", "factual"] = "factual"
     llm_rewritten: bool = False
+    extracted_filter: dict[str, Any] | None = None
+    extracted_category: str | None = None
+    hyde_document: str | None = None
+
+    def build_retrieval_queries(self, *, max_queries: int = 5) -> list[str]:
+        """Return ordered retrieval branches ALWAYS anchoring the original/rewritten query first."""
+        anchor = (self.rewritten_query or self.normalized_query or self.original_query).strip()
+        ordered: list[str] = []
+        if anchor:
+            ordered.append(anchor)
+        if self.normalized_query and self.normalized_query not in ordered:
+            ordered.append(self.normalized_query)
+        for sq in self.sub_queries:
+            cleaned = sq.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+        for eq in self.expanded_queries:
+            cleaned = eq.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+        return ordered[: max(1, int(max_queries))]
 
 
 class QueryPlanner:
-    """0-LLM deterministic query planner with optional async LLM expander hook for deep mode."""
+    """0-LLM deterministic query planner with composable Rewrite, Expansion, Self-Query & HyDE hooks."""
 
     def __init__(
         self,
         *,
         max_sub_queries: int = 3,
         llm_expander: Callable[[str], Awaitable[list[str]]] | None = None,
+        rewriter: Any | None = None,
+        expander: Any | None = None,
+        self_query_extractor: Any | None = None,
+        hyde_generator: Any | None = None,
+        enable_self_query: bool = False,
     ) -> None:
         self._max_sub_queries = max(1, int(max_sub_queries))
         self._llm_expander = llm_expander
+        self._rewriter = rewriter
+        self._expander = expander
+        self._self_query = self_query_extractor
+        self._hyde = hyde_generator
+        self._enable_self_query = enable_self_query
 
     def plan_zero_llm(self, query: str) -> QueryPlan:
         normalized = " ".join(query.strip().split())
@@ -101,17 +138,57 @@ class QueryPlanner:
         else:
             intent = "factual"
 
+        expanded = self._expander.expand(normalized) if self._expander is not None else []
+        extracted_filter: dict[str, Any] | None = None
+        extracted_category: str | None = None
+        if self._self_query is not None and self._enable_self_query:
+            sq_res = self._self_query.extract_zero_llm(normalized)
+            if sq_res.extracted_filter is not None:
+                extracted_filter = sq_res.extracted_filter.model_dump(mode="json")
+            extracted_category = sq_res.extracted_category
+
         return QueryPlan(
             original_query=query,
             normalized_query=normalized,
             sub_queries=sub_queries[: self._max_sub_queries],
+            expanded_queries=expanded,
             exact_codes=exact_codes,
             intent=intent,
             llm_rewritten=False,
+            extracted_filter=extracted_filter,
+            extracted_category=extracted_category,
         )
 
-    async def plan(self, query: str, *, mode: Literal["auto", "fast", "deep"] = "auto") -> QueryPlan:
-        base = self.plan_zero_llm(query)
+    async def plan(
+        self,
+        query: str,
+        *,
+        mode: Literal["auto", "fast", "deep"] = "auto",
+        conversation_history: Sequence[tuple[str, str]] = (),
+    ) -> QueryPlan:
+        working_query = query
+        rewritten: str | None = None
+        if self._rewriter is not None:
+            candidate = await self._rewriter.rewrite(query, conversation_history=conversation_history)
+            if candidate and candidate != " ".join(query.strip().split()):
+                rewritten = candidate
+                working_query = candidate
+
+        base = self.plan_zero_llm(working_query)
+        updates: dict[str, Any] = {
+            "original_query": query,
+            "rewritten_query": rewritten,
+        }
+
+        if self._self_query is not None and self._enable_self_query:
+            sq_res = await self._self_query.extract(working_query)
+            updates["extracted_filter"] = (
+                sq_res.extracted_filter.model_dump(mode="json")
+                if sq_res.extracted_filter is not None
+                else None
+            )
+            updates["extracted_category"] = sq_res.extracted_category
+
         if mode == "deep" and self._llm_expander is not None:
             expanded = await self._llm_expander(base.normalized_query)
             merged = list(base.sub_queries)
@@ -119,8 +196,15 @@ class QueryPlanner:
                 cleaned = " ".join(item.strip().split())
                 if cleaned and cleaned not in merged and len(merged) < self._max_sub_queries:
                     merged.append(cleaned)
-            return base.model_copy(update={"sub_queries": merged, "llm_rewritten": True})
-        return base
+            updates["sub_queries"] = merged
+            updates["llm_rewritten"] = True
+
+        if self._hyde is not None:
+            hyde_doc = await self._hyde.generate(working_query, exact_codes=base.exact_codes)
+            if hyde_doc:
+                updates["hyde_document"] = hyde_doc
+
+        return base.model_copy(update=updates)
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +217,28 @@ class FilterPredicate(BaseModel):
 
     field: FilterField
     op: FilterOp
-    value: str | list[str]
+    value: FilterScalar | list[FilterScalar]
+
+    @field_validator("field")
+    @classmethod
+    def _validate_field_allowlist(cls, value: str) -> str:
+        if value in _CORE_FILTER_FIELDS or _ATTR_FIELD_RE.match(value):
+            return value
+        raise ValueError(
+            f"FILTER_FIELD_FORBIDDEN: {value!r} is not an allowed core field or safe `attr.<name>`."
+        )
+
+    @model_validator(mode="after")
+    def _validate_temporal_value(self) -> FilterPredicate:
+        if self.field == "updated_at" and self.op in ("eq", "neq", "gte", "lte"):
+            raw = str(self.value).strip()
+            try:
+                datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"FILTER_INVALID_TIMESTAMP: updated_at value {self.value!r} must be valid ISO-8601."
+                ) from exc
+        return self
 
 
 class FilterGroup(BaseModel):
@@ -158,7 +263,7 @@ def _validate_filter_bounds(group: FilterGroup, *, depth: int = 0, counter: list
         _validate_filter_bounds(sub, depth=depth + 1, counter=seen)
 
 
-def _extract_evidence_field(ev: RetrievedEvidence, field_name: FilterField) -> str:
+def _extract_evidence_field(ev: RetrievedEvidence, field_name: str) -> Any:
     chunk = ev.chunk
     if field_name == "category":
         return str(chunk.metadata.get("category", ""))
@@ -172,20 +277,54 @@ def _extract_evidence_field(ev: RetrievedEvidence, field_name: FilterField) -> s
         return chunk.taint_level.value
     if field_name == "updated_at":
         return chunk.updated_at.isoformat()
+    m = _ATTR_FIELD_RE.match(field_name)
+    if m:
+        attr_key = m.group(1)
+        attrs = chunk.metadata.get("attrs")
+        if isinstance(attrs, dict) and attr_key in attrs:
+            return attrs[attr_key]
+        return chunk.metadata.get(attr_key)
     return ""
+
+
+def _to_number(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        return float(str(val).strip())
+    except ValueError:
+        return None
 
 
 def _match_predicate(ev: RetrievedEvidence, pred: FilterPredicate) -> bool:
     actual = _extract_evidence_field(ev, pred.field)
-    if pred.op == "eq":
-        return actual == str(pred.value)
-    if pred.op == "neq":
-        return actual != str(pred.value)
+    if actual is None:
+        return False
+
+    if pred.op in ("eq", "neq"):
+        if isinstance(pred.value, (int, float)) and not isinstance(pred.value, bool):
+            a_num = _to_number(actual)
+            eq_res = a_num is not None and a_num == float(pred.value)
+        else:
+            eq_res = str(actual) == str(pred.value)
+        return eq_res if pred.op == "eq" else not eq_res
+
     if pred.op == "in":
-        allowed = pred.value if isinstance(pred.value, list) else [str(pred.value)]
-        return actual in allowed
+        allowed = pred.value if isinstance(pred.value, list) else [pred.value]
+        a_num = _to_number(actual)
+        for item in allowed:
+            if isinstance(item, (int, float)) and not isinstance(item, bool):
+                if a_num is not None and a_num == float(item):
+                    return True
+            elif str(actual) == str(item):
+                return True
+        return False
+
     if pred.op == "contains":
-        return str(pred.value).lower() in actual.lower()
+        return str(pred.value).lower() in str(actual).lower()
+
     if pred.op in ("gte", "lte"):
         if pred.field == "updated_at":
             try:
@@ -198,7 +337,12 @@ def _match_predicate(ev: RetrievedEvidence, pred: FilterPredicate) -> bool:
                 return lhs >= rhs if pred.op == "gte" else lhs <= rhs
             except ValueError:
                 return False
-        return actual >= str(pred.value) if pred.op == "gte" else actual <= str(pred.value)
+        if isinstance(pred.value, (int, float)) and not isinstance(pred.value, bool):
+            a_num = _to_number(actual)
+            if a_num is None:
+                return False
+            return a_num >= float(pred.value) if pred.op == "gte" else a_num <= float(pred.value)
+        return str(actual) >= str(pred.value) if pred.op == "gte" else str(actual) <= str(pred.value)
     return False
 
 
@@ -212,6 +356,11 @@ def evaluate_filter_ast(ev: RetrievedEvidence, ast: FilterGroup) -> bool:
     return all(outcomes) if ast.logic == "AND" else any(outcomes)
 
 
+def escape_sql_like_wildcards(value: str) -> str:
+    """Escape SQL LIKE/ILIKE metacharacters (`\\`, `%`, `_`) using `\\` as escape char."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def compile_filter_ast_sql(
     ast: FilterGroup,
     *,
@@ -223,24 +372,40 @@ def compile_filter_ast_sql(
     ph = "%s" if dialect == "postgres" else "?"
     params: list[Any] = []
 
+    def _resolve_col(field_name: str, *, numeric: bool) -> str:
+        if field_name in col_map:
+            return col_map[field_name]
+        m = _ATTR_FIELD_RE.match(field_name)
+        if not m:
+            raise ValueError(f"Unsupported filter field: {field_name!r}")
+        key = m.group(1)
+        if dialect == "postgres":
+            base_expr = f"c.metadata->'attrs'->>'{key}'"
+            return f"({base_expr})::double precision" if numeric else base_expr
+        base_expr = f"json_extract(c.metadata, '$.attrs.{key}')"
+        return f"CAST({base_expr} AS REAL)" if numeric else base_expr
+
     def _compile_group(group: FilterGroup) -> str:
         clauses: list[str] = []
         for pred in group.predicates:
-            col = col_map[pred.field]
+            is_num = isinstance(pred.value, (int, float)) and not isinstance(pred.value, bool)
+            col = _resolve_col(pred.field, numeric=is_num)
             if pred.op == "eq":
                 clauses.append(f"{col} = {ph}")
-                params.append(str(pred.value))
+                params.append(float(pred.value) if is_num else str(pred.value))  # type: ignore[arg-type]
             elif pred.op == "neq":
                 clauses.append(f"{col} <> {ph}")
-                params.append(str(pred.value))
+                params.append(float(pred.value) if is_num else str(pred.value))  # type: ignore[arg-type]
             elif pred.op == "contains":
+                col_str = _resolve_col(pred.field, numeric=False)
+                escaped = escape_sql_like_wildcards(str(pred.value))
                 if dialect == "postgres":
-                    clauses.append(f"{col} ILIKE {ph}")
+                    clauses.append(f"{col_str} ILIKE {ph} ESCAPE '\\'")
                 else:
-                    clauses.append(f"LOWER({col}) LIKE LOWER({ph})")
-                params.append(f"%{pred.value}%")
+                    clauses.append(f"LOWER({col_str}) LIKE LOWER({ph}) ESCAPE '\\'")
+                params.append(f"%{escaped}%")
             elif pred.op == "in":
-                vals = pred.value if isinstance(pred.value, list) else [str(pred.value)]
+                vals = pred.value if isinstance(pred.value, list) else [pred.value]
                 if not vals:
                     clauses.append("1 = 0")
                 elif dialect == "postgres":
@@ -252,10 +417,10 @@ def compile_filter_ast_sql(
                     params.extend(str(v) for v in vals)
             elif pred.op == "gte":
                 clauses.append(f"{col} >= {ph}")
-                params.append(str(pred.value))
+                params.append(float(pred.value) if is_num else str(pred.value))  # type: ignore[arg-type]
             elif pred.op == "lte":
                 clauses.append(f"{col} <= {ph}")
-                params.append(str(pred.value))
+                params.append(float(pred.value) if is_num else str(pred.value))  # type: ignore[arg-type]
         for sub in group.groups:
             sub_sql = _compile_group(sub)
             if sub_sql:
@@ -298,8 +463,13 @@ class ChunkHandleRegistry:
     def format_search_item(self, ev: RetrievedEvidence) -> dict[str, Any]:
         handle = self.register(ev)
         full = ev.chunk.content
-        truncated = len(full) > self._preview_chars
-        preview = full[: self._preview_chars] if truncated else full
+        compressed_raw = ev.chunk.metadata.get("compressed_content")
+        is_compressed = isinstance(compressed_raw, str) and bool(compressed_raw.strip())
+        display_source: str = (
+            compressed_raw if isinstance(compressed_raw, str) and compressed_raw.strip() else full
+        )
+        truncated = len(display_source) > self._preview_chars
+        preview = display_source[: self._preview_chars] if truncated else display_source
         item: dict[str, Any] = {
             "handle": handle,
             "doc_id": ev.chunk.doc_id,
@@ -310,16 +480,20 @@ class ChunkHandleRegistry:
             "artifact_hash": ev.artifact_hash,
             "line_range": f"{ev.chunk.start_line}-{ev.chunk.end_line}",
             "content": preview,
-            "truncated_preview": truncated,
+            "truncated_preview": truncated or is_compressed,
             "full_chars": len(full),
         }
-        if truncated:
+        if is_compressed:
+            item["context_compressed"] = True
+        if ev.chunk.metadata.get("rse_stitched"):
+            item["rse_stitched"] = True
+        if truncated or is_compressed:
             item["fetch_hint"] = f"Call kb_fetch(doc_id='{handle}') to inspect all {len(full)} chars."
         return item
 
 
 class RetrievalLedger(BaseModel):
-    """3-stage auditable retrieval ledger: candidates -> reranked -> cited."""
+    """3-stage auditable retrieval ledger (`recall slice`): candidates -> reranked -> cited."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -327,17 +501,37 @@ class RetrievalLedger(BaseModel):
     candidates: list[dict[str, Any]] = Field(default_factory=list)
     reranked: list[dict[str, Any]] = Field(default_factory=list)
     cited_chunk_ids: list[str] = Field(default_factory=list)
+    dropped_summary: dict[str, int] = Field(default_factory=dict)
+    prompt_digest: dict[str, Any] = Field(default_factory=dict)
+
+    def record_prompt_digest(self, question: str) -> None:
+        from hashlib import sha256
+
+        self.prompt_digest = {
+            "question_chars": len(question),
+            "question_sha256": sha256(question.encode("utf-8")).hexdigest()[:16],
+        }
+
+    def record_dropped(self, reason: str, count: int) -> None:
+        if count > 0:
+            self.dropped_summary[reason] = self.dropped_summary.get(reason, 0) + int(count)
 
     def record_candidates(self, items: Sequence[RetrievedEvidence], *, channel: str) -> None:
         for ev in items:
-            self.candidates.append(
-                {
-                    "chunk_id": ev.chunk.chunk_id,
-                    "doc_id": ev.chunk.doc_id,
-                    "channel": channel,
-                    "raw_score": round(ev.score, 6),
-                }
-            )
+            meta = ev.chunk.metadata
+            entry: dict[str, Any] = {
+                "chunk_id": ev.chunk.chunk_id,
+                "doc_id": ev.chunk.doc_id,
+                "channel": channel,
+                "raw_score": round(ev.score, 6),
+            }
+            for key in ("raw_dense_cosine", "raw_lexical_score", "pre_boost_score"):
+                if key in meta and meta[key] is not None:
+                    try:
+                        entry[key] = round(float(meta[key]), 6)
+                    except (TypeError, ValueError):
+                        continue
+            self.candidates.append(entry)
 
     def record_reranked(self, items: Sequence[RetrievedEvidence], *, registry: ChunkHandleRegistry) -> None:
         for ev in items:
@@ -348,6 +542,8 @@ class RetrievalLedger(BaseModel):
                     "doc_id": ev.chunk.doc_id,
                     "score": round(ev.score, 6),
                     "rerank_degraded": bool(ev.chunk.metadata.get("rerank_degraded", False)),
+                    "rse_stitched": bool(ev.chunk.metadata.get("rse_stitched", False)),
+                    "context_compressed": bool(ev.chunk.metadata.get("context_compressed", False)),
                 }
             )
 

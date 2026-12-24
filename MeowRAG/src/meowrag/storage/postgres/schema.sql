@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS meow_schema_versions (
     applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS store_metadata (
+    meta_key    TEXT        PRIMARY KEY,
+    meta_value  TEXT        NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- ---------------------------------------------------------------------------
 -- 1. Authoritative Documents Table
 -- ---------------------------------------------------------------------------
@@ -165,6 +171,7 @@ CREATE POLICY documents_tenant_acl_policy ON documents
         tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )
@@ -178,6 +185,7 @@ CREATE POLICY chunks_tenant_acl_policy ON chunks
         tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
         AND (
             'public' = ANY(acl_roles)
+            OR 'admin' = ANY(string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ','))
             OR acl_roles && string_to_array(coalesce(current_setting('app.acl_roles', true), ''), ',')
         )
     )

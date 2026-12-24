@@ -9,21 +9,31 @@ Prevents:
 
 from __future__ import annotations
 
+import contextlib
 from collections import OrderedDict, deque
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from meowrag.domain.context import RequestContext
-from meowrag.domain.models import ContentStatus, Document, TaintLevel, compute_sha256
+from meowrag.domain.models import Chunk, ContentStatus, Document, TaintLevel, compute_sha256
 from meowrag.domain.protocols import (
     DocumentParserProtocol,
     DocumentStore,
     EmbeddingProvider,
+    GraphOrTreeRetrieverProtocol,
+    MediaAssetStore,
     VectorIndex,
 )
 from meowrag.ingestion.chunking import chunk_markdown_document
 from meowrag.ingestion.embedding_guard import validate_finite_vectors
+from meowrag.ingestion.enricher import ChunkEnricherProtocol
+from meowrag.ingestion.hierarchical_chunker import chunk_parent_child, chunk_sentence_window
+from meowrag.ingestion.semantic_chunker import CoherenceSegmentMerger, SemanticChunker
+from meowrag.security.injection import detect_prompt_injection, strip_invisible_controls
+
+DLQAlertHook = Callable[["IngestionJob"], Awaitable[None] | None]
 
 
 @dataclass(slots=True)
@@ -41,6 +51,7 @@ class IngestionJob:
     max_attempts: int = 3
     fencing_token: int = 0
     last_error: str | None = None
+    raw_blob_uri: str | None = None
 
 
 class TenantIsolatedTaskQueue:
@@ -126,6 +137,14 @@ class TenantIsolatedTaskQueue:
         self.enqueue(job)
         return "requeued"
 
+    def pop_dlq_job(self, job_id: str) -> IngestionJob | None:
+        """Remove and return a specific failed job from DLQ for controlled replay."""
+        for idx, job in enumerate(self._dlq):
+            if job.job_id == job_id:
+                del self._dlq[idx]
+                return job
+        return None
+
 
 class IngestionWorker:
     """Async incremental ingestion worker with lease fencing & embed_before_replace."""
@@ -139,18 +158,69 @@ class IngestionWorker:
         doc_store: DocumentStore,
         vector_index: VectorIndex,
         max_cached_chunk_embeddings: int = 50_000,
+        chunk_strategy: Literal["recursive", "parent_child", "sentence_window", "semantic"] = "recursive",
+        chunk_max_tokens: int | None = None,
+        chunk_overlap_tokens: int = 0,
+        split_on_page_boundary: bool = True,
+        enricher: ChunkEnricherProtocol | None = None,
+        segment_merger: CoherenceSegmentMerger | None = None,
+        aux_indexers: Sequence[GraphOrTreeRetrieverProtocol] | None = None,
+        dlq_blob_store: MediaAssetStore | None = None,
+        on_dlq_alert: DLQAlertHook | None = None,
     ) -> None:
         self._queue = queue
         self._parser = parser
         self._embedding = embedding
         self._doc_store = doc_store
         self._vector_index = vector_index
+        self._chunk_strategy = chunk_strategy
+        self._chunk_max_tokens = chunk_max_tokens
+        self._chunk_overlap_tokens = max(0, int(chunk_overlap_tokens))
+        self._split_on_page_boundary = split_on_page_boundary
+        self._enricher = enricher
+        self._segment_merger = segment_merger
+        self._aux_indexers: list[GraphOrTreeRetrieverProtocol] = list(aux_indexers or ())
+        self._dlq_blob_store = dlq_blob_store
+        self._on_dlq_alert = on_dlq_alert
         # Track highest applied fencing token per (tenant_id, doc_id) to block stale split-brain writes (bounded LRU)
         self._applied_fencing: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._max_applied_fencing = 50_000
         # B-03: Bounded LRU chunk-level embedding cache keyed by (tenant_id, model_id, sha256(index_text))
         self._max_cached_chunk_embeddings = max(128, int(max_cached_chunk_embeddings))
         self._chunk_embedding_cache: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+
+    async def _build_chunks(self, doc: Document) -> list[Chunk]:
+        if self._chunk_strategy == "parent_child":
+            parent_toks = max(256, self._chunk_max_tokens or 768)
+            child_toks = max(64, min(160, parent_toks // 3))
+            chunks = chunk_parent_child(
+                doc,
+                parent_max_tokens=parent_toks,
+                child_max_tokens=child_toks,
+                child_overlap_tokens=self._chunk_overlap_tokens or 24,
+                split_on_page_boundary=self._split_on_page_boundary,
+            )
+        elif self._chunk_strategy == "sentence_window":
+            chunks = chunk_sentence_window(doc, window_sentences=2)
+        elif self._chunk_strategy == "semantic":
+            sem = SemanticChunker(
+                self._embedding,
+                max_tokens=self._chunk_max_tokens or 512,
+            )
+            chunks = await sem.chunk_document(doc)
+        else:
+            chunks = chunk_markdown_document(
+                doc,
+                max_tokens=self._chunk_max_tokens,
+                overlap_tokens=self._chunk_overlap_tokens,
+                split_on_page_boundary=self._split_on_page_boundary,
+            )
+
+        if self._segment_merger is not None and chunks:
+            chunks = await self._segment_merger.merge_chunks(chunks)
+        if self._enricher is not None and chunks:
+            chunks = await self._enricher.enrich(doc, chunks)
+        return chunks
 
     def _cache_get_vector(self, cache_key: tuple[str, str, str]) -> list[float] | None:
         vec = self._chunk_embedding_cache.get(cache_key)
@@ -171,6 +241,50 @@ class IngestionWorker:
             return None
         return await self._process_leased_job(job)
 
+    def list_dlq(self) -> list[dict[str, Any]]:
+        """List DLQ jobs with safe metadata (never exposing raw_bytes)."""
+        return [
+            {
+                "job_id": j.job_id,
+                "tenant_id": j.tenant_id,
+                "doc_id": j.doc_id,
+                "title": j.title,
+                "filename": j.filename,
+                "attempts": j.attempts,
+                "max_attempts": j.max_attempts,
+                "last_error": j.last_error,
+                "replayable": bool(j.raw_blob_uri),
+                "raw_blob_uri": j.raw_blob_uri,
+            }
+            for j in self._queue.dlq
+        ]
+
+    async def replay_dlq_job(self, job_id: str) -> dict[str, Any] | None:
+        """Restore a DLQ job's payload from `dlq_blob_store` and re-execute ingestion."""
+        job = self._queue.pop_dlq_job(job_id)
+        if job is None:
+            return None
+        if not job.raw_bytes:
+            if not job.raw_blob_uri or self._dlq_blob_store is None:
+                self._queue._dlq.append(job)
+                raise ValueError(
+                    f"DLQ job {job_id!r} cannot be replayed because no persisted raw_blob_uri is available."
+                )
+            asset_id = f"dlq_{job.job_id}.bin"
+            restored = await self._dlq_blob_store.get_asset(job.tenant_id, asset_id)
+            if restored is None:
+                self._queue._dlq.append(job)
+                raise ValueError(f"DLQ payload asset {asset_id!r} missing from dlq_blob_store.")
+            job.raw_bytes = restored[0]
+        job.attempts = 0
+        job.last_error = None
+        self._queue.enqueue(job)
+        res = await self.process_job(job.job_id)
+        if res and res.get("action") == "indexed" and self._dlq_blob_store is not None and job.raw_blob_uri:
+            with contextlib.suppress(Exception):
+                await self._dlq_blob_store.delete_asset(job.tenant_id, f"dlq_{job.job_id}.bin")
+        return res
+
     async def process_job(self, job_id: str) -> dict[str, Any] | None:
         """Process one specific job_id directly (isolated from other tenants' queued work)."""
         job = self._queue.lease_job(job_id)
@@ -181,13 +295,25 @@ class IngestionWorker:
     async def _process_leased_job(self, job: IngestionJob) -> dict[str, Any]:
         doc_key = (job.tenant_id, job.doc_id)
         try:
-            text, parse_meta = await self._parser.parse_bytes(
+            raw_text, parse_meta = await self._parser.parse_bytes(
                 job.raw_bytes,
                 filename=job.filename,
                 strip_metadata=True,
             )
+            text = strip_invisible_controls(raw_text)
             if not text.strip():
                 raise ValueError(f"Parsed document {job.doc_id!r} produced empty text.")
+
+            parse_meta = dict(parse_meta)
+            parse_meta["invisible_controls_stripped"] = text != raw_text
+            effective_taint = job.taint_level
+            inj_hit = detect_prompt_injection(text)
+            if inj_hit is not None:
+                effective_taint = TaintLevel.UNTRUSTED
+                parse_meta["indirect_injection_detected"] = True
+                parse_meta["injection_match"] = inj_hit[:64]
+            else:
+                parse_meta.setdefault("indirect_injection_detected", False)
 
             content_hash = compute_sha256(text)
             ctx = RequestContext(
@@ -196,7 +322,7 @@ class IngestionWorker:
                 acl_roles=job.acl_roles | {"public"},
             )
 
-            # A-15: Skip ONLY when content AND title/category/acl_roles are ALL unchanged!
+            # A-15: Skip ONLY when content AND title/category/acl_roles/taint_level are ALL unchanged!
             existing = await self._doc_store.get_document(ctx, job.doc_id)
             if (
                 existing is not None
@@ -204,12 +330,14 @@ class IngestionWorker:
                 and existing.title == job.title
                 and existing.category == job.category
                 and existing.acl_roles == job.acl_roles
+                and existing.taint_level == effective_taint
             ):
                 self._queue.ack(job.job_id)
                 return {
                     "job_id": job.job_id,
                     "doc_id": job.doc_id,
                     "action": "skipped_unchanged",
+                    "taint_level": effective_taint.value,
                     "chunks": 0,
                 }
 
@@ -235,10 +363,28 @@ class IngestionWorker:
                 version=next_version,
                 content_hash=content_hash,
                 status=status,
-                taint_level=job.taint_level,
+                taint_level=effective_taint,
                 metadata={"parse_meta": parse_meta},
             )
-            chunks = chunk_markdown_document(doc)
+            chunks = await self._build_chunks(doc)
+
+            # B-03 / B-04: Pre-warm persistent chunk embeddings from doc_store so restarts still skip unchanged chunks!
+            if existing is not None:
+                get_chunks_fn = getattr(self._doc_store, "get_document_chunks", None)
+                if callable(get_chunks_fn):
+                    prior_chunks_res = get_chunks_fn(ctx, job.doc_id)
+                    prior_chunks = (
+                        await prior_chunks_res
+                        if hasattr(prior_chunks_res, "__await__")
+                        else prior_chunks_res
+                    )
+                    for old_ch in prior_chunks or []:
+                        old_vec = getattr(old_ch, "embedding", None)
+                        if isinstance(old_vec, list) and len(old_vec) == self._embedding.dimension:
+                            old_text = str(getattr(old_ch, "index_text", "") or getattr(old_ch, "content", ""))
+                            if old_text:
+                                old_key = (job.tenant_id, self._embedding.model_id, compute_sha256(old_text))
+                                self._cache_put_vector(old_key, old_vec)
 
             # B-03 embed_before_replace + chunk-level incremental embedding reuse by sha256(index_text)
             vectors_by_idx: list[list[float] | None] = [None] * len(chunks)
@@ -281,6 +427,11 @@ class IngestionWorker:
 
             await self._doc_store.upsert_document(doc, embedded_chunks)
             await self._vector_index.upsert_chunks(embedded_chunks)
+            for aux in self._aux_indexers:
+                try:
+                    await aux.index_document(ctx, doc, embedded_chunks)
+                except Exception:
+                    continue
             self._applied_fencing[doc_key] = job.fencing_token
             self._applied_fencing.move_to_end(doc_key)
             while len(self._applied_fencing) > self._max_applied_fencing:
@@ -292,15 +443,39 @@ class IngestionWorker:
                 "action": "indexed",
                 "version": next_version,
                 "status": status.value,
+                "taint_level": effective_taint.value,
                 "chunks": len(embedded_chunks),
                 "reused_chunk_embeddings": reused_count,
                 "embedded_chunks": newly_embedded_count,
             }
         except Exception as exc:
-            outcome = self._queue.nack(job.job_id, f"{type(exc).__name__}: {exc}")
+            err_msg = f"{type(exc).__name__}: {exc}"
+            # If this failure exhausts retry budget, spill raw_bytes to dlq_blob_store BEFORE nack clears memory
+            will_dlq = job.attempts >= job.max_attempts
+            if will_dlq and job.raw_bytes and self._dlq_blob_store is not None:
+                try:
+                    asset_uri, _ = await self._dlq_blob_store.put_asset(
+                        job.tenant_id,
+                        f"dlq_{job.job_id}.bin",
+                        job.raw_bytes,
+                        mime_type="application/octet-stream",
+                        metadata={"doc_id": job.doc_id, "filename": job.filename},
+                    )
+                    job.raw_blob_uri = asset_uri
+                except Exception:
+                    pass
+            outcome = self._queue.nack(job.job_id, err_msg)
+            if outcome == "dlq" and self._on_dlq_alert is not None:
+                try:
+                    alert_res = self._on_dlq_alert(job)
+                    if alert_res is not None:
+                        await alert_res
+                except Exception:
+                    pass
             return {
                 "job_id": job.job_id,
                 "doc_id": job.doc_id,
                 "action": outcome,
                 "error": str(exc),
+                "replayable": bool(job.raw_blob_uri),
             }

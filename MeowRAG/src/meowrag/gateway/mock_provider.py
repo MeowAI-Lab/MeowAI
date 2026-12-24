@@ -68,8 +68,22 @@ class MockEmbeddingProvider:
         return vectors
 
 
+_MOCK_EXACT_SYMBOL_RE = re.compile(
+    r"(?:\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b|\b(?:ORD|ERR|SKU|ITEM|TK)[-_]?[A-Z0-9]{2,}\b|\bv\d+(?:\.\d+){1,2}\b)",
+    re.IGNORECASE,
+)
+_MOCK_NEGATION_RE = re.compile(
+    r"(?:不能|不可|禁止|切勿|严禁|危害|风险|缺点|\b(?:cannot|can't|avoid|prohibit|never|not|risk|harm)\b)",
+    re.IGNORECASE,
+)
+_MOCK_POSITIVE_ONLY_RE = re.compile(
+    r"(?:好处|优点|推荐|益处|最佳|\b(?:benefit|advantage|recommend|great\s+for)\b)",
+    re.IGNORECASE,
+)
+
+
 class MockRerankerProvider:
-    """Deterministic lexical-overlap + exact-code boost reranker."""
+    """Deterministic lexical-overlap + exact-symbol boost + polarity-aware offline reranker."""
 
     def __init__(self, *, model_id: str = "mock-rerank-v1") -> None:
         self.model_id = model_id
@@ -82,13 +96,24 @@ class MockRerankerProvider:
         top_k: int,
     ) -> list[RetrievedEvidence]:
         q_tokens = set(_tokenize_cjk_and_words(query))
-        exact_codes = re.findall(r"[A-Z]{2,}(?:-[A-Z0-9]+)+", query)
+        exact_codes = [m.group(0).lower() for m in _MOCK_EXACT_SYMBOL_RE.finditer(query)]
+        query_has_negation = bool(_MOCK_NEGATION_RE.search(query))
         scored: list[RetrievedEvidence] = []
         for item in items:
-            c_tokens = set(_tokenize_cjk_and_words(f"{item.chunk.title} {item.chunk.content}"))
+            full_text = f"{item.chunk.title} {item.chunk.content}"
+            full_lower = full_text.lower()
+            c_tokens = set(_tokenize_cjk_and_words(full_text))
             overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens))
-            code_boost = 0.35 if any(code in item.chunk.content for code in exact_codes) else 0.0
-            combined = min(1.0, 0.45 * item.score + 0.55 * overlap + code_boost)
+            code_boost = 0.35 if any(code in full_lower for code in exact_codes) else 0.0
+            # Mild polarity conflict penalty simulating Cross-Encoder negation awareness
+            polarity_penalty = 0.0
+            if (
+                query_has_negation
+                and _MOCK_POSITIVE_ONLY_RE.search(full_text)
+                and not _MOCK_NEGATION_RE.search(full_text)
+            ):
+                polarity_penalty = 0.25
+            combined = max(0.0, min(1.0, 0.45 * item.score + 0.55 * overlap + code_boost - polarity_penalty))
             scored.append(
                 item.model_copy(
                     update={"score": round(combined, 6), "source_engine": f"{item.source_engine}+rerank"}
@@ -166,12 +191,17 @@ class MockLLMProvider:
                     thinking_blocks=[{"type": "thinking", "signature": "sig_mock_turn1", "thinking": "retrieve_first"}],
                 )
 
-        # Synthesize grounded answer from tool JSON payloads
+        # Synthesize grounded answer from tool JSON payloads (handles both plain JSON & XML-fenced JSON)
         citations: list[Citation] = []
         snippets: list[str] = []
         for tm in reversed(tool_messages):
+            raw_body = tm.content.strip()
+            if raw_body.startswith("<untrusted_"):
+                inner_lines = raw_body.splitlines()
+                if len(inner_lines) >= 3:
+                    raw_body = "\n".join(inner_lines[1:-1]).strip()
             try:
-                payload = json.loads(tm.content)
+                payload = json.loads(raw_body)
             except json.JSONDecodeError:
                 continue
             items = payload.get("items") or payload.get("matches") or []

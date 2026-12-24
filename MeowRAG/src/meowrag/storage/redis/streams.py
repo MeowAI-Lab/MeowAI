@@ -135,3 +135,127 @@ class RedisEventStore:
                 )
             )
         return out
+
+
+class RedisStreamIngestionQueue:
+    """Durable Redis 8 Streams ingestion MQ using XREADGROUP, XAUTOCLAIM, and a dedicated DLQ stream.
+
+    Accepts any async Redis client implementing `xadd`, `xgroup_create`, `xreadgroup`,
+    `xautoclaim`, `xack`, and `xrange` (duck-typed for zero-Docker offline testing).
+    """
+
+    def __init__(
+        self,
+        redis_client: Any,
+        *,
+        stream_key: str = "meowrag:ingest:jobs",
+        dlq_stream_key: str = "meowrag:ingest:dlq",
+        group_name: str = "meowrag_workers",
+        consumer_name: str = "worker_1",
+        max_stream_len: int = 50_000,
+    ) -> None:
+        self._redis = redis_client
+        self._stream_key = stream_key
+        self._dlq_key = dlq_stream_key
+        self._group = group_name
+        self._consumer = consumer_name
+        self._max_len = max(100, int(max_stream_len))
+
+    @staticmethod
+    def _decode(val: Any) -> str:
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        return str(val)
+
+    async def ensure_group(self) -> None:
+        try:
+            await self._redis.xgroup_create(self._stream_key, self._group, id="0", mkstream=True)
+        except Exception as exc:
+            if "BUSYGROUP" not in str(exc):
+                raise
+
+    async def enqueue(self, payload: dict[str, Any]) -> str:
+        fields = {"payload": json.dumps(payload, ensure_ascii=False)}
+        entry_id = await self._redis.xadd(
+            self._stream_key,
+            fields,
+            maxlen=self._max_len,
+            approximate=True,
+        )
+        return self._decode(entry_id)
+
+    async def lease_batch(self, *, count: int = 1, block_ms: int = 0) -> list[tuple[str, dict[str, Any]]]:
+        raw = await self._redis.xreadgroup(
+            self._group,
+            self._consumer,
+            {self._stream_key: ">"},
+            count=max(1, int(count)),
+            block=max(0, int(block_ms)),
+        )
+        out: list[tuple[str, dict[str, Any]]] = []
+        for _stream, entries in raw or []:
+            for entry_id, fields in entries:
+                raw_json = fields.get(b"payload") if b"payload" in fields else fields.get("payload")
+                if raw_json is not None:
+                    out.append((self._decode(entry_id), json.loads(self._decode(raw_json))))
+        return out
+
+    async def claim_stale(
+        self,
+        *,
+        min_idle_ms: int = 60_000,
+        count: int = 10,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Reclaim crashed/timed-out consumer messages via Redis XAUTOCLAIM."""
+        res = await self._redis.xautoclaim(
+            self._stream_key,
+            self._group,
+            self._consumer,
+            min_idle_time=max(1, int(min_idle_ms)),
+            start_id="0-0",
+            count=max(1, int(count)),
+        )
+        # redis-py returns (next_start_id, [(entry_id, fields), ...], deleted_ids)
+        entries = res[1] if isinstance(res, (list, tuple)) and len(res) >= 2 else []
+        out: list[tuple[str, dict[str, Any]]] = []
+        for entry_id, fields in entries:
+            raw_json = fields.get(b"payload") if b"payload" in fields else fields.get("payload")
+            if raw_json is not None:
+                out.append((self._decode(entry_id), json.loads(self._decode(raw_json))))
+        return out
+
+    async def ack(self, entry_id: str) -> int:
+        return int(await self._redis.xack(self._stream_key, self._group, entry_id))
+
+    async def move_to_dlq(self, entry_id: str, payload: dict[str, Any], *, error: str) -> str:
+        dlq_fields = {
+            "source_entry_id": entry_id,
+            "error": error[:1000],
+            "failed_at": datetime.now(UTC).isoformat(),
+            "payload": json.dumps(payload, ensure_ascii=False),
+        }
+        dlq_id = await self._redis.xadd(
+            self._dlq_key,
+            dlq_fields,
+            maxlen=self._max_len,
+            approximate=True,
+        )
+        await self.ack(entry_id)
+        return self._decode(dlq_id)
+
+    async def list_dlq(self, *, count: int = 50) -> list[dict[str, Any]]:
+        raw = await self._redis.xrange(self._dlq_key, min="-", max="+", count=max(1, int(count)))
+        out: list[dict[str, Any]] = []
+        for entry_id, fields in raw or []:
+            raw_json = fields.get(b"payload") if b"payload" in fields else fields.get("payload")
+            err = fields.get(b"error") if b"error" in fields else fields.get("error", "")
+            failed_at = fields.get(b"failed_at") if b"failed_at" in fields else fields.get("failed_at", "")
+            out.append(
+                {
+                    "dlq_entry_id": self._decode(entry_id),
+                    "error": self._decode(err),
+                    "failed_at": self._decode(failed_at),
+                    "payload": json.loads(self._decode(raw_json)) if raw_json is not None else {},
+                }
+            )
+        return out
