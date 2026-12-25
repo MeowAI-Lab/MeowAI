@@ -14,6 +14,10 @@ from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from meowcore.governance import StandardKillSwitchController, StandardKillSwitchLevel
+from meowcore.shell_guard import ShellAstGuard as _CoreShellAstGuard
+from meowcore.shell_guard import ShellDecision as _CoreShellDecision
+from meowcore.tombstone_store import SqliteTombstoneRecordStore
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.domain.errors import (
@@ -35,11 +39,25 @@ class KillSwitchLevel(StrEnum):
 
 
 class RuntimeControlPlane:
+    """Kill Switch & Tool Shedding plane backed by `meowcore.governance.StandardKillSwitchController`."""
+
+    _TO_STD: dict[KillSwitchLevel, StandardKillSwitchLevel] = {
+        KillSwitchLevel.NORMAL: StandardKillSwitchLevel.NORMAL,
+        KillSwitchLevel.TOOL_SHEDDING: StandardKillSwitchLevel.TOOL_SHEDDING,
+        KillSwitchLevel.HUMAN_FALLBACK: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+        KillSwitchLevel.GLOBAL_KILL: StandardKillSwitchLevel.GLOBAL_KILL,
+    }
+
     def __init__(self) -> None:
         self.level = KillSwitchLevel.NORMAL
         self.reason = ""
         self.shed_tools: set[str] = set()
         self.shed_lanes: set[str] = set()
+        self._controller = StandardKillSwitchController()
+
+    @property
+    def standard_level(self) -> StandardKillSwitchLevel:
+        return self._TO_STD[self.level]
 
     def set_level(
         self,
@@ -52,12 +70,14 @@ class RuntimeControlPlane:
         self.reason = reason
         if shed_lanes is not None:
             self.shed_lanes = {s.strip() for s in shed_lanes if s and s.strip()}
+        self._controller.update(level=self._TO_STD[level], reason=reason, shed_lanes=shed_lanes)
 
     def restore_all(self) -> None:
         self.level = KillSwitchLevel.NORMAL
         self.reason = ""
         self.shed_tools.clear()
         self.shed_lanes.clear()
+        self._controller.update(level=StandardKillSwitchLevel.NORMAL, reason="restore_all")
 
     def assert_model_allowed(self) -> None:
         if self.level in (KillSwitchLevel.GLOBAL_KILL, KillSwitchLevel.HUMAN_FALLBACK):
@@ -318,6 +338,19 @@ class ShellAstGuard:
         return idx, None
 
     def inspect_command(self, command: str) -> PolicyDecision:
+        # Delegate shared destructive git/shell checks (`git reset --hard`, `git checkout --`, `git clean -f`) to MeowCore
+        core_res = _CoreShellAstGuard().evaluate(command)
+        if core_res.decision == _CoreShellDecision.DENY and core_res.reason in (
+            "DESTRUCTIVE_GIT_RESET_HARD",
+            "DESTRUCTIVE_GIT_CHECKOUT_DISCARD",
+            "DESTRUCTIVE_GIT_CLEAN_FD",
+        ):
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id=core_res.reason,
+                reason=core_res.reason,
+                bypass_immune=True,
+            )
         bad, rule_id, reason = self._has_forbidden_syntax(command)
         if bad:
             return PolicyDecision(action=PolicyAction.DENY, rule_id=rule_id, reason=reason, bypass_immune=True)
@@ -510,11 +543,23 @@ class DualAuthorityReceiptVerifier:
         registry: PinnedKeyRegistry,
         expected_policy_version: str = "1.0",
         clock: ClockPort | None = None,
+        sqlite_path: str | Path | None = None,
+        backing_store: SqliteTombstoneRecordStore | None = None,
     ) -> None:
         self.registry = registry
         self.expected_policy_version = expected_policy_version
         self._clock = clock or SystemClock()
         self._consumed: set[str] = set()
+        self._owns_store = backing_store is None and sqlite_path is not None
+        self._store: SqliteTombstoneRecordStore | None = (
+            backing_store
+            if backing_store is not None
+            else (SqliteTombstoneRecordStore(sqlite_path) if sqlite_path is not None else None)
+        )
+
+    def close(self) -> None:
+        if self._owns_store and self._store is not None:
+            self._store.close()
 
     def _verify_one(
         self,
@@ -560,6 +605,12 @@ class DualAuthorityReceiptVerifier:
             raise ReceiptVerificationError("Idempotency key mismatch", error_code="IDEM_MISMATCH")
         if action.idempotency_key in self._consumed:
             raise ReceiptVerificationError("Receipt replay blocked", error_code="REPLAY")
+        if self._store is not None and not self._store.mark_dedup_once(
+            namespace="dual_authority_receipts",
+            marker_id=action.idempotency_key,
+        ):
+            self._consumed.add(action.idempotency_key)
+            raise ReceiptVerificationError("Receipt replay blocked (persistent tombstone)", error_code="REPLAY")
         self._consumed.add(action.idempotency_key)
         if len(self._consumed) > 50_000:
             # Bound memory while preserving recent replay protection

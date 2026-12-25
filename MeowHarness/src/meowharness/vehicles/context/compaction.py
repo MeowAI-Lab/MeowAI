@@ -6,8 +6,10 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
+from meowcore.cache_monitor import ArtifactOffloader, PromptCachePolicyManager
 from meowcore.compaction import (
     build_structured_compaction_summary,
     estimate_messages_tokens_cjk,
@@ -74,13 +76,32 @@ def build_provider_cache_hints(
 
 @dataclass(slots=True)
 class CacheHealthMonitor:
-    """Audits prefix stability (startsRequestSeries), hit-rate cliffs, and cold-cache reheat cost."""
+    """Audits prefix byte stability (via `meowcore.cache_monitor.PromptCachePolicyManager`), hit cliffs & reheat cost."""
 
     drop_threshold: float = 0.20
     last_prefix_hash: str | None = None
     last_hit_ratio: float | None = None
     prefix_breaks: int = 0
     alerts: list[dict[str, Any]] = field(default_factory=list)
+    _core_mgr: PromptCachePolicyManager = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._core_mgr = PromptCachePolicyManager(cliff_drop_threshold=self.drop_threshold)
+
+    def check_prefix_bytes(self, serialized_prefix: bytes | str) -> tuple[bool, int | None]:
+        """Byte-level consecutive prefix diff guard returning `(mutated, first_diff_byte)`."""
+        audit = self._core_mgr.audit_turn(
+            serialized_prefix=serialized_prefix,
+            input_tokens=0,
+            cache_read_tokens=0,
+        )
+        if audit.prefix_mutated:
+            self.prefix_breaks += 1
+            self.alerts.append(
+                {"kind": "prefix_byte_mutation", "first_diff_byte": audit.first_diff_byte, "sha256": audit.prefix_sha256[:12]}
+            )
+        self.last_prefix_hash = audit.prefix_sha256
+        return audit.prefix_mutated, audit.first_diff_byte
 
     def check_prefix(self, *, system_text: str, sorted_tool_names: tuple[str, ...]) -> bool:
         fp = sha256_hex({"system": system_text, "tools": list(sorted_tool_names)})
@@ -120,17 +141,41 @@ class CacheHealthMonitor:
 
 @dataclass(slots=True)
 class SpillStore:
+    """Disk-capable `.task_outputs/` + TTL spill store backed by `meowcore.cache_monitor.ArtifactOffloader`."""
+
+    base_dir: Path | None = None
+    ttl_seconds: float = 3600.0
     _blobs: dict[str, str] = field(default_factory=dict)
+    _offloader: ArtifactOffloader | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.base_dir is not None:
+            self._offloader = ArtifactOffloader(
+                self.base_dir,
+                char_threshold=100,
+                ttl_seconds=self.ttl_seconds,
+            )
 
     def spill(self, content: str, *, preview_chars: int = 2000) -> dict[str, Any]:
         digest = sha256_hex(content)
         self._blobs[digest] = content
-        return {
+        disk_path: str | None = None
+        if self._offloader is not None:
+            _, art = self._offloader.offload_if_oversized(content, prefix="task_out")
+            if art is not None:
+                disk_path = str(art.path)
+        out: dict[str, Any] = {
             "persisted_output": f'<persisted-output sha256="{digest}" chars="{len(content)}">',
             "sha256": digest,
             "total_chars": len(content),
             "preview": slice_unicode_safe(content, preview_chars),
         }
+        if disk_path is not None:
+            out["disk_path"] = disk_path
+        return out
+
+    def sweep_expired(self, *, now_epoch: float | None = None) -> int:
+        return self._offloader.sweep_expired(now_epoch=now_epoch) if self._offloader is not None else 0
 
     def read_range(self, digest: str, *, start_line: int = 1, limit_lines: int = 100) -> str:
         raw = self._blobs[digest]
@@ -139,6 +184,39 @@ class SpillStore:
         lines = raw.splitlines()
         s = max(0, start_line - 1)
         return "\n".join(lines[s : s + max(1, limit_lines)])
+
+
+@dataclass(frozen=True, slots=True)
+class GSSCContextBuilder:
+    """GSSC 6-drawer prompt assembler preserving immutable static head & appending dynamic `@file` / Todo Recap at tail."""
+
+    system_static: str
+    tools_manifest: str = ""
+    repo_map_snapshot: str = ""
+    rules_and_skills_l1: str = ""
+
+    def build_static_prefix(self) -> str:
+        """Drawers 1-4 (immutable KV-cacheable static & semi-static head)."""
+        parts = [p.strip() for p in (self.system_static, self.tools_manifest, self.repo_map_snapshot, self.rules_and_skills_l1) if p.strip()]
+        return "\n\n".join(parts)
+
+    def build_dynamic_tail(
+        self,
+        *,
+        user_turn: str,
+        at_file_pointers: Sequence[str] = (),
+        todo_recap: str = "",
+        team_clock: str = "",
+    ) -> str:
+        """Drawers 5-6 (tail-only dynamic reminders, `@file` lazy pointers & Todo Recap)."""
+        blocks: list[str] = [user_turn]
+        for fpath in at_file_pointers:
+            blocks.append(f"<system-reminder>Referenced file pointer: @{fpath} (call read_file before editing)</system-reminder>")
+        if todo_recap.strip():
+            blocks.append(todo_recap.strip())
+        if team_clock.strip():
+            blocks.append(team_clock.strip())
+        return "\n".join(blocks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +311,8 @@ class ContextCompactionEngine:
         context_token_watermark: int = 80_000,
         sawtooth_clear_every: int = 5,
         sawtooth_stale_bytes: int = 65_536,
+        spill_dir: Path | None = None,
+        transcripts_archive_dir: Path | None = None,
     ) -> None:
         self.max_single_tool_chars = max_single_tool_chars
         self.snip_trigger_messages = snip_trigger_messages
@@ -241,12 +321,37 @@ class ContextCompactionEngine:
         self.context_token_watermark = context_token_watermark
         self.sawtooth_clear_every = max(1, sawtooth_clear_every)
         self.sawtooth_stale_bytes = sawtooth_stale_bytes
-        self.spill_store = SpillStore()
+        self.spill_store = SpillStore(base_dir=spill_dir)
+        self.transcripts_archive_dir = transcripts_archive_dir
         self.cache_monitor = CacheHealthMonitor()
         self.sidecars: dict[str, CompactionSidecar] = {}
         self.underestimate_factor: float = 1.0
         self._last_full_tokens: int = 0
         self._stale_bytes: int = 0
+
+    def will_compact(self, messages: Sequence[Message]) -> bool:
+        """Return True if the next prepare_messages() call will trigger snip or sidecar history compaction."""
+        cur = truncate_to_last_compaction(messages)
+        if len(cur) >= self.snip_trigger_messages:
+            return True
+        est = max(self.estimate_tokens(cur), self._last_full_tokens)
+        return est >= self.context_token_watermark and len(cur) > 4
+
+    def _archive_transcript_exclusive(self, messages: Sequence[Message], *, summary_id: str) -> Path | None:
+        """Archive pre-compaction turns in exclusive `'x'` mode (`.transcripts/*.jsonl`), never overwriting."""
+        if self.transcripts_archive_dir is None:
+            return None
+        self.transcripts_archive_dir.mkdir(parents=True, exist_ok=True)
+        seq = 0
+        while True:
+            cand = self.transcripts_archive_dir / f"transcript_{summary_id}_{seq}.jsonl"
+            try:
+                with cand.open("x", encoding="utf-8") as fh:
+                    for m in messages:
+                        fh.write(m.model_dump_json() + "\n")
+                return cand
+            except FileExistsError:
+                seq += 1
 
     def estimate_tokens(self, messages: Sequence[Message]) -> int:
         return estimate_messages_tokens_cjk(messages, underestimate_factor=self.underestimate_factor)
@@ -307,22 +412,28 @@ class ContextCompactionEngine:
         return out
 
     def compact_history_sidecar(self, messages: Sequence[Message], *, summary_id: str) -> list[Message]:
-        fp = sha256_hex([(m.role, m.content) for m in messages])
+        # Anti-recursive-summary guard: never recursively summarize prior compact summaries!
+        non_summary_msgs = [m for m in messages if not m.message_id.startswith("compact_summary_")]
+        first_user_q = next((m.content for m in non_summary_msgs if m.role == "user"), "")
+        fp = sha256_hex([(m.role, m.content) for m in non_summary_msgs])
         if fp not in self.sidecars:
-            structured = build_structured_compaction_summary(messages)
+            self._archive_transcript_exclusive(non_summary_msgs, summary_id=summary_id)
+            structured = build_structured_compaction_summary(non_summary_msgs)
+            rendered = structured.render_xml()
+            if first_user_q and "<original_question>" not in rendered:
+                rendered = f"<original_question>{first_user_q[:500]}</original_question>\n{rendered}"
             self.sidecars[fp] = CompactionSidecar(
                 prefix_fingerprint=fp,
                 summary_message=Message(
                     message_id=f"compact_summary_{summary_id}",
                     role="developer",
-                    content=structured.render_xml(),
+                    content=rendered,
                 ),
-                original_count=len(messages),
+                original_count=len(non_summary_msgs),
             )
         sidecar = self.sidecars[fp]
         sys_prefix = [m for m in messages if m.role == "system"]
         pinned_keep = [m for m in messages if m.pinned and m.role != "system"]
-        # Keep only unpinned trailing user messages (never sever assistant(tool_calls)/tool pairs)
         tail_user = [
             m for m in messages[-2:]
             if m.role == "user" and not m.pinned and not m.tool_calls and m.tool_result is None

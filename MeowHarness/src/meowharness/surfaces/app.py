@@ -12,6 +12,7 @@ from meowcore.http_ops import (
     MCPBearerAuthMiddleware,
     install_standard_http_governance,
 )
+from meowcore.protocol import StreamingBodyLimitMiddleware
 
 from meowharness.config import HarnessSettings
 from meowharness.surfaces.mcp_server import build_mcp_server
@@ -27,6 +28,7 @@ def create_app(
     allowed_hosts: frozenset[str] | None = None,
     rate_limit_rpm: int | None = None,
     settings: HarnessSettings | None = None,
+    max_body_bytes: int = 2_000_000,
 ) -> FastAPI:
     resolved_settings = settings or (service.settings if service is not None else HarnessSettings())
     svc = service or MeowHarnessService(settings=resolved_settings)
@@ -44,6 +46,7 @@ def create_app(
         await svc.aclose()
 
     app = FastAPI(title="MeowHarness Pure-Harness Service", version="0.1.0", lifespan=_lifespan)
+    app.add_middleware(StreamingBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(
         MCPBearerAuthMiddleware,
         verifier=svc.oauth.verify,

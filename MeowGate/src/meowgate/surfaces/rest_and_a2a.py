@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from meowcore.config_base import resolve_strict_environment, validate_production_secret
-from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
+from meowcore.governance import StandardKillSwitchLevel
 from meowcore.protocol import (
     BearerAuthError,
     KillSwitchPayload,
@@ -80,6 +80,44 @@ class SubmitBatchApiRequest(BaseModel):
     model: str = "fast-mini"
     system_prompt: str = "Classify each enterprise ticket into strict JSON."
     items: list[BatchItemRequest]
+
+
+class DecideApiRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    options: list[str] = Field(min_length=1)
+    system_rubric: str = "Classify strictly into one option letter."
+    abstain_label: str = "insufficient_evidence"
+
+
+class OnlineBatchApiRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    items: list[BatchItemRequest]
+
+
+class BatchAdviseApiRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    item_count: int = Field(ge=1)
+    shared_prefix_tokens: int = Field(ge=0)
+    per_item_dynamic_tokens: int = Field(ge=0)
+    per_item_output_tokens: int = Field(ge=0)
+    sla_hours: float = Field(default=24.0, gt=0.0)
+
+
+class PipelineApiRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    mime_type: str = "text/plain"
+    document_text: str | None = None
+    decision_options: list[str] | None = None
+    rubric: str | None = None
+    expected_reference: str | None = None
+    fail_mode: FailMode = FailMode.CLOSED
 
 
 class KillSwitchApiRequest(BaseModel):
@@ -202,11 +240,7 @@ def build_rest_router(
     @router.get("/healthz")
     @router.get("/v1/health")
     async def health() -> dict[str, Any]:
-        ks_level = (
-            "global_kill"
-            if sidecar.kill_switch.global_kill
-            else ("tool_shedding" if sidecar.kill_switch.shed_lanes else "normal")
-        )
+        ks_level = sidecar.kill_switch.standard_level.value
         return {
             "status": "ok",
             "service": "MeowGate",
@@ -218,6 +252,7 @@ def build_rest_router(
                 "shed_lanes": sorted(sidecar.kill_switch.shed_lanes),
                 "force_human_fallback": sidecar.kill_switch.force_human_fallback,
             },
+            "release_bundle": sidecar.release_bundle().model_dump(mode="json"),
         }
 
     @router.get("/readyz")
@@ -232,11 +267,7 @@ def build_rest_router(
                     "kill_switch": "global_kill",
                 },
             )
-        ks_level = (
-            "degraded_read_only"
-            if sidecar.kill_switch.force_human_fallback
-            else ("tool_shedding" if sidecar.kill_switch.shed_lanes else "normal")
-        )
+        ks_level = sidecar.kill_switch.standard_level.value
         return JSONResponse(
             status_code=200,
             content={
@@ -250,25 +281,14 @@ def build_rest_router(
     @router.post("/v1/admin/kill-switch")
     async def set_kill_switch(body: KillSwitchPayload, _admin: AdminPrincipal) -> dict[str, Any]:
         try:
-            resolved = normalize_kill_switch_level(level=body.level, active=body.active)
+            resolved = sidecar.kill_switch.apply_standard(
+                level=body.level,
+                active=body.active,
+                reason=body.reason,
+                shed_lanes=body.shed_lanes,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if resolved == StandardKillSwitchLevel.NORMAL:
-            sidecar.kill_switch.global_kill = False
-            sidecar.kill_switch.shed_lanes.clear()
-            sidecar.kill_switch.force_human_fallback = False
-        elif resolved == StandardKillSwitchLevel.GLOBAL_KILL:
-            sidecar.kill_switch.global_kill = True
-            sidecar.kill_switch.shed_lanes.clear()
-            sidecar.kill_switch.force_human_fallback = False
-        elif resolved == StandardKillSwitchLevel.TOOL_SHEDDING:
-            sidecar.kill_switch.global_kill = False
-            sidecar.kill_switch.force_human_fallback = False
-            sidecar.kill_switch.shed_lanes = set(body.shed_lanes or ["batch", "extraction"])
-        elif resolved == StandardKillSwitchLevel.DEGRADED_READ_ONLY:
-            sidecar.kill_switch.global_kill = False
-            sidecar.kill_switch.shed_lanes.clear()
-            sidecar.kill_switch.force_human_fallback = True
         return {
             "ok": True,
             "service": "MeowGate",
@@ -386,6 +406,105 @@ def build_rest_router(
         )
         response.headers["traceparent"] = child_tp
         return verdict.model_dump(mode="json")
+
+    @router.post("/v1/pipeline", dependencies=[Depends(_enforce_body_limit)])
+    async def run_pipeline(
+        body: PipelineApiRequest,
+        response: Response,
+        principal: AuthPrincipal,
+        traceparent: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """End-to-end loop-free System-1 composite pipeline: ingress -> route -> [extract/decide] -> [judge]."""
+        try:
+            out, child_tp = await sidecar.run_pipeline(
+                text=body.text,
+                principal=principal,
+                mime_type=body.mime_type,
+                document_text=body.document_text,
+                decision_options=body.decision_options,
+                rubric=body.rubric,
+                expected_reference=body.expected_reference,
+                fail_mode=body.fail_mode,
+                traceparent=traceparent,
+            )
+            response.headers["traceparent"] = child_tp
+            return out
+        except MeowGateError as exc:
+            raise HTTPException(status_code=exc.status_code or 400, detail=str(exc)) from None
+
+    @router.post("/v1/decide", dependencies=[Depends(_enforce_body_limit)])
+    async def decide_system1(
+        body: DecideApiRequest,
+        response: Response,
+        principal: AuthPrincipal,
+        traceparent: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Atomic System-1 First-Token logprobs Verbalizer decision endpoint."""
+        try:
+            verdict, child_tp = await sidecar.decide_system1(
+                text=body.text,
+                options=body.options,
+                principal=principal,
+                system_rubric=body.system_rubric,
+                abstain_label=body.abstain_label,
+                traceparent=traceparent,
+            )
+            response.headers["traceparent"] = child_tp
+            return verdict.model_dump(mode="json")
+        except MeowGateError as exc:
+            raise HTTPException(status_code=exc.status_code or 400, detail=str(exc)) from None
+
+    @router.post("/v1/batches/online", dependencies=[Depends(_enforce_body_limit)])
+    async def run_online_batch(
+        body: OnlineBatchApiRequest,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        """Atomic online micro-batch executing each item through the governed Pre-Router."""
+        async def _worker(item: BatchItemRequest) -> dict[str, Any]:
+            raw_text = str(
+                item.payload.get("text")
+                or item.payload.get("query")
+                or json.dumps(item.payload, ensure_ascii=False)
+            )
+            dec, _ = await sidecar.pre_route(text=raw_text, principal=principal)
+            return dec.model_dump(mode="json")
+
+        try:
+            report = await sidecar.run_online_batch(
+                run_id=f"{principal.tenant_id}_{body.run_id}",
+                items=body.items,
+                worker_fn=_worker,
+            )
+            return {
+                "run_id": report.run_id,
+                "total_items": report.total_items,
+                "succeeded": report.succeeded,
+                "failed": report.failed,
+                "resumed_from_journal": report.resumed_from_journal,
+                "results": [r.model_dump(mode="json") for r in report.results],
+                "dlq_items": [r.model_dump(mode="json") for r in report.dlq_items],
+            }
+        except MeowGateError as exc:
+            raise HTTPException(status_code=exc.status_code or 400, detail=str(exc)) from None
+
+    @router.post("/v1/batches/advise", dependencies=[Depends(_enforce_body_limit)])
+    async def advise_batch_cost(
+        body: BatchAdviseApiRequest,
+        _principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        rec = sidecar.advise_batch_vs_cached(
+            item_count=body.item_count,
+            shared_prefix_tokens=body.shared_prefix_tokens,
+            per_item_dynamic_tokens=body.per_item_dynamic_tokens,
+            per_item_output_tokens=body.per_item_output_tokens,
+            sla_hours=body.sla_hours,
+        )
+        return {
+            "recommended_track": rec.recommended_track,
+            "online_cached_usd": str(rec.online_cached_usd),
+            "offline_batch_usd": str(rec.offline_batch_usd),
+            "reason": rec.reason,
+        }
 
     @router.post("/v1/batches", status_code=202, dependencies=[Depends(_enforce_body_limit)])
     async def submit_batch(

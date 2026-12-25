@@ -147,6 +147,54 @@ SIBLING_PACKAGES: dict[str, str] = {
     "MeowHub": "meowhub",
 }
 _IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+([a-zA-Z_][a-zA-Z0-9_]*)", re.MULTILINE)
+_FORBIDDEN_ORCHESTRATION_FRAMEWORKS = frozenset({"langchain", "langgraph", "crewai", "autogen"})
+_DUPLICATED_CORE_CLASS_RE = re.compile(
+    r"^\s*class\s+_?StreamingBodyLimitMiddleware\b",
+    re.MULTILINE,
+)
+
+
+def check_shared_foundation_anti_drift() -> list[str]:
+    """Prevent duplicated MeowCore infrastructure boilerplate & forbidden framework drift."""
+    drift_violations: list[str] = []
+    # 1. Zero orchestration framework dependency in MeowCore (Layer-0) and MeowHarness (Template 2)
+    for zero_fw_repo in ("MeowCore", "MeowHarness"):
+        repo_dir = ROOT / zero_fw_repo
+        if not repo_dir.exists():
+            continue
+        for sub in ("src", "tests"):
+            sub_dir = repo_dir / sub
+            if not sub_dir.exists():
+                continue
+            for py_file in sorted(sub_dir.rglob("*.py")):
+                text = py_file.read_text(encoding="utf-8", errors="ignore")
+                for m in _IMPORT_RE.finditer(text):
+                    top_mod = m.group(1).lower()
+                    if top_mod in _FORBIDDEN_ORCHESTRATION_FRAMEWORKS:
+                        drift_violations.append(
+                            f"[FORBIDDEN_FRAMEWORK:{top_mod}] {py_file.relative_to(ROOT)} violates zero-framework redline"
+                        )
+        pyproject = repo_dir / "pyproject.toml"
+        if pyproject.exists():
+            pyp_text = pyproject.read_text(encoding="utf-8", errors="ignore").lower()
+            for fw in sorted(_FORBIDDEN_ORCHESTRATION_FRAMEWORKS):
+                if re.search(rf'["\']{re.escape(fw)}(?:[-_][a-z0-9_-]+)?(?:[><=!~\s"\'\[]|$)', pyp_text):
+                    drift_violations.append(
+                        f"[FORBIDDEN_FRAMEWORK_DEP:{fw}] {pyproject.relative_to(ROOT)} violates zero-framework redline"
+                    )
+
+    # 2. Ban local redefinition of MeowCore-consolidated HTTP middleware in sibling repos
+    for repo_name in SIBLING_PACKAGES:
+        src_dir = ROOT / repo_name / "src"
+        if not src_dir.exists():
+            continue
+        for py_file in sorted(src_dir.rglob("*.py")):
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            if _DUPLICATED_CORE_CLASS_RE.search(text):
+                drift_violations.append(
+                    f"[DUPLICATED_CORE_MIDDLEWARE] {py_file.relative_to(ROOT)} must import StreamingBodyLimitMiddleware from meowcore.protocol"
+                )
+    return drift_violations
 
 
 def check_single_repo_isolation() -> list[str]:
@@ -193,6 +241,7 @@ def main() -> int:
     self_path = Path(__file__).resolve()
     violations: list[str] = []
     violations.extend(check_single_repo_isolation())
+    violations.extend(check_shared_foundation_anti_drift())
 
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]

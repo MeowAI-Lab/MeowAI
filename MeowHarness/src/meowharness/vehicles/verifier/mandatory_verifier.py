@@ -5,8 +5,17 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
+from meowcore.evaluation import run_four_verifier_probes as _core_run_four_verifier_probes
+from meowcore.verifier_kit import (
+    IsolatedVerifierOutcome,
+    run_isolated_python_verifier,
+)
+from meowcore.verifier_kit import (
+    format_linter_prompt as _core_format_linter_prompt,
+)
 from pydantic import BaseModel, ConfigDict
 
 from meowharness.domain.models import Message, VerifierStatus
@@ -19,8 +28,8 @@ def format_linter_prompt(
     fix: str,
     doc: str = "AGENTS.md#verifier",
 ) -> str:
-    """'Linter error = Prompt' 3-part self-healing contract: [VIOLATION] | [FIX] | [DOC]."""
-    return f"[VIOLATION] {violation} | [FIX] {fix} | [DOC] {doc}"
+    """'Linter error = Prompt' 3-part self-healing contract delegated to `meowcore.verifier_kit`."""
+    return _core_format_linter_prompt(violation=violation, fix=fix, doc=doc)
 
 
 def build_nonce_rubric_prompt(*, rubric: str, transcript: str) -> tuple[str, str]:
@@ -156,8 +165,36 @@ def run_harbor_four_probes(
     v = float(grader(variant))
     m = float(grader(mutant))
     s = float(grader(shortcut))
-    return HarborFourProbeReport(
-        oracle_score=o, nop_score=n, variant_score=v, mutant_score=m, shortcut_score=s,
+    suite = _core_run_four_verifier_probes(
+        oracle_score=o,
+        nop_score=n,
+        variant_score=v,
+        mutant_score=m,
+        shortcut_score=s,
         reward_valid=True,
-        all_passed=(o == 1.0 and n == 0.0 and v == 1.0 and m < 1.0 and s == 0.0),
     )
+    return HarborFourProbeReport(
+        oracle_score=suite.oracle_score,
+        nop_score=suite.nop_score,
+        variant_score=suite.variant_score,
+        mutant_score=suite.mutant_score,
+        shortcut_score=suite.shortcut_score if suite.shortcut_score is not None else 0.0,
+        reward_valid=suite.reward_valid,
+        all_passed=suite.probes_healthy,
+    )
+
+
+class HarborIsolatedVerifier:
+    """Separate-Verifier runner executing verification in `python -I` (+ `nobody` drop) with missing-report=fail."""
+
+    def __init__(self, *, verifier_script: Path, timeout_seconds: float = 30.0) -> None:
+        self.verifier_script = verifier_script
+        self.timeout_seconds = timeout_seconds
+
+    def run_isolated(self, *, workdir: Path, report_path: Path) -> IsolatedVerifierOutcome:
+        return run_isolated_python_verifier(
+            self.verifier_script,
+            workdir=workdir,
+            report_path=report_path,
+            timeout_seconds=self.timeout_seconds,
+        )

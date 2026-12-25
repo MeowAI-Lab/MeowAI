@@ -102,6 +102,7 @@ class ModelRequest:
     tool_choice: str = "auto"
     max_tokens: int = 1024
     temperature: float | None = None
+    response_format: type[BaseModel] | dict[str, Any] | None = None
     provider_options: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -144,4 +145,5 @@ class AgentRunOutcome(BaseModel):
     total_usage: UsageMetrics = Field(default_factory=UsageMetrics)
     events: list[RunEvent] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    parsed_output: Any = None
     last_response: ModelResponse | None = None

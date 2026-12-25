@@ -135,6 +135,13 @@ class NoSandboxBackend:
             rule_id="NOSANDBOX_SHELL_DENY",
         )
 
+    async def export_artifact(self, path: str) -> bytes:
+        del path
+        raise PolicyDeniedError(
+            "Artifact export disabled in L0 NoSandboxBackend.",
+            rule_id="NOSANDBOX_EXPORT_DENY",
+        )
+
 
 class LocalOSSandboxBackend:
     """L1: Native OS sandbox (Seatbelt / Bubblewrap+Landlock / Restricted Token) with Fail-Closed probe."""
@@ -321,6 +328,15 @@ class LocalOSSandboxBackend:
             "stdout": stdout_b.decode("utf-8", errors="replace"),
             "stderr": stderr_b.decode("utf-8", errors="replace"),
         }
+
+    async def export_artifact(self, path: str) -> bytes:
+        from meowcore.security import resolve_contained_path
+
+        try:
+            target = resolve_contained_path(self._workspace_root, path)
+        except (ValueError, PermissionError) as exc:
+            raise PolicyDeniedError(str(exc), rule_id="PATH_ESCAPE_DENY") from exc
+        return target.read_bytes()
 
 
 MANDATORY_DOCKER_HARDENING_FLAGS: tuple[str, ...] = (
@@ -528,6 +544,17 @@ class HardenedDockerSandboxBackend:
             rule_id="DOCKER_SANDBOX_RUNNER_UNAVAILABLE",
         )
 
+    async def export_artifact(self, path: str) -> bytes:
+        from meowcore.security import resolve_contained_path
+
+        if self.workspace_mount is None:
+            raise PolicyDeniedError("No workspace mount configured for export_artifact.", rule_id="DOCKER_EXPORT_DENY")
+        try:
+            target = resolve_contained_path(self.workspace_mount, path)
+        except (ValueError, PermissionError) as exc:
+            raise PolicyDeniedError(str(exc), rule_id="PATH_ESCAPE_DENY") from exc
+        return target.read_bytes()
+
 
 @dataclass(slots=True)
 class StandbyPrewarmPool:
@@ -660,6 +687,83 @@ class MicroVMSandboxBackend:
             f"MicroVMSandboxBackend({self.provider}) requires an active microVM runner; refusing simulated exit_code=0.",
             rule_id="MICROVM_SANDBOX_RUNNER_UNAVAILABLE",
         )
+
+    async def export_artifact(self, path: str) -> bytes:
+        del path
+        raise PolicyDeniedError(
+            f"MicroVMSandboxBackend({self.provider}) export_artifact requires an active microVM runner.",
+            rule_id="MICROVM_EXPORT_UNAVAILABLE",
+        )
+
+
+class CloudSandboxBackendAdapter:
+    """Bridges `meowcore.sandbox_protocol` (E2B/Modal/Docker/LocalOS) into `MeowFlow` with `try...finally` teardown."""
+
+    def __init__(self, core_sandbox: Any) -> None:
+        self._core = core_sandbox
+        self._closed = False
+        self._steps = 0
+
+    @property
+    def backend_name(self) -> str:
+        return str(getattr(self._core, "backend_name", "cloud_sandbox"))
+
+    async def __aenter__(self) -> CloudSandboxBackendAdapter:
+        await self.reset()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        self._steps = 0
+        if hasattr(self._core, "reset"):
+            await self._core.reset()
+        elif hasattr(self._core, "start"):
+            await self._core.start()
+        return {"backend": self.backend_name, "status": "ready"}
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        self._steps += 1
+        argv = action.get("argv")
+        if isinstance(argv, list) and argv:
+            return await self.exec_shell([str(x) for x in argv])
+        return {"ok": True, "step": self._steps}
+
+    async def state(self) -> dict[str, Any]:
+        return {"backend": self.backend_name, "closed": self._closed, "steps": self._steps}
+
+    async def close(self) -> None:
+        self._closed = True
+        if hasattr(self._core, "close"):
+            await self._core.close()
+        elif hasattr(self._core, "destroy"):
+            await self._core.destroy()
+
+    async def exec_shell(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str = ".",
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        del cwd
+        if hasattr(self._core, "exec_argv"):
+            res = await self._core.exec_argv(list(argv), timeout_seconds=timeout_seconds)
+        else:
+            import shlex as _shlex
+
+            res = await self._core.exec(_shlex.join(argv), timeout_seconds=timeout_seconds)
+        return {
+            "exit_code": res.exit_code,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "timed_out": res.timed_out,
+        }
+
+    async def export_artifact(self, path: str) -> bytes:
+        return bytes(await self._core.export_artifact(path))
 
 
 class InProcessPTCSandbox:

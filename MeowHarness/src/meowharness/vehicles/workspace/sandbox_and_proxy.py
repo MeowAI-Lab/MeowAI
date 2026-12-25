@@ -568,14 +568,37 @@ class MicroVMSandboxBackend:
 class InProcessPTCSandbox:
     """L4: CodeAct / Programmatic Tool Calling enforcing 100% re-entry through unified Governance Gate."""
 
+    _SAFE_BUILTINS: dict[str, Any] = {
+        "len": len,
+        "sum": sum,
+        "min": min,
+        "max": max,
+        "sorted": sorted,
+        "range": range,
+        "enumerate": enumerate,
+        "zip": zip,
+        "dict": dict,
+        "list": list,
+        "set": set,
+        "tuple": tuple,
+        "str": str,
+        "int": int,
+        "float": float,
+        "bool": bool,
+        "round": round,
+        "abs": abs,
+    }
+
     def __init__(
         self,
         *,
         tools: Sequence[ToolProtocol],
         governed_executor: GovernanceExecFn,
+        additional_authorized_imports: frozenset[str] = frozenset({"json", "math", "re"}),
     ) -> None:
         self._tools = {t.spec.name: t for t in tools}
         self._governed_executor = governed_executor
+        self._allowed_imports = frozenset(additional_authorized_imports)
 
     async def run_batch(
         self,
@@ -594,6 +617,96 @@ class InProcessPTCSandbox:
             "response_inclusion": "excluded",
             "steps_executed": len(results),
             "reduced_output": reducer(results),
+        }
+
+    def run_codeact_snippet(
+        self,
+        code: str,
+        *,
+        inputs: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute restricted CodeAct Python snippet enforcing `additional_authorized_imports` allowlist."""
+        import ast as _ast
+        import importlib as _importlib
+
+        tree = _ast.parse(code, mode="exec")
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top not in self._allowed_imports:
+                        raise PolicyDeniedError(
+                            f"CodeAct import '{alias.name}' outside additional_authorized_imports.",
+                            rule_id="CODEACT_IMPORT_DENY",
+                        )
+            elif isinstance(node, _ast.ImportFrom):
+                top = (node.module or "").split(".", 1)[0]
+                if top not in self._allowed_imports:
+                    raise PolicyDeniedError(
+                        f"CodeAct from-import '{node.module}' outside additional_authorized_imports.",
+                        rule_id="CODEACT_IMPORT_DENY",
+                    )
+            elif isinstance(node, _ast.Attribute) and node.attr.startswith("__"):
+                raise PolicyDeniedError(
+                    f"CodeAct dunder attribute access '{node.attr}' forbidden.",
+                    rule_id="CODEACT_DUNDER_DENY",
+                )
+
+        def _safe_import(name: str, *_args: Any, **_kwargs: Any) -> Any:
+            top = name.split(".", 1)[0]
+            if top not in self._allowed_imports:
+                raise PolicyDeniedError(
+                    f"CodeAct runtime import '{name}' denied.",
+                    rule_id="CODEACT_IMPORT_DENY",
+                )
+            return _importlib.import_module(name)
+
+        ns: dict[str, Any] = {
+            "__builtins__": {**self._SAFE_BUILTINS, "__import__": _safe_import},
+            "inputs": dict(inputs or {}),
+            "result": None,
+        }
+        exec(compile(tree, "<codeact>", "exec"), ns, ns)  # noqa: S102
+        return {"ok": True, "result": ns.get("result")}
+
+
+class CloudSandboxAdapter:
+    """Bridges `meowcore.sandbox_protocol.SandboxProvider` (E2B / Modal / gVisor) into MeowHarness."""
+
+    def __init__(self, provider: Any) -> None:
+        self._provider = provider
+        self._closed = False
+
+    @property
+    def backend_name(self) -> str:
+        return str(getattr(self._provider, "backend_name", "cloud_microvm"))
+
+    async def reset(self) -> dict[str, Any]:
+        self._closed = False
+        return dict(await self._provider.reset())
+
+    async def step(self, action: dict[str, Any]) -> dict[str, Any]:
+        out, _reward, done = await self._provider.step(action)
+        return {"ok": True, "done": done, "output": out}
+
+    async def state(self) -> dict[str, Any]:
+        return dict(await self._provider.state())
+
+    async def close(self) -> None:
+        self._closed = True
+        await self._provider.close()
+
+    async def exec_shell(
+        self, argv: Sequence[str], *, cwd: str = ".", timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        import shlex as _shlex
+
+        res = await self._provider.exec(_shlex.join(argv), timeout_seconds=timeout_seconds, workdir=cwd)
+        return {
+            "exit_code": res.exit_code,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "timed_out": res.timed_out,
         }
 
 

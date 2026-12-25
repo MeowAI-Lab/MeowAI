@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from meowcore.cache_monitor import ArtifactOffloader, PromptCachePolicyManager
 from meowcore.compaction import (
     build_structured_compaction_summary,
     estimate_messages_tokens_cjk,
@@ -69,20 +71,44 @@ def build_provider_cache_hints(
 
 @dataclass(slots=True)
 class SpillStore:
-    """SHA-256 content-addressed disk/memory spill store for oversized tool results."""
+    """SHA-256 content-addressed memory/disk spill store backed by `meowcore.cache_monitor.ArtifactOffloader`."""
 
+    base_dir: Path | None = None
+    ttl_seconds: float = 3600.0
     _blobs: dict[str, str] = field(default_factory=dict)
+    _offloader: ArtifactOffloader | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.base_dir is not None:
+            self._offloader = ArtifactOffloader(
+                self.base_dir,
+                char_threshold=100,
+                ttl_seconds=self.ttl_seconds,
+            )
 
     def spill(self, content: str, *, preview_chars: int = 2000) -> dict[str, Any]:
         digest = sha256_hex(content)
         self._blobs[digest] = content
         preview = slice_unicode_safe(content, preview_chars)
-        return {
+        disk_path: str | None = None
+        if self._offloader is not None:
+            _, art = self._offloader.offload_if_oversized(content, prefix="spill")
+            if art is not None:
+                disk_path = str(art.path)
+        result: dict[str, Any] = {
             "persisted_output": f"<persisted-output sha256=\"{digest}\" chars=\"{len(content)}\">",
             "sha256": digest,
             "total_chars": len(content),
             "preview": preview,
         }
+        if disk_path is not None:
+            result["disk_path"] = disk_path
+        return result
+
+    def sweep_expired(self, *, now_epoch: float | None = None) -> int:
+        if self._offloader is None:
+            return 0
+        return self._offloader.sweep_expired(now_epoch=now_epoch)
 
     def read_range(self, digest: str, *, start_line: int = 1, limit_lines: int = 100) -> str:
         raw = self._blobs[digest]
@@ -95,23 +121,33 @@ class SpillStore:
 
 @dataclass(slots=True)
 class CacheHealthMonitor:
-    """Monitors prompt cache hit rate and flags sudden drops (cache-busting regressions)."""
+    """Monitors prompt cache hit rate via `meowcore.cache_monitor.PromptCachePolicyManager`."""
 
     drop_threshold: float = 0.20
     last_hit_ratio: float | None = None
     alerts: list[dict[str, Any]] = field(default_factory=list)
+    _manager: PromptCachePolicyManager = field(init=False, repr=False)
 
-    def record(self, usage: UsageMetrics) -> dict[str, Any] | None:
+    def __post_init__(self) -> None:
+        self._manager = PromptCachePolicyManager(cliff_drop_threshold=self.drop_threshold)
+
+    def record(self, usage: UsageMetrics, *, prefix_text: str = "") -> dict[str, Any] | None:
         full_in = usage.full_context_tokens
         if full_in <= 0:
             return None
+        prev_ratio = self.last_hit_ratio
+        audit = self._manager.audit_turn(
+            serialized_prefix=prefix_text,
+            input_tokens=max(0, full_in - usage.cache_read_tokens),
+            cache_read_tokens=usage.cache_read_tokens,
+        )
         ratio = usage.cache_read_tokens / full_in
         alert: dict[str, Any] | None = None
-        if self.last_hit_ratio is not None and (self.last_hit_ratio - ratio) >= self.drop_threshold:
+        if audit.hit_cliff_alert and prev_ratio is not None:
             alert = {
-                "previous_hit_ratio": round(self.last_hit_ratio, 4),
+                "previous_hit_ratio": round(prev_ratio, 4),
                 "current_hit_ratio": round(ratio, 4),
-                "drop": round(self.last_hit_ratio - ratio, 4),
+                "drop": round(prev_ratio - ratio, 4),
             }
             self.alerts.append(alert)
         self.last_hit_ratio = ratio
@@ -236,11 +272,11 @@ def compute_v2_prefix_fingerprint(messages: Sequence[Message]) -> str:
 
 
 class ContextCompactionCapability(BaseCapability):
-    """Slot 1: Prefix Cache lock, Sawtooth batching, Spill-to-Disk, BFS Snip & Non-Destructive Summary."""
+    """Slot 4: Prefix Cache lock, Sawtooth batching, Spill-to-Disk, BFS Snip & Non-Destructive Summary."""
 
     capability_id = "context_compaction"
-    runs_after = ("security_guardrails", "policy_authz")
-    runs_before = ("budget_and_loop", "gateway_resilience")
+    runs_after = ("observability", "budget_and_loop", "security_guardrails")
+    runs_before = ("gateway_resilience", "policy_authz", "verifier_gate")
 
     def __init__(
         self,

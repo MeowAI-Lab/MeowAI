@@ -237,6 +237,9 @@ class ScriptedSandbox:
             raise outcome
         return dict(outcome)
 
+    async def export_artifact(self, path: str) -> bytes:
+        return f"scripted_artifact:{path}".encode()
+
 
 @dataclass(slots=True)
 class _TicketRecord:

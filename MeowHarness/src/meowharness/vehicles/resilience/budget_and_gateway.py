@@ -12,6 +12,17 @@ from enum import StrEnum
 from fractions import Fraction
 from typing import Any
 
+from meowcore.budget import LoopDetector as _CoreLoopDetector
+from meowcore.resilience import (
+    ThreeStateCircuitBreaker as _CoreThreeStateCircuitBreaker,
+)
+from meowcore.resilience import (
+    clean_options_for_fallback as _core_clean_options_for_fallback,
+)
+from meowcore.tool_validation import (
+    has_unterminated_json_string as _core_has_unterminated_json_string,
+)
+
 from meowharness.domain.errors import (
     ApprovalRequiredError,
     BudgetExceededError,
@@ -179,9 +190,10 @@ class PerRunBudgetController:
 
     def is_in_wrap_up_window(self) -> bool:
         step_ratio = Fraction(self.steps_used, max(1, self.max_steps))
+        on_final_step = self.max_steps >= 2 and self.steps_used >= (self.max_steps - 1)
         cap = self.limits.run_usd
         cost_ratio = ((self.settled_usd + self.locked_hold_usd) / cap) if (cap and cap > 0) else Fraction(0)
-        return step_ratio >= Fraction(9, 10) or cost_ratio >= Fraction(9, 10)
+        return on_final_step or step_ratio >= Fraction(9, 10) or cost_ratio >= Fraction(9, 10)
 
     async def reserve(
         self,
@@ -237,12 +249,23 @@ class PerRunBudgetController:
 
 @dataclass(slots=True)
 class DoomLoopDetector:
+    """Identical & A-B-A-B alternating tool-loop detector backed by `meowcore.budget.LoopDetector`."""
+
     soft_repeat: int = 3
     hard_repeat: int = 5
     mistake_hitl: int = 6
     _last_sig: str | None = None
     _repeats: int = 0
     _err_streak: int = 0
+    _core: _CoreLoopDetector = field(init=False, repr=False)
+    soft_warnings: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self._core = _CoreLoopDetector(
+            soft_repeat=self.soft_repeat,
+            hard_repeat=self.hard_repeat,
+            max_error_streak=self.mistake_hitl + 100,
+        )
 
     def observe_tool(self, *, tool_name: str, arguments: dict[str, Any], is_error: bool) -> str | None:
         sig = sha256_hex({"tool": tool_name, "arguments": arguments})
@@ -253,16 +276,23 @@ class DoomLoopDetector:
             self._repeats = 1
         self._err_streak = (self._err_streak + 1) if is_error else 0
 
-        if self._repeats >= self.hard_repeat:
-            raise LoopDetectedError(f"Tool '{tool_name}' repeated {self._repeats} times identically.")
+        core_res = self._core.record(tool_name, arguments, failed=is_error)
+        if core_res.loop_detected or self._repeats >= self.hard_repeat:
+            raise LoopDetectedError(
+                f"Tool '{tool_name}' loop detected ({core_res.reason or 'identical_repeat'})."
+            )
         if self._err_streak >= self.mistake_hitl:
             raise ApprovalRequiredError(
                 f"Consecutive tool error streak reached {self._err_streak}.",
                 ticket_id=f"err_streak_{tool_name}",
                 action_digest=sig,
             )
-        if self._repeats >= self.soft_repeat:
-            return f"Soft loop warning: '{tool_name}' repeated {self._repeats}x. Change strategy."
+        if core_res.soft_warning is not None or self._repeats >= self.soft_repeat:
+            warn = core_res.soft_warning or (
+                f"Soft loop warning: '{tool_name}' repeated {self._repeats}x. Change strategy."
+            )
+            self.soft_warnings.append(warn)
+            return warn
         return None
 
 
@@ -289,18 +319,7 @@ class ModelSlotRegistry:
 
 
 def has_unterminated_string(text: str) -> bool:
-    in_str = False
-    esc = False
-    for ch in text:
-        if esc:
-            esc = False
-            continue
-        if ch == "\\" and in_str:
-            esc = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-    return in_str
+    return _core_has_unterminated_json_string(text)
 
 
 def safe_json_repair(text: str) -> dict[str, Any]:
@@ -328,8 +347,9 @@ def clean_for_cross_provider_fallback(
     provider_options: dict[str, Any],
     target_provider: str,
 ) -> tuple[list[Message], dict[str, Any]]:
-    """Strip incompatible cache headers & foreign encrypted reasoning blocks before failover."""
-    opts = {k: copy.deepcopy(v) for k, v in provider_options.items() if k not in _VENDOR_CACHE_KEYS}
+    """Strip incompatible cache headers & foreign encrypted reasoning blocks via `meowcore.resilience`."""
+    core_opts, _ = _core_clean_options_for_fallback(copy.deepcopy(provider_options))
+    opts = {k: v for k, v in core_opts.items() if k not in _VENDOR_CACHE_KEYS}
     clean_msgs = [
         m.model_copy(
             update={
@@ -372,32 +392,51 @@ class SevenTierRouter:
 
 @dataclass(slots=True)
 class ToolCircuitBreaker:
+    """Per-tool circuit breaker delegating state transitions to `meowcore.resilience.ThreeStateCircuitBreaker`."""
+
     threshold: int = 3
     cooldown_seconds: float = 300.0
     clock: ClockPort = field(default_factory=SystemClock)
-    _fails: dict[str, int] = field(default_factory=dict)
+    _breakers: dict[str, _CoreThreeStateCircuitBreaker] = field(default_factory=dict)
     _open_until: dict[str, float] = field(default_factory=dict)
 
+    def _for(self, tool_name: str) -> _CoreThreeStateCircuitBreaker:
+        b = self._breakers.get(tool_name)
+        if b is None:
+            b = _CoreThreeStateCircuitBreaker(
+                failure_threshold=self.threshold,
+                cooldown_seconds=self.cooldown_seconds,
+                clock=self.clock.monotonic_seconds,
+            )
+            self._breakers[tool_name] = b
+        return b
+
     def assert_closed(self, tool_name: str) -> None:
-        until = self._open_until.get(tool_name, 0.0)
-        now = self.clock.monotonic_seconds()
-        if until > now:
-            raise CircuitOpenError(tool_name, until - now)
+        if not self._for(tool_name).allow_request():
+            rem = max(0.0, self._open_until.get(tool_name, 0.0) - self.clock.monotonic_seconds())
+            raise CircuitOpenError(tool_name, rem)
 
     def record(self, tool_name: str, *, failed: bool) -> bool:
+        b = self._for(tool_name)
         if not failed:
-            self._fails[tool_name] = 0
+            b.record_success()
             self._open_until.pop(tool_name, None)
             return False
-        self._fails[tool_name] = self._fails.get(tool_name, 0) + 1
-        if self._fails[tool_name] >= self.threshold:
+        st = b.record_failure()
+        if st.value == "open":
             self._open_until[tool_name] = self.clock.monotonic_seconds() + self.cooldown_seconds
             return True
         return False
 
 
+CONTINUATION_PROMPT = (
+    "<system-reminder>Your previous response hit the max_tokens output limit. "
+    "Continue strictly from where you stopped without repeating prior text.</system-reminder>"
+)
+
+
 class GatewayResilienceEngine:
-    """4-layer nested fault recovery: transient backoff, 2x 529 cross-provider failover & max_tokens 2-stage."""
+    """4-layer nested fault recovery: transient backoff, 2x 5xx/529 & REFUSAL failover, reactive_compact, 2-stage MAX_TOKENS."""
 
     def __init__(
         self,
@@ -406,12 +445,14 @@ class GatewayResilienceEngine:
         base_delay_seconds: float = 0.0,
         fallback_provider: str = "openai",
         fallback_model: str = "fallback-frontier",
+        max_continuations: int = 2,
         rng: RngPort | None = None,
     ) -> None:
         self.max_retries = max_retries
         self.base_delay_seconds = base_delay_seconds
         self.fallback_provider = fallback_provider
         self.fallback_model = fallback_model
+        self.max_continuations = max(0, max_continuations)
         self._rng = rng or SystemRng()
 
     async def execute_with_recovery(
@@ -423,11 +464,15 @@ class GatewayResilienceEngine:
         max_tokens: int,
         call_fn: Callable[[str, list[Message], dict[str, Any], int], Awaitable[ModelResponse]],
         on_retry_reserve: Callable[[str, int], Awaitable[None]] | None = None,
+        on_prompt_too_long: Callable[[list[Message]], list[Message]] | None = None,
     ) -> ModelResponse:
         attempts = 0
-        streak_529 = 0
+        streak_5xx = 0
         used_fallback = False
+        used_reactive_compact = False
         escalated_max = False
+        continuations_used = 0
+        accumulated_text = ""
         cur_model = model
         cur_msgs = list(messages)
         cur_opts = copy.deepcopy(provider_options)
@@ -438,9 +483,20 @@ class GatewayResilienceEngine:
             try:
                 resp = await call_fn(cur_model, cur_msgs, cur_opts, cur_max)
             except TransientInfraError as exc:
+                # 1. Single emergency reactive_compact retry on prompt_too_long / HTTP 413
+                low_err = str(exc).lower()
+                is_ptl = exc.status_code == 413 or "prompt_too_long" in low_err or "context_length" in low_err
+                if is_ptl and not used_reactive_compact and on_prompt_too_long is not None:
+                    used_reactive_compact = True
+                    cur_msgs = on_prompt_too_long(cur_msgs)
+                    if on_retry_reserve is not None:
+                        await on_retry_reserve(cur_model, cur_max)
+                    continue
+
                 attempts += 1
-                streak_529 = (streak_529 + 1) if exc.status_code == 529 else 0
-                if streak_529 >= 2 and not used_fallback:
+                is_5xx = exc.status_code is not None and exc.status_code >= 500
+                streak_5xx = (streak_5xx + 1) if is_5xx else 0
+                if streak_5xx >= 2 and not used_fallback:
                     cur_msgs, cur_opts = clean_for_cross_provider_fallback(
                         messages=messages,
                         provider_options=provider_options,
@@ -478,12 +534,53 @@ class GatewayResilienceEngine:
                 resp = resp.model_copy(update={"usage": combined_usage})
 
             if resp.stop_reason == StopReason.REFUSAL:
+                if not used_fallback and self.fallback_model:
+                    cur_msgs, cur_opts = clean_for_cross_provider_fallback(
+                        messages=messages,
+                        provider_options=provider_options,
+                        target_provider=self.fallback_provider,
+                    )
+                    cur_model = self.fallback_model
+                    used_fallback = True
+                    prior_usage = resp.usage
+                    if on_retry_reserve is not None:
+                        await on_retry_reserve(cur_model, cur_max)
+                    continue
                 return resp
-            if resp.stop_reason == StopReason.MAX_TOKENS and not escalated_max:
-                escalated_max = True
-                prior_usage = resp.usage
-                cur_max = min(cur_max * 2, 16_384)
-                if on_retry_reserve is not None:
-                    await on_retry_reserve(cur_model, cur_max)
-                continue
+
+            if resp.stop_reason == StopReason.MAX_TOKENS:
+                # Stage 1: escalate max_tokens up to 16,384 once
+                if not escalated_max and cur_max < 16_384:
+                    escalated_max = True
+                    prior_usage = resp.usage
+                    cur_max = min(cur_max * 2, 16_384)
+                    if on_retry_reserve is not None:
+                        await on_retry_reserve(cur_model, cur_max)
+                    continue
+                # Stage 2: bounded CONTINUATION_PROMPT stitches long output when already at ceiling
+                if continuations_used < self.max_continuations:
+                    continuations_used += 1
+                    accumulated_text += resp.message.content
+                    prior_usage = resp.usage
+                    cur_msgs = [
+                        *cur_msgs,
+                        resp.message,
+                        Message(
+                            message_id=f"cont_{continuations_used}",
+                            role="user",
+                            content=CONTINUATION_PROMPT,
+                        ),
+                    ]
+                    if on_retry_reserve is not None:
+                        await on_retry_reserve(cur_model, cur_max)
+                    continue
+
+            if accumulated_text:
+                resp = resp.model_copy(
+                    update={
+                        "message": resp.message.model_copy(
+                            update={"content": accumulated_text + resp.message.content}
+                        )
+                    }
+                )
             return resp

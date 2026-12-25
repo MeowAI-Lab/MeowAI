@@ -6,11 +6,11 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from meowcore.governance import StandardKillSwitchLevel, normalize_kill_switch_level
-from meowcore.protocol import KillSwitchPayload
+from meowcore.protocol import KillSwitchPayload, format_sse_heartbeat, sse_response_headers
 from pydantic import BaseModel, ConfigDict
 
 from meowharness.domain.errors import BudgetExceededError, LoopDetectedError, PolicyDeniedError
-from meowharness.domain.models import PermissionMode, Principal
+from meowharness.domain.models import PermissionMode, PermissionTier, Principal
 from meowharness.surfaces.service import MeowHarnessService
 from meowharness.vehicles.governance.policy_and_receipts import KillSwitchLevel
 
@@ -20,6 +20,37 @@ class StartBody(BaseModel):
     prompt: str
     session_id: str | None = None
     mode: PermissionMode = PermissionMode.PLAN
+    max_steps: int = 6
+
+
+class RewindSessionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["both", "conversation_only", "code_only", "summarize_from_here"] = "conversation_only"
+    up_to_message_id: str | None = None
+    checkpoint_id: str | None = None
+    summary_text: str | None = None
+
+
+class HarnessPolicyCheckBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tool_name: str
+    arguments: dict[str, Any] = {}
+    mode: PermissionMode = PermissionMode.PLAN
+    permission_tier: PermissionTier = PermissionTier.L0_READ
+    mutates_workspace: bool = False
+
+
+class HarnessVerifyBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workspace_mutated: bool = True
+    messages: list[dict[str, Any]] = []
+    context: dict[str, Any] = {}
+
+
+class HarnessCompactBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: list[dict[str, Any]]
+    force_summarize: bool = False
 
 
 class SteerBody(BaseModel):
@@ -58,11 +89,12 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
 
     @router.get("/healthz")
     @router.get("/health")
-    async def health() -> dict[str, str]:
+    async def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "service": "MeowHarness",
             "kill_switch": service.control_plane.level.value,
+            "release_bundle": service.release_bundle().model_dump(mode="json"),
         }
 
     @router.get("/readyz")
@@ -91,7 +123,11 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
     async def start_run(body: StartBody, principal: AuthPrincipal) -> dict[str, Any]:
         try:
             rv = await service.astart_run(
-                principal=principal, prompt=body.prompt, session_id=body.session_id, mode=body.mode
+                principal=principal,
+                prompt=body.prompt,
+                session_id=body.session_id,
+                mode=body.mode,
+                max_steps=body.max_steps,
             )
         except PolicyDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -100,6 +136,13 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
         except LoopDetectedError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return rv.model_dump(mode="json")
+
+    @router.get("/v1/runs/{run_id}")
+    async def get_run(run_id: str, principal: AuthPrincipal) -> dict[str, Any]:
+        try:
+            return service.get_run(principal=principal, run_id=run_id).model_dump(mode="json")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/v1/runs/{run_id}/stream")
     async def stream_run(
@@ -114,14 +157,14 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         async def _gen() -> Any:
-            yield ": ping\n\n"
+            yield format_sse_heartbeat()
             for e in evts:
                 yield f"id: {e.seq}\nevent: {e.event_type}\ndata: {json.dumps(e.model_dump(mode='json'), ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
             _gen(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers=sse_response_headers(),
         )
 
     @router.post("/v1/runs/{run_id}/steer")
@@ -169,6 +212,105 @@ def build_rest_router(service: MeowHarnessService) -> APIRouter:
             return service.fork_session(principal=principal, source_id=session_id).model_dump(mode="json")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/v1/sessions/{session_id}/rewind")
+    async def rewind_session(
+        session_id: str,
+        body: RewindSessionBody,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        try:
+            return await service.arewind_session(
+                principal=principal,
+                session_id=session_id,
+                mode=body.mode,
+                up_to_message_id=body.up_to_message_id,
+                checkpoint_id=body.checkpoint_id,
+                summary_text=body.summary_text,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/v1/components")
+    async def list_components(_principal: AuthPrincipal) -> dict[str, Any]:
+        return service.list_components()
+
+    @router.post("/v1/components/policy-check")
+    async def component_policy_check(
+        body: HarnessPolicyCheckBody,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        return await service.component_policy_check(
+            principal=principal,
+            tool_name=body.tool_name,
+            arguments=body.arguments,
+            mode=body.mode,
+            permission_tier=body.permission_tier,
+            mutates_workspace=body.mutates_workspace,
+        )
+
+    @router.post("/v1/components/verify")
+    async def component_verify(
+        body: HarnessVerifyBody,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        try:
+            return await service.component_verify(
+                principal=principal,
+                workspace_mutated=body.workspace_mutated,
+                messages=body.messages,
+                context=body.context,
+            )
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.post("/v1/components/compact")
+    async def component_compact(
+        body: HarnessCompactBody,
+        principal: AuthPrincipal,
+    ) -> dict[str, Any]:
+        try:
+            return service.component_compact(
+                principal=principal,
+                messages=body.messages,
+                force_summarize=body.force_summarize,
+            )
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/v1/components/skills")
+    async def component_list_skills(principal: AuthPrincipal) -> dict[str, Any]:
+        try:
+            return service.component_list_skills(principal=principal)
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.post("/v1/components/skills/{name}/activate")
+    async def component_activate_skill(name: str, principal: AuthPrincipal) -> dict[str, Any]:
+        try:
+            return service.component_activate_skill(principal=principal, name=name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/v1/components/repomap")
+    async def component_repo_map(principal: AuthPrincipal, max_tokens: int = 1024) -> dict[str, Any]:
+        try:
+            return await service.component_repo_map(principal=principal, max_map_tokens=max_tokens)
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/v1/components/garden")
+    async def component_doc_gardening(principal: AuthPrincipal) -> dict[str, Any]:
+        try:
+            return service.component_doc_gardening(principal=principal)
+        except PolicyDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.post("/v1/admin/kill-switch")
     async def set_kill(body: KillSwitchPayload, principal: AuthPrincipal) -> dict[str, Any]:

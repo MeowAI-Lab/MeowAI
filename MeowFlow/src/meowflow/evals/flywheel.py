@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from meowcore.evaluation import (
+    cohens_kappa as _core_cohens_kappa,
+)
+from meowcore.evaluation import (
+    exact_pass_at_k as _core_exact_pass_at_k,
+)
+from meowcore.evaluation import (
+    run_four_verifier_probes as _core_run_four_verifier_probes,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 
 def pass_at_k(n: int, c: int, k: int) -> float:
-    """Exact unbiased combinatorial pass@k = 1 - C(n-c, k) / C(n, k)."""
+    """Exact unbiased combinatorial pass@k delegated to `meowcore.evaluation.exact_pass_at_k`."""
     if n <= 0 or k <= 0 or k > n:
         raise ValueError(f"Invalid pass@k arguments: n={n}, c={c}, k={k}")
-    if c <= 0:
-        return 0.0
-    if n - c < k:
-        return 1.0
-    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
+    return _core_exact_pass_at_k(n, c, k)
 
 
 def pass_pow_k(success_rate: float, k: int) -> float:
@@ -108,26 +112,22 @@ def run_verifier_four_probes(
             reward_valid=False,
             all_passed=False,
         )
-    oracle = float(grader_fn(oracle_submission))
-    nop = float(grader_fn(nop_submission))
-    variant = float(grader_fn(variant_submission))
-    mutant = float(grader_fn(mutant_submission))
-    shortcut = float(grader_fn(shortcut_submission))
-    passed = (
-        oracle == 1.0
-        and nop == 0.0
-        and variant == 1.0
-        and mutant < 1.0
-        and shortcut == 0.0
+    suite = _core_run_four_verifier_probes(
+        oracle_score=float(grader_fn(oracle_submission)),
+        nop_score=float(grader_fn(nop_submission)),
+        variant_score=float(grader_fn(variant_submission)),
+        mutant_score=float(grader_fn(mutant_submission)),
+        shortcut_score=float(grader_fn(shortcut_submission)),
+        reward_valid=True,
     )
     return VerifierProbeReport(
-        oracle_score=oracle,
-        nop_score=nop,
-        variant_score=variant,
-        mutant_score=mutant,
-        shortcut_score=shortcut,
-        reward_valid=True,
-        all_passed=passed,
+        oracle_score=suite.oracle_score,
+        nop_score=suite.nop_score,
+        variant_score=suite.variant_score,
+        mutant_score=suite.mutant_score,
+        shortcut_score=float(suite.shortcut_score) if suite.shortcut_score is not None else 0.0,
+        reward_valid=suite.reward_valid,
+        all_passed=suite.probes_healthy,
     )
 
 
@@ -151,19 +151,10 @@ def cohens_kappa(
     rater_a: Sequence[int],
     rater_b: Sequence[int],
 ) -> float:
-    """Inter-rater agreement Kappa gating LLM-as-a-Judge adoption (target >= 0.75-0.80)."""
+    """Inter-rater agreement Kappa delegated to `meowcore.evaluation.cohens_kappa`."""
     if len(rater_a) != len(rater_b) or not rater_a:
         raise ValueError("Rater label lists must be non-empty and equal length")
-    n = len(rater_a)
-    po = sum(1 for a, b in zip(rater_a, rater_b, strict=True) if a == b) / n
-    labels = set(rater_a) | set(rater_b)
-    pe = sum(
-        (sum(1 for a in rater_a if a == lbl) / n) * (sum(1 for b in rater_b if b == lbl) / n)
-        for lbl in labels
-    )
-    if pe >= 1.0:
-        return 1.0
-    return round((po - pe) / (1.0 - pe), 4)
+    return _core_cohens_kappa(rater_a, rater_b)
 
 
 @dataclass(frozen=True, slots=True)

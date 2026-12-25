@@ -8,6 +8,7 @@ import hmac
 import os
 import sqlite3
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -24,23 +25,47 @@ from meowcore.config_base import (
 )
 from meowcore.crypto import sha256_jcs_hex
 from meowcore.protocol import BearerAuthError, verify_signed_bearer_token
+from meowcore.verifier_kit import ReleaseBundle
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowflow.domain.errors import PolicyDeniedError, WorkflowBlockedError
-from meowflow.domain.models import ApprovalDecisionType, Message, Principal, RunEvent
+from meowflow.domain.models import (
+    ApprovalDecisionType,
+    Message,
+    ModelResponse,
+    PermissionTier,
+    Principal,
+    RunEvent,
+    StopReason,
+    UsageMetrics,
+)
 from meowflow.domain.ports import DeterministicEnv
 from meowflow.graph.durable.sqlite_journal import SQLiteCheckpointer
 from meowflow.graph.engine import (
     END,
     START,
     CompiledGraph,
+    DoubleTextingStrategy,
     NodeContext,
     StateGraph,
 )
+from meowflow.graph.fencing import SlaAction, SlaTimerEvaluator
 from meowflow.graph.hitl import InterruptSignal, ResumeCommand
 from meowflow.graph.state import LastValue, StateSchema, Topic
-from meowflow.harness.capabilities.policy_and_authz import KillSwitchLevel, RuntimeControlPlane
+from meowflow.harness.bus import CapabilityBus
+from meowflow.harness.capabilities.budget_and_loop import ExactBudgetAndLoopGuardCapability
+from meowflow.harness.capabilities.compaction import ContextCompactionCapability
+from meowflow.harness.capabilities.gateway_resilience import ResilienceAndGatewayCapability
+from meowflow.harness.capabilities.observability import ObservabilityCapability
+from meowflow.harness.capabilities.policy_and_authz import (
+    KillSwitchLevel,
+    PolicyAuthzCapability,
+    RuntimeControlPlane,
+)
 from meowflow.harness.capabilities.security_guardrails import SecurityGuardrailCapability
+from meowflow.harness.capabilities.verifier_gate import StructuredVerifierCapability
+from meowflow.harness.context import ModelRequest, RunContext
+from meowflow.transports.triggers import AlwaysOnCronGuard, DurableStreamQueue, WebhookHmacVerifier
 
 DEFAULT_DEV_FLOW_HMAC_SECRET = "meowflow-dev-hmac-secret-must-be-32bytes-min!"
 DEFAULT_DEV_FLOW_ADMIN_TOKEN = "meowflow-dev-admin-token"
@@ -245,12 +270,40 @@ class MeowFlowService:
         self._sessions: dict[str, SessionRecord] = {}
         self._runs: dict[str, RunStateRecord] = {}
         self._run_events: dict[str, list[RunEvent]] = {}
+        self._event_subscribers: dict[str, set[asyncio.Queue[RunEvent | None]]] = {}
         self._a2a_tasks: dict[str, A2ATaskRecord] = {}
         self._chat_adapter: OpenAICompatibleChatAdapter | None = None
+        # Wire full 7-slot CapabilityBus (OTel -> Budget -> Security -> Compaction -> Gateway -> Policy -> Verifier)
+        self.observability = ObservabilityCapability()
+        self._budget_cap = ExactBudgetAndLoopGuardCapability()
         self._guardrail = SecurityGuardrailCapability()
+        self._compaction_cap = ContextCompactionCapability()
+        self._gateway_cap = ResilienceAndGatewayCapability(base_backoff_seconds=0.0)
+        self._policy_cap = PolicyAuthzCapability(control_plane=self.control_plane)
+        self._verifier_cap = StructuredVerifierCapability()
+        self.capability_bus = CapabilityBus(
+            [
+                self.observability,
+                self._budget_cap,
+                self._guardrail,
+                self._compaction_cap,
+                self._gateway_cap,
+                self._policy_cap,
+                self._verifier_cap,
+            ]
+        )
+        self.sla_evaluator = SlaTimerEvaluator(clock=self.env.clock)
+        self.webhook_verifier = WebhookHmacVerifier(
+            secret=self.oauth_config.hmac_secret or DEFAULT_DEV_FLOW_HMAC_SECRET,
+            clock=self.env.clock,
+        )
+        self.cron_guard = AlwaysOnCronGuard(clock=self.env.clock)
+        self.stream_queue = DurableStreamQueue()
+        self._ticket_to_run: dict[str, str] = {}
         if self._sqlite_path is not None:
             self._init_sqlite(self._sqlite_path)
         self._workflow_graph: CompiledGraph = workflow_graph or self._build_reference_workflow_graph()
+        self._named_workflows: dict[str, CompiledGraph] = {"default": self._workflow_graph}
 
     async def aclose(self) -> None:
         if self._chat_adapter is not None:
@@ -439,20 +492,61 @@ class MeowFlowService:
                 self.control_plane.assert_model_allowed()
                 if self._chat_adapter is None:
                     self._chat_adapter = OpenAICompatibleChatAdapter(OpenAICompatibleConfig.from_env())
-                masked_query = self._guardrail.pii_gateway.mask_for_model(query)
-                res = await self._chat_adapter.complete(
-                    messages=[
-                        {"role": "system", "content": "You are a concise enterprise workflow assistant."},
-                        {"role": "user", "content": masked_query},
-                    ]
+                run_ctx: RunContext[Any] = RunContext(
+                    run_id=_ctx.run_id,
+                    thread_id=_ctx.thread_id,
+                    principal=Principal(tenant_id=tenant, user_id="workflow_node"),
+                    deps=None,
+                    env=self.env,
                 )
-                if res.stop_reason in ("refusal", "content_filter") or res.refusal:
+                in_msgs = await self.capability_bus.run_input(
+                    run_ctx,
+                    [
+                        Message(message_id="sys_wf", role="system", content="You are a concise enterprise workflow assistant.", pinned=True),
+                        Message(message_id="usr_wf", role="user", content=query),
+                    ],
+                )
+                req = ModelRequest(
+                    model="frontier-default",
+                    provider="openai_compat",
+                    messages=in_msgs,
+                )
+
+                async def _call_adapter(_c: RunContext[Any], r: ModelRequest) -> ModelResponse:
+                    assert self._chat_adapter is not None
+                    res = await self._chat_adapter.complete(
+                        messages=[{"role": m.role, "content": m.content} for m in r.messages]
+                    )
+                    stop = (
+                        StopReason.REFUSAL
+                        if (res.stop_reason in ("refusal", "content_filter") or res.refusal)
+                        else StopReason.COMPLETED
+                    )
+                    return ModelResponse(
+                        response_id=self.env.id_gen.next_id("resp"),
+                        model=r.model,
+                        provider="openai_compat",
+                        message=Message(
+                            message_id=self.env.id_gen.next_id("asst"),
+                            role="assistant",
+                            content=res.content,
+                        ),
+                        stop_reason=stop,
+                        usage=UsageMetrics(
+                            input_tokens=res.prompt_tokens,
+                            output_tokens=res.completion_tokens,
+                            cache_read_tokens=res.cached_tokens,
+                            reasoning_tokens=res.reasoning_tokens,
+                        ),
+                    )
+
+                resp = await self.capability_bus.execute_model_call(run_ctx, req, _call_adapter)
+                if resp.stop_reason == StopReason.REFUSAL:
                     return {
                         "answer": "[BLOCKED_OUTPUT:MODEL_REFUSAL] Upstream model refused request.",
                         "trace": ["execute:openai_compat_refused"],
                     }
-                scrubbed = self._guardrail.scrubber.scrub(res.content)
-                return {"answer": scrubbed, "trace": ["execute:openai_compat"]}
+                return {"answer": resp.message.content, "trace": ["execute:openai_compat"]}
             return {
                 "answer": f"Workflow completed ({decision}) for tenant '{tenant}': {query}",
                 "trace": ["execute:local"],
@@ -479,7 +573,107 @@ class MeowFlowService:
         )
         bucket.append(evt)
         self._save_event(evt)
+        for q in list(self._event_subscribers.get(run_id, ())):
+            q.put_nowait(evt)
+        if event_type in ("completed", "aborted", "failed"):
+            for q in list(self._event_subscribers.get(run_id, ())):
+                q.put_nowait(None)
         return evt
+
+    def subscribe_run_events(self, run_id: str) -> asyncio.Queue[RunEvent | None]:
+        q: asyncio.Queue[RunEvent | None] = asyncio.Queue()
+        self._event_subscribers.setdefault(run_id, set()).add(q)
+        return q
+
+    def unsubscribe_run_events(self, run_id: str, q: asyncio.Queue[RunEvent | None]) -> None:
+        subs = self._event_subscribers.get(run_id)
+        if subs is not None:
+            subs.discard(q)
+            if not subs:
+                self._event_subscribers.pop(run_id, None)
+
+    def register_workflow(self, name: str, graph: CompiledGraph) -> None:
+        """Register a named durable workflow exposed via `/api/workflows/{name}/runs`."""
+        self._named_workflows[name.strip()] = graph
+
+    def list_workflows(self) -> list[str]:
+        return sorted(self._named_workflows.keys())
+
+    def release_bundle(self, *, policy_sha256: str = "") -> ReleaseBundle:
+        """Return immutable deployment manifest binding code, topology & policy hash."""
+        return ReleaseBundle(
+            service="MeowFlow",
+            code_version="0.1.0",
+            model_snapshots={"default": "frontier-default", "small": "small-default"},
+            policy_sha256=policy_sha256 or self._workflow_graph.topology_hash,
+        )
+
+    @staticmethod
+    def is_sticky_canary_tenant(tenant_id: str, *, rollout_pct: int) -> bool:
+        """Deterministic tenant-sticky canary preserving Prompt Cache locality across turns."""
+        pct = max(0, min(100, rollout_pct))
+        if pct == 0:
+            return False
+        if pct == 100:
+            return True
+        bucket = int(sha256_jcs_hex({"tenant_id": tenant_id})[:8], 16) % 100
+        return bucket < pct
+
+    async def run_readonly_shadow_workflow(
+        self,
+        *,
+        principal: Principal,
+        query: str,
+        shadow_graph: CompiledGraph,
+        shadow_has_write_side_effects: bool = False,
+    ) -> tuple[RunStateRecord, dict[str, Any]]:
+        """Execute primary workflow and optional READ-ONLY shadow graph (hard-blocks shadow writes)."""
+        primary = await self.astart_run(principal=principal, query=query)
+        if shadow_has_write_side_effects:
+            return primary, {"shadow_executed": False, "reason": "BLOCKED_SHADOW_WRITE_SIDE_EFFECT"}
+        try:
+            shadow_res = await shadow_graph.ainvoke(
+                {"query": query, "tenant_id": principal.tenant_id},
+                thread_id=f"shadow_{primary.run_id}",
+                owner_id=principal.user_id,
+            )
+            return primary, {
+                "shadow_executed": True,
+                "shadow_status": shadow_res.status,
+                "matched": shadow_res.state.get("answer") == primary.answer,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return primary, {"shadow_executed": True, "matched": False, "shadow_error": str(exc)}
+
+    def evaluate_sla_timers(self) -> list[dict[str, str]]:
+        """Sweep pending HITL tickets and auto-cancel expired interrupts Fail-Closed at T+24h."""
+        actions: list[dict[str, str]] = []
+        for ticket_id, run_id in list(self._ticket_to_run.items()):
+            rec = self._runs.get(run_id)
+            if rec is None or rec.status != "interrupted":
+                self._ticket_to_run.pop(ticket_id, None)
+                continue
+            action = self.sla_evaluator.evaluate(ticket_id)
+            if action == SlaAction.NONE:
+                continue
+            actions.append({"ticket_id": ticket_id, "run_id": run_id, "action": action.value})
+            if action == SlaAction.FAIL_CLOSED_CANCEL:
+                rec.status = "aborted"
+                rec.pending_interrupt = None
+                self._save_run(rec)
+                self._append_event(
+                    run_id,
+                    "aborted",
+                    {"reason": "SLA_TIMEOUT_FAIL_CLOSED_CANCEL", "ticket_id": ticket_id},
+                )
+                self._ticket_to_run.pop(ticket_id, None)
+            else:
+                self._append_event(
+                    run_id,
+                    f"sla_{action.value}",
+                    {"ticket_id": ticket_id},
+                )
+        return actions
 
     # --- Session Browser 5 Primitives ---
     def list_sessions(self, *, principal: Principal) -> list[SessionRecord]:
@@ -566,8 +760,13 @@ class MeowFlowService:
         principal: Principal,
         query: str,
         session_id: str | None = None,
+        workflow_name: str = "default",
+        double_texting: DoubleTextingStrategy = DoubleTextingStrategy.REJECT,
     ) -> RunStateRecord:
         self.control_plane.assert_model_allowed()
+        target_graph = self._named_workflows.get(workflow_name)
+        if target_graph is None:
+            raise KeyError(f"Workflow '{workflow_name}' not found")
         sid = session_id or self._next_unique_id("sess", self._sessions)
         sess = self._sessions.get(sid)
         if sess is None:
@@ -596,12 +795,13 @@ class MeowFlowService:
         )
         self._runs[run_id] = rec
         self._save_run(rec)
-        self._append_event(run_id, "run_started", {"session_id": sid, "query": query})
+        self._append_event(run_id, "run_started", {"session_id": sid, "query": query, "workflow": workflow_name})
 
-        graph_res = await self._workflow_graph.ainvoke(
+        graph_res = await target_graph.ainvoke(
             {"query": query, "tenant_id": principal.tenant_id},
             thread_id=run_id,
             owner_id=principal.user_id,
+            double_texting=double_texting,
         )
         for ev in graph_res.events:
             self._append_event(run_id, ev.event_type, ev.payload)
@@ -610,6 +810,10 @@ class MeowFlowService:
         if graph_res.status == "interrupted" and graph_res.pending_interrupt is not None:
             pending_dict = dict(graph_res.pending_interrupt)
             pending_dict["requester_user_id"] = principal.user_id
+            ticket_id = str(pending_dict.get("ticket_id") or "")
+            if ticket_id:
+                self.sla_evaluator.register_ticket(ticket_id)
+                self._ticket_to_run[ticket_id] = run_id
             rec.status = "interrupted"
             rec.checkpoint_id = graph_res.checkpoint_id
             rec.pending_interrupt = pending_dict
@@ -837,3 +1041,209 @@ class MeowFlowService:
         if task is None or task.tenant_id != principal.tenant_id:
             raise KeyError(f"A2A task '{task_id}' not found")
         return copy.deepcopy(task)
+
+    # --- Atomic Component Facade (Shared by SDK, REST /v1/components/*, MCP & CLI) ---
+    def list_capabilities(self) -> dict[str, Any]:
+        return {
+            "service": "MeowFlow",
+            "capability_slots": list(self.capability_bus.capability_ids),
+            "workflows": self.list_workflows(),
+            "kill_switch": self.control_plane.level.value,
+        }
+
+    def component_guard(self, *, principal: Principal, text: str) -> dict[str, Any]:
+        """Slot 3 atomic guard: NFKC/invisible-unicode scrub, injection block & Fail-Closed PII masking."""
+        from meowflow.harness.capabilities.security_guardrails import (
+            _INJECTION_PATTERNS,
+            sanitize_untrusted_text,
+        )
+
+        self.control_plane.assert_model_allowed()
+        cleaned = sanitize_untrusted_text(text)
+        injection_detected = any(p.search(cleaned) for p in _INJECTION_PATTERNS)
+        scrubbed = self._guardrail.scrubber.scrub(cleaned)
+        masked = self._guardrail.pii_gateway.mask_for_model(scrubbed)
+        return {
+            "tenant_id": principal.tenant_id,
+            "allowed": not injection_detected,
+            "injection_detected": injection_detected,
+            "sanitized_text": masked,
+            "redacted": masked != text,
+        }
+
+    def component_policy_check(
+        self,
+        *,
+        principal: Principal,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        permission_tier: PermissionTier = PermissionTier.L0_READ,
+    ) -> dict[str, Any]:
+        """Slot 6 atomic dry-run policy evaluation (KillSwitch + Trust + Local/ShellAstGuard)."""
+        from meowflow.domain.models import ToolCall
+        from meowflow.domain.protocols import ToolSpec
+        from meowflow.harness.context import ToolExecutionRequest
+
+        args = dict(arguments or {})
+        try:
+            self.control_plane.assert_tool_allowed(tool_name, permission_tier)
+            self._policy_cap.trust_ladder.assert_permitted(principal, permission_tier)
+        except PolicyDeniedError as exc:
+            return {
+                "action": "deny",
+                "rule_id": exc.error_code,
+                "reason": str(exc),
+                "tool_name": tool_name,
+                "permission_tier": permission_tier.value,
+            }
+
+        spec = ToolSpec(
+            name=tool_name,
+            description=f"Dry-run policy check for {tool_name}",
+            input_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            strict=False,
+            permission_tier=permission_tier,
+        )
+        req = ToolExecutionRequest(
+            call=ToolCall(call_id="policy_dryrun", name=tool_name, arguments=args),
+            spec=spec,
+        )
+        decision = self._policy_cap.local_engine.evaluate(tool_req=req, principal=principal)
+        return {
+            "action": decision.action.value,
+            "rule_id": decision.rule_id,
+            "reason": decision.reason,
+            "tool_name": tool_name,
+            "permission_tier": permission_tier.value,
+        }
+
+    def component_compact(
+        self,
+        *,
+        principal: Principal,
+        messages: Sequence[dict[str, Any]],
+        force_summarize: bool = False,
+    ) -> dict[str, Any]:
+        """Slot 4 atomic context compaction & CJK-aware token estimation."""
+        from meowflow.harness.capabilities.compaction import (
+            project_tool_pair_closure,
+            truncate_to_last_compaction,
+        )
+        from meowflow.harness.context import RunContext
+
+        self.control_plane.assert_model_allowed()
+        parsed_msgs = [
+            Message(
+                message_id=str(m.get("message_id") or f"msg_{idx}"),
+                role=m.get("role", "user"),
+                content=str(m.get("content", "")),
+                pinned=bool(m.get("pinned", False)),
+            )
+            for idx, m in enumerate(messages)
+        ]
+        before_tokens = self._compaction_cap.estimate_tokens(parsed_msgs)
+        cur = truncate_to_last_compaction(parsed_msgs)
+        if len(cur) >= self._compaction_cap.snip_trigger_messages:
+            cur = project_tool_pair_closure(cur, target_count=self._compaction_cap.snip_target_messages)
+        if force_summarize and len(cur) > 4:
+            ctx: RunContext[Any] = RunContext(
+                run_id="atomic_compact",
+                thread_id="atomic_compact",
+                principal=principal,
+                deps=None,
+                env=self.env,
+            )
+            cur = self._compaction_cap.compact_history_non_destructive(ctx=ctx, messages=cur)
+        after_tokens = self._compaction_cap.estimate_tokens(cur)
+        return {
+            "before_count": len(parsed_msgs),
+            "after_count": len(cur),
+            "before_tokens_est": before_tokens,
+            "after_tokens_est": after_tokens,
+            "messages": [m.model_dump(mode="json") for m in cur],
+        }
+
+    def component_route(
+        self,
+        *,
+        principal: Principal,
+        query: str,
+        classifier_scores: Sequence[tuple[str, float]] | None = None,
+    ) -> dict[str, Any]:
+        """Slot 5 atomic 7-tier model router preview."""
+        self.control_plane.assert_model_allowed()
+        dec = self._gateway_cap.router.route(
+            query=query,
+            classifier_scores=classifier_scores,
+            degradation_level=self._gateway_cap.degradation_level,
+        )
+        return {
+            "tenant_id": principal.tenant_id,
+            "tier": dec.tier,
+            "target_provider": dec.target_provider,
+            "target_model": dec.target_model,
+            "requires_human_review": dec.requires_human_review,
+            "reason": dec.reason,
+        }
+
+    def component_budget_estimate(
+        self,
+        *,
+        principal: Principal,
+        model: str,
+        estimated_input_tokens: int,
+        max_output_tokens: int,
+        is_batch: bool = False,
+    ) -> dict[str, Any]:
+        """Slot 2 atomic exact-Fraction USD worst-case cost estimator."""
+        price = self._budget_cap.controller.pricing.get(model)
+        worst_usd = price.worst_case_cost(
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            is_batch=is_batch,
+        )
+        cap = self._budget_cap.controller.max_cost_usd
+        within_run_cap = worst_usd <= cap
+        return {
+            "tenant_id": principal.tenant_id,
+            "model": model,
+            "worst_case_usd": str(worst_usd),
+            "worst_case_usd_float": round(float(worst_usd), 8),
+            "run_cap_usd": str(cap),
+            "within_run_cap": within_run_cap,
+            "is_batch": is_batch,
+        }
+
+    def component_verify(
+        self,
+        *,
+        principal: Principal,
+        payload: str | dict[str, Any],
+        required_fields: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Slot 7 atomic structured JSON/schema verifier."""
+        from meowflow.harness.capabilities.gateway_resilience import safe_json_repair
+
+        self.control_plane.assert_model_allowed()
+        parsed: dict[str, Any]
+        if isinstance(payload, dict):
+            parsed = dict(payload)
+        else:
+            try:
+                parsed = safe_json_repair(payload)
+            except ValueError as exc:
+                return {
+                    "tenant_id": principal.tenant_id,
+                    "passed": False,
+                    "error": f"INVALID_JSON:{exc}",
+                    "parsed": None,
+                    "missing_fields": list(required_fields or ()),
+                }
+        missing = [f for f in (required_fields or ()) if f not in parsed or parsed[f] in (None, "")]
+        return {
+            "tenant_id": principal.tenant_id,
+            "passed": len(missing) == 0,
+            "error": "" if not missing else f"MISSING_FIELDS:{missing}",
+            "parsed": parsed,
+            "missing_fields": missing,
+        }

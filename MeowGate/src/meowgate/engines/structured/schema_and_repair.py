@@ -11,6 +11,15 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar, Union, get_args, get_origin
 
+from meowcore.tool_validation import (
+    has_unterminated_json_string as _core_has_unterminated_json_string,
+)
+from meowcore.tool_validation import (
+    lint_strict_schema as _core_lint_strict_schema,
+)
+from meowcore.tool_validation import (
+    validate_field_ordering as _core_validate_field_ordering,
+)
 from pydantic import BaseModel, ValidationError
 
 from meowgate.domain.errors import (
@@ -64,50 +73,28 @@ def lint_strict_schema(
     depth: int = 0,
     max_depth: int = 5,
 ) -> list[str]:
-    """Startup/CI static linter enforcing Strict JSON Schema invariants (OpenAI/Anthropic subset)."""
-    issues: list[str] = []
-    if depth > max_depth:
-        issues.append(f"{path}: nesting depth {depth} exceeds strict max_depth={max_depth}")
-        return issues
-
-    if schema.get("type") == "object":
-        if schema.get("additionalProperties") is not False:
-            issues.append(f"{path}: must explicitly declare additionalProperties=False")
-        props = schema.get("properties", {})
-        if isinstance(props, dict):
-            req = set(schema.get("required", []))
-            missing = sorted(set(props.keys()) - req)
-            if missing:
-                issues.append(f"{path}: Strict mode requires all properties in required; missing {missing}")
-            for key, sub in props.items():
-                if isinstance(sub, dict):
-                    issues.extend(lint_strict_schema(sub, path=f"{path}.{key}", depth=depth + 1, max_depth=max_depth))
-    if schema.get("type") == "array" and isinstance(schema.get("items"), dict):
-        issues.extend(lint_strict_schema(schema["items"], path=f"{path}[]", depth=depth + 1, max_depth=max_depth))
-    for comb in ("anyOf", "oneOf", "allOf"):
-        branches = schema.get(comb)
-        if isinstance(branches, list):
-            for idx, branch in enumerate(branches):
-                if isinstance(branch, dict):
-                    issues.extend(
-                        lint_strict_schema(branch, path=f"{path}.{comb}[{idx}]", depth=depth + 1, max_depth=max_depth)
-                    )
-    return issues
+    """Startup/CI static linter delegated to `meowcore.tool_validation.lint_strict_schema`."""
+    del path, depth
+    return _core_lint_strict_schema(schema, max_depth=max_depth)
 
 
 def validate_field_ordering(
     schema: dict[str, Any],
     *,
-    evidence_fields: Sequence[str] = ("evidence", "verbatim_evidence", "reason", "thought"),
-    verdict_fields: Sequence[str] = ("verdict", "label", "decision", "passed", "score", "action"),
+    evidence_fields: Sequence[str] | None = None,
+    verdict_fields: Sequence[str] | None = None,
 ) -> list[str]:
-    """Enforces causal decoder invariant: reasoning/evidence fields MUST precede verdict/label fields."""
+    """Enforces causal decoder invariant via `meowcore.tool_validation.validate_field_ordering`."""
+    if evidence_fields is None and verdict_fields is None:
+        return _core_validate_field_ordering(schema)
     props = schema.get("properties")
     if not isinstance(props, dict):
         return []
+    ev_f = evidence_fields or ("evidence", "verbatim_evidence", "reason", "thought")
+    vd_f = verdict_fields or ("verdict", "label", "decision", "passed", "score", "action")
     order = list(props.keys())
-    ev_indices = [order.index(f) for f in evidence_fields if f in order]
-    vd_indices = [order.index(f) for f in verdict_fields if f in order]
+    ev_indices = [order.index(f) for f in ev_f if f in order]
+    vd_indices = [order.index(f) for f in vd_f if f in order]
     if not ev_indices or not vd_indices:
         return []
     if max(ev_indices) > min(vd_indices):
@@ -321,20 +308,8 @@ def strip_think_tags(text: str) -> tuple[str, str]:
 
 
 def has_unterminated_string(text: str) -> bool:
-    """State-machine scan guarding against Cline's truncated-JSON silent corruption trap."""
-    in_str = False
-    escaped = False
-    for ch in text:
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-    return in_str
+    """State-machine scan delegated to `meowcore.tool_validation.has_unterminated_json_string`."""
+    return _core_has_unterminated_json_string(text)
 
 
 def _extract_first_json_candidate(text: str) -> str:

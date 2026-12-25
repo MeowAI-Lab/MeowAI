@@ -10,6 +10,15 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
 
+from meowcore.observability import (
+    MeowSpanRecord,
+    format_w3c_traceparent,
+    parse_w3c_traceparent,
+)
+from meowcore.observability import (
+    sanitize_metric_label as _core_sanitize_metric_label,
+)
+from meowcore.otel_exporter import OtlpHttpSpanExporter
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.domain.errors import scrub_text_secrets
@@ -18,20 +27,19 @@ from meowharness.domain.ports import RngPort, SystemRng, sha256_hex
 
 _ACTIVE_SPAN: contextvars.ContextVar[str | None] = contextvars.ContextVar("mh_span", default=None)
 _B64_RE = re.compile(r"(?:data:[^;]+;base64,)?[A-Za-z0-9+/]{120,}={0,2}")
-_TP_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
 
 
 def sanitize_metric_label(raw: str, *, allowlist: frozenset[str]) -> str:
-    return raw if raw in allowlist else "unknown_hallucinated"
+    return _core_sanitize_metric_label(raw, allowlist=allowlist, fallback="unknown_hallucinated")
 
 
 def parse_or_mint_traceparent(traceparent: str | None, *, seed_key: str) -> tuple[str, str, str]:
-    if traceparent:
-        m = _TP_RE.match(traceparent.strip())
-        if m:
-            return m.group(1), m.group(2), traceparent.strip()
+    parsed = parse_w3c_traceparent(traceparent)
+    if parsed is not None:
+        tid, sid = parsed
+        return tid, sid, format_w3c_traceparent(tid, sid)
     d = sha256_hex(seed_key)
-    return d[:32], d[32:48], f"00-{d[:32]}-{d[32:48]}-01"
+    return d[:32], d[32:48], format_w3c_traceparent(d[:32], d[32:48])
 
 
 def redact_telemetry(val: Any, *, content_mode: Literal["metadata_only", "full"]) -> Any:
@@ -148,3 +156,20 @@ class OTelGenAIRecorder:
     @property
     def usd_per_completed_task(self) -> Fraction:
         return self.total_billed_usd / Fraction(self.completed_tasks) if self.completed_tasks > 0 else Fraction(0)
+
+    async def export_to_otlp(self, exporter: OtlpHttpSpanExporter) -> dict[str, Any]:
+        """Export sampled/flushed GenAI spans through `meowcore.otel_exporter.OtlpHttpSpanExporter`."""
+        kept = self.force_flush()
+        source = kept if kept else list(self.flushed)
+        core_spans = [
+            MeowSpanRecord(
+                span_id=s.span_id,
+                trace_id=s.trace_id,
+                name=s.operation_name,
+                kind=s.billing_side,
+                status=s.status,
+                attributes={**s.attributes, "meowharness.cost_usd": s.cost_usd, "meowharness.duration_ms": s.duration_ms},
+            )
+            for s in source
+        ]
+        return await exporter.export_spans(core_spans)

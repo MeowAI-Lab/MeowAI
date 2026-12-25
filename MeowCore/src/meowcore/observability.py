@@ -16,6 +16,7 @@ import re
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Literal
 
 from meowcore.crypto import sha256_jcs_hex, utc_now_iso
@@ -25,6 +26,76 @@ SpanKind = Literal["SERVER", "CLIENT", "INTERNAL"]
 SpanStatus = Literal["UNSET", "OK", "ERROR"]
 
 _NUL_AND_C0_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+
+
+def parse_w3c_traceparent(header: str | None) -> tuple[str, str] | None:
+    """Parse W3C `traceparent` (`00-<32hex>-<16hex>-<flags>`) returning `(trace_id, parent_span_id)`."""
+    if not header:
+        return None
+    m = _TRACEPARENT_RE.match(header.strip().lower())
+    return (m.group(1), m.group(2)) if m is not None else None
+
+
+def format_w3c_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> str:
+    """Format canonical W3C `traceparent` header."""
+    return f"00-{trace_id}-{span_id}-{'01' if sampled else '00'}"
+
+
+def sanitize_metric_label(value: str, *, allowlist: frozenset[str], fallback: str = "other") -> str:
+    """Prevent MaybeHallucinated high-cardinality label explosion in Prometheus/OTel metrics."""
+    return value if value in allowlist else fallback
+
+
+@dataclass(slots=True)
+class TailBasedSampler:
+    """Retains 100% errors, truncations, guardrail denials, low scores & slow traces; base-samples normal."""
+
+    base_sample_rate: float = 0.10
+    slow_ms_threshold: float = 2000.0
+
+    def should_keep(
+        self,
+        *,
+        status: SpanStatus,
+        duration_ms: float = 0.0,
+        attributes: dict[str, Any] | None = None,
+        rng_unit: float = 0.0,
+    ) -> bool:
+        if status == "ERROR":
+            return True
+        attrs = attributes or {}
+        if attrs.get("gen_ai.response.finish_reason") in ("length", "max_tokens"):
+            return True
+        if attrs.get("guardrail.action") == "deny" or attrs.get("meowgate.guardrail.action") == "deny":
+            return True
+        score = attrs.get("judge.score", attrs.get("meowgate.judge.score"))
+        if isinstance(score, (int, float)) and score < 0.5:
+            return True
+        if duration_ms >= self.slow_ms_threshold:
+            return True
+        return rng_unit < self.base_sample_rate
+
+
+def compute_unit_economics(
+    *,
+    total_requests: int,
+    completed_items: int,
+    zero_llm_requests: int,
+    error_count: int,
+    total_server_cost_usd: Fraction,
+) -> dict[str, Any]:
+    """Compute standardized FinOps unit economics (`usd_per_1000_items`, `zero_llm_offload_rate`)."""
+    n = max(1, completed_items)
+    usd_per_1k = (total_server_cost_usd / Fraction(n)) * Fraction(1000)
+    return {
+        "total_requests": total_requests,
+        "completed_items": completed_items,
+        "zero_llm_offload_rate": round(zero_llm_requests / max(1, total_requests), 4),
+        "total_server_cost_usd": str(total_server_cost_usd),
+        "usd_per_1000_items": f"{float(usd_per_1k):.6f}",
+        "error_rate": round(error_count / max(1, total_requests), 4),
+    }
 
 
 def sanitize_audit_text(text: str) -> str:
@@ -49,6 +120,8 @@ class MeowSpanRecord:
     status: SpanStatus
     attributes: dict[str, Any]
     started_at: str = field(default_factory=utc_now_iso)
+    ended_at: str | None = None
+    parent_span_id: str | None = None
 
     @property
     def is_error(self) -> bool:
@@ -57,6 +130,9 @@ class MeowSpanRecord:
     @property
     def is_billable(self) -> bool:
         return self.kind == "SERVER"
+
+
+GenAIOperationName = Literal["invoke_agent", "chat", "execute_tool"]
 
 
 class MeowTelemetryCollector:
@@ -104,9 +180,13 @@ class MeowTelemetryCollector:
         kind: SpanKind = "SERVER",
         status: SpanStatus = "UNSET",
         attributes: dict[str, Any] | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        parent_span_id: str | None = None,
     ) -> MeowSpanRecord:
         sanitized = redact_byok_telemetry_copy(dict(attributes or {}))
         sanitized[f"{self.attr_prefix}.privacy_mode"] = self.privacy_mode
+        start_ts = started_at or utc_now_iso()
         rec = MeowSpanRecord(
             span_id=f"sp_{uuid.uuid4().hex[:12]}",
             trace_id=trace_id,
@@ -114,9 +194,65 @@ class MeowTelemetryCollector:
             kind=kind,
             status=status,
             attributes=sanitized,
+            started_at=start_ts,
+            ended_at=ended_at or utc_now_iso(),
+            parent_span_id=parent_span_id,
         )
         self._spans.append(rec)
         return rec
+
+    def record_genai_span(
+        self,
+        *,
+        operation: GenAIOperationName,
+        trace_id: str,
+        model: str = "",
+        tool_name: str = "",
+        agent_name: str = "",
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cache_read_tokens: int | None = None,
+        stop_reason: str | None = None,
+        cost_usd: str | None = None,
+        kind: SpanKind = "SERVER",
+        status: SpanStatus = "UNSET",
+        attributes: dict[str, Any] | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        parent_span_id: str | None = None,
+    ) -> MeowSpanRecord:
+        """Record an OTel GenAI semantic-convention span (`invoke_agent` / `chat` / `execute_tool`)."""
+        attrs: dict[str, Any] = dict(attributes or {})
+        attrs["gen_ai.operation.name"] = operation
+        if model:
+            attrs["gen_ai.request.model"] = model
+        if tool_name:
+            attrs["gen_ai.tool.name"] = tool_name
+        if agent_name:
+            attrs["gen_ai.agent.name"] = agent_name
+        if input_tokens is not None:
+            attrs["gen_ai.usage.input_tokens"] = int(input_tokens)
+        if output_tokens is not None:
+            attrs["gen_ai.usage.output_tokens"] = int(output_tokens)
+        if cache_read_tokens is not None:
+            attrs["gen_ai.usage.cache_read_input_tokens"] = int(cache_read_tokens)
+        if stop_reason is not None:
+            attrs["gen_ai.response.finish_reasons"] = stop_reason
+        if cost_usd is not None:
+            attrs["gen_ai.usage.cost_usd"] = cost_usd
+        span_name = (
+            f"{operation} {tool_name or model or agent_name}".strip()
+        )
+        return self.record_span(
+            name=span_name,
+            trace_id=trace_id,
+            kind=kind,
+            status=status,
+            attributes=attrs,
+            started_at=started_at,
+            ended_at=ended_at,
+            parent_span_id=parent_span_id,
+        )
 
     @property
     def trace_starts_emitted(self) -> int:

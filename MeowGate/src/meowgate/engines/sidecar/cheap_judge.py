@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from meowcore.evaluation import (
+    cohens_kappa as _core_cohens_kappa,
+)
+from meowcore.evaluation import (
+    exact_pass_at_k as _core_exact_pass_at_k,
+)
+from meowcore.evaluation import (
+    run_four_verifier_probes as _core_run_four_verifier_probes,
+)
+from meowcore.verifier_kit import (
+    bradley_terry_rankings as _core_bradley_terry_rankings,
+)
 from pydantic import BaseModel, ConfigDict
 
 from meowgate.domain.errors import (
@@ -69,29 +80,17 @@ def recompute_host_score(
 
 
 def compute_cohens_kappa(human_labels: Sequence[bool], judge_labels: Sequence[bool]) -> float:
-    """Human gold-set calibration gate (production threshold: kappa >= 0.75-0.80)."""
+    """Human gold-set calibration gate (delegated to `meowcore.evaluation.cohens_kappa`)."""
     if len(human_labels) != len(judge_labels) or not human_labels:
         raise ValueError("human_labels and judge_labels must be non-empty and equal length")
-    n = len(human_labels)
-    agree = sum(1 for h, j in zip(human_labels, judge_labels, strict=True) if h == j)
-    p_o = agree / n
-    p_h_yes = sum(1 for h in human_labels if h) / n
-    p_j_yes = sum(1 for j in judge_labels if j) / n
-    p_e = p_h_yes * p_j_yes + (1.0 - p_h_yes) * (1.0 - p_j_yes)
-    if abs(1.0 - p_e) < 1e-12:
-        return 1.0 if abs(p_o - 1.0) < 1e-12 else 0.0
-    return round((p_o - p_e) / (1.0 - p_e), 6)
+    return _core_cohens_kappa(human_labels, judge_labels)
 
 
 def compute_pass_at_k(n: int, c: int, k: int) -> float:
-    """Exact unbiased pass@k fixing Cline's classic `c >= k` bug (correct early exit is `n - c < k`!)."""
+    """Exact unbiased pass@k (delegated to `meowcore.evaluation.exact_pass_at_k`)."""
     if k <= 0 or n <= 0 or k > n:
         raise ValueError("Require 0 < k <= n")
-    if n - c < k:
-        return 1.0
-    if c <= 0:
-        return 0.0
-    return round(1.0 - (math.comb(n - c, k) / math.comb(n, k)), 6)
+    return _core_exact_pass_at_k(n, c, k)
 
 
 def compute_pass_power_k(p_single: float, k: int) -> float:
@@ -104,39 +103,18 @@ def bradley_terry_rankings(
     *,
     iterations: int = 50,
 ) -> dict[str, float]:
-    """MLE Bradley-Terry ratings for >=3 model/prompt versions under uneven matchups."""
-    players = sorted({a for a, _, _ in matchups} | {b for _, b, _ in matchups})
-    if not players:
-        return {}
-    wins: dict[str, float] = {p: 0.0 for p in players}
-    pairs: dict[tuple[str, str], int] = {}
+    """MLE Bradley-Terry ratings delegated to `meowcore.verifier_kit.bradley_terry_rankings`."""
+    pairs: list[tuple[str, str]] = []
     for a, b, winner in matchups:
         if winner == a:
-            wins[a] += 1.0
+            pairs.append((a, b))
         elif winner == b:
-            wins[b] += 1.0
+            pairs.append((b, a))
         else:
-            wins[a] += 0.5
-            wins[b] += 0.5
-        key = (a, b) if a < b else (b, a)
-        pairs[key] = pairs.get(key, 0) + 1
-
-    scores: dict[str, float] = {p: 1.0 for p in players}
-    for _ in range(iterations):
-        next_scores: dict[str, float] = {}
-        for p in players:
-            denom = 0.0
-            for q in players:
-                if p == q:
-                    continue
-                key = (p, q) if p < q else (q, p)
-                n_pq = pairs.get(key, 0)
-                if n_pq > 0:
-                    denom += n_pq / (scores[p] + scores[q])
-            next_scores[p] = (wins[p] / denom) if denom > 0.0 else scores[p]
-        mean = sum(next_scores.values()) / len(next_scores)
-        scores = {p: (v / mean if mean > 0 else 1.0) for p, v in next_scores.items()}
-    return {p: round(v, 4) for p, v in sorted(scores.items(), key=lambda kv: kv[1], reverse=True)}
+            pairs.append((a, b))
+            pairs.append((b, a))
+    raw = _core_bradley_terry_rankings(pairs, iterations=iterations)
+    return {p: round(v, 4) for p, v in sorted(raw.items(), key=lambda kv: kv[1], reverse=True)}
 
 
 class _RawJudgeCriterion(BaseModel):
@@ -191,6 +169,7 @@ class CalibratedCheapJudge:
         blocker_ids: frozenset[str] = frozenset(),
         trailing_cache_prefix: str | None = None,
         tenant_id: str = "default",
+        fail_soft_on_judge_error: bool = False,
     ) -> JudgeVerdict:
         # Path 0: Zero-cost deterministic code assertions ALWAYS run first!
         if deterministic_checks:
@@ -214,6 +193,7 @@ class CalibratedCheapJudge:
                     path_used="deterministic",
                     criteria=tuple(det_criteria),
                     gotchas=tuple(f"det_fail:{c.criterion_id}" for c in det_criteria if not c.passed)[:5],
+                    reward_valid=True,
                 )
 
         _, fenced_prompt = build_nonce_fenced_judge_prompt(
@@ -245,18 +225,33 @@ class CalibratedCheapJudge:
 
         # Path B: Isolated low-effort fallback (never corrupts caller's run!)
         if raw_out is None:
-            res = await pipe.extract_typed(
-                provider=self.provider,
-                model=self.judge_model,
-                system_prompt="You are an impartial, heterogeneous binary-rubric evaluator.",
-                user_prompt=fenced_prompt,
-                output_model=_RawJudgeOutput,
-                reasoning_effort="low",
-                max_tokens=384,
-            )
-            assert isinstance(res.parsed, _RawJudgeOutput)
-            raw_out = res.parsed
-            path_used = "isolated_low_effort"
+            try:
+                res = await pipe.extract_typed(
+                    provider=self.provider,
+                    model=self.judge_model,
+                    system_prompt="You are an impartial, heterogeneous binary-rubric evaluator.",
+                    user_prompt=fenced_prompt,
+                    output_model=_RawJudgeOutput,
+                    reasoning_effort="low",
+                    max_tokens=384,
+                )
+                assert isinstance(res.parsed, _RawJudgeOutput)
+                raw_out = res.parsed
+                path_used = "isolated_low_effort"
+            except (BudgetExceededError, PolicyDeniedError, ModelRefusalError, UnpricedModelError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if not fail_soft_on_judge_error:
+                    raise
+                return JudgeVerdict(
+                    passed=False,
+                    score=0.0,
+                    path_used="isolated_low_effort",
+                    criteria=(),
+                    gotchas=(f"judge_infra_fault:{type(exc).__name__}",),
+                    prompt_injection_detected=False,
+                    reward_valid=False,
+                )
 
         criteria = tuple(
             JudgeCriterionVerdict(
@@ -278,6 +273,7 @@ class CalibratedCheapJudge:
             criteria=criteria,
             gotchas=tuple(raw_out.gotchas[:5]),
             prompt_injection_detected=raw_out.prompt_injection_detected,
+            reward_valid=True,
         )
 
     async def evaluate_stop_gate(
@@ -389,18 +385,36 @@ def run_four_verifier_probes(
     mutant_payload: dict[str, Any],
     shortcut_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Zero-LLM Harbor 4-probe verifier audit: oracle==1, nop==0, variant==1, mutant<1 & shortcut==0."""
-    o = scorer(oracle_payload)
-    n = scorer(nop_payload)
-    v = scorer(variant_payload)
-    m = scorer(mutant_payload)
-    s = scorer(shortcut_payload)
-    ok = (o == 1.0) and (n == 0.0) and (v == 1.0) and (m < 1.0) and (s == 0.0)
+    """Zero-LLM Harbor 4-probe verifier audit delegated to `meowcore.evaluation` (+ `reward_valid`)."""
+    try:
+        o = scorer(oracle_payload)
+        n = scorer(nop_payload)
+        v = scorer(variant_payload)
+        m = scorer(mutant_payload)
+        s = scorer(shortcut_payload)
+        suite = _core_run_four_verifier_probes(
+            oracle_score=o,
+            nop_score=n,
+            variant_score=v,
+            mutant_score=m,
+            shortcut_score=s,
+            reward_valid=True,
+        )
+    except Exception:  # noqa: BLE001
+        suite = _core_run_four_verifier_probes(
+            oracle_score=0.0,
+            nop_score=1.0,
+            variant_score=0.0,
+            mutant_score=1.0,
+            shortcut_score=1.0,
+            reward_valid=False,
+        )
     return {
-        "all_probes_passed": ok,
-        "oracle": o,
-        "nop": n,
-        "variant": v,
-        "mutant": m,
-        "shortcut": s,
+        "all_probes_passed": suite.probes_healthy,
+        "reward_valid": suite.reward_valid,
+        "oracle": suite.oracle_score,
+        "nop": suite.nop_score,
+        "variant": suite.variant_score,
+        "mutant": suite.mutant_score,
+        "shortcut": suite.shortcut_score,
     }

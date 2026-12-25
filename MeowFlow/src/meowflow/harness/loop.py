@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any
 
+from pydantic import BaseModel
+
 from meowflow.domain.errors import ToolResultEnvelope
 from meowflow.domain.models import (
     Message,
@@ -168,7 +170,10 @@ class BoundedAgentLoop:
         user_input: str,
         ctx: RunContext[Any],
         prior_messages: Sequence[Message] = (),
+        response_format: type[BaseModel] | dict[str, Any] | None = None,
     ) -> AgentRunOutcome:
+        if response_format is not None:
+            ctx.metadata["response_format"] = response_format
         messages: list[Message] = list(prior_messages)
         if not any(m.role == "system" for m in messages):
             sys_prompt = await self._bus.build_system_prompt(ctx, self._base_system_prompt)
@@ -238,6 +243,7 @@ class BoundedAgentLoop:
                 tool_choice="auto",
                 max_tokens=ctx.options.max_tokens,
                 temperature=ctx.options.temperature,
+                response_format=response_format or ctx.metadata.get("response_format"),
             )
             response = await self._bus.execute_model_call(ctx, req, self._terminal_model_call)
             steps_used += 1
@@ -321,6 +327,12 @@ class BoundedAgentLoop:
                         metadata={**ctx.metadata, "stop_gate_status": "limit"},
                         last_response=response,
                     )
+                if gate_decision.reason.startswith("verifier_rework"):
+                    # Prune superseded failed assistant draft + prior verifier nudge to prevent reflection inflation
+                    if messages and messages[-1].message_id == response.message.message_id:
+                        messages.pop()
+                    if messages and messages[-1].message_id.startswith("nudge_"):
+                        messages.pop()
                 messages.append(
                     Message(
                         message_id=ctx.env.id_gen.next_id("nudge"),
@@ -340,6 +352,7 @@ class BoundedAgentLoop:
                 total_usage=total_usage,
                 events=list(ctx.scope.events),
                 metadata=dict(ctx.metadata),
+                parsed_output=ctx.metadata.get("parsed_output"),
                 last_response=response,
             )
 

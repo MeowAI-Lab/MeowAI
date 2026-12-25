@@ -67,6 +67,8 @@ class VerifierProbeSuiteResult:
     variant_score: float
     mutant_score: float
     probes_healthy: bool
+    shortcut_score: float | None = None
+    reward_valid: bool = True
 
 
 def run_four_verifier_probes(
@@ -75,13 +77,18 @@ def run_four_verifier_probes(
     nop_score: float = 0.0,
     variant_score: float = 1.0,
     mutant_score: float = 0.0,
+    shortcut_score: float | None = None,
+    reward_valid: bool = True,
 ) -> VerifierProbeSuiteResult:
-    """Ch16 §16.2: Verify grader calibration (`oracle==1, nop==0, variant==1, mutant<1`)."""
+    """Ch16 §16.2: Verify grader calibration (`oracle==1, nop==0, variant==1, mutant<1, shortcut==0`)."""
+    shortcut_ok = True if shortcut_score is None else (shortcut_score == 0.0)
     healthy = (
-        (oracle_score == 1.0)
+        reward_valid
+        and (oracle_score == 1.0)
         and (nop_score == 0.0)
         and (variant_score == 1.0)
         and (mutant_score < 1.0)
+        and shortcut_ok
     )
     return VerifierProbeSuiteResult(
         oracle_score=oracle_score,
@@ -89,4 +96,6 @@ def run_four_verifier_probes(
         variant_score=variant_score,
         mutant_score=mutant_score,
         probes_healthy=healthy,
+        shortcut_score=shortcut_score,
+        reward_valid=reward_valid,
     )

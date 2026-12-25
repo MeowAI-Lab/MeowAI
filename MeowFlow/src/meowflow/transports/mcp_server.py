@@ -10,7 +10,7 @@ from mcp.types import ToolAnnotations
 from meowcore.http_ops import get_mcp_principal
 
 from meowflow.domain.errors import PolicyDeniedError
-from meowflow.domain.models import Principal
+from meowflow.domain.models import PermissionTier, Principal
 from meowflow.transports.service import MeowFlowService
 
 
@@ -102,12 +102,137 @@ def build_mcp_server(
 
     @mcp.tool(
         name="flow_start_run",
-        description="Start a governed MeowFlow workflow run (respects Kill Switch and tenant ACL).",
+        description="Start a governed MeowFlow workflow run (supports optional named workflow).",
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
     )
-    async def flow_start_run(query: str, session_id: str | None = None) -> str:
-        rec = await service.astart_run(principal=_caller("write"), query=query, session_id=session_id)
+    async def flow_start_run(
+        query: str,
+        session_id: str | None = None,
+        workflow_name: str = "default",
+    ) -> str:
+        rec = await service.astart_run(
+            principal=_caller("write"),
+            query=query,
+            session_id=session_id,
+            workflow_name=workflow_name,
+        )
         return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_list_workflows",
+        description="List registered named workflows and the active 7-slot CapabilityBus stack.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_list_workflows() -> str:
+        _caller("read")
+        return json.dumps(service.list_capabilities(), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_resume_run",
+        description="Resume an interrupted MeowFlow run with an explicit approve/reject/respond decision.",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+    )
+    async def flow_resume_run(
+        run_id: str,
+        ticket_id: str,
+        decision: str,
+        reason: str = "",
+        response_text: str | None = None,
+    ) -> str:
+        norm = decision.strip().lower()
+        if norm not in ("approve", "approved", "reject", "rejected", "respond"):
+            raise PolicyDeniedError(f"Unsupported resume decision '{decision}'.", rule_id="INVALID_DECISION")
+        rec = await service.aresume_run(
+            principal=_caller("write"),
+            run_id=run_id,
+            ticket_id=ticket_id,
+            decision=norm,  # type: ignore[arg-type]
+            reason=reason,
+            response_text=response_text,
+        )
+        return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_steer_run",
+        description="Send a live steering instruction to an active MeowFlow run.",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+    )
+    async def flow_steer_run(run_id: str, instruction: str) -> str:
+        rec = service.steer_run(principal=_caller("write"), run_id=run_id, instruction=instruction)
+        return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_abort_run",
+        description="Abort an active MeowFlow run fail-closed.",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+    )
+    async def flow_abort_run(run_id: str) -> str:
+        rec = service.abort_run(principal=_caller("write"), run_id=run_id)
+        return json.dumps(rec.model_dump(mode="json"), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_component_guard",
+        description="Atomic Slot-3 SecurityGuardrail check (NFKC/injection/PII masking).",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_component_guard(text: str) -> str:
+        return json.dumps(service.component_guard(principal=_caller("read"), text=text), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_component_policy_check",
+        description="Atomic Slot-6 dry-run policy check (KillSwitch + Trust + ShellAstGuard).",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_component_policy_check(
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        permission_tier: str = "L0_READ",
+    ) -> str:
+        tier = PermissionTier(permission_tier)
+        out = service.component_policy_check(
+            principal=_caller("read"),
+            tool_name=tool_name,
+            arguments=arguments,
+            permission_tier=tier,
+        )
+        return json.dumps(out, ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_component_compact",
+        description="Atomic Slot-4 context compaction and CJK-aware token estimation.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_component_compact(messages: list[dict[str, Any]], force_summarize: bool = False) -> str:
+        out = service.component_compact(
+            principal=_caller("read"),
+            messages=messages,
+            force_summarize=force_summarize,
+        )
+        return json.dumps(out, ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_component_route",
+        description="Atomic Slot-5 7-tier model router preview.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_component_route(query: str) -> str:
+        return json.dumps(service.component_route(principal=_caller("read"), query=query), ensure_ascii=False)
+
+    @mcp.tool(
+        name="flow_component_verify",
+        description="Atomic Slot-7 structured JSON/schema verifier.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def flow_component_verify(
+        payload: str,
+        required_fields: list[str] | None = None,
+    ) -> str:
+        out = service.component_verify(
+            principal=_caller("read"),
+            payload=payload,
+            required_fields=required_fields,
+        )
+        return json.dumps(out, ensure_ascii=False)
 
     @mcp.resource("flow://status")
     async def flow_status_resource() -> str:

@@ -20,7 +20,7 @@ from meowharness.domain.protocols import ToolSpec
 
 
 class HookEvent(StrEnum):
-    """All 10 deterministic Claude-Code / Codex lifecycle hooks."""
+    """All 12 deterministic Claude-Code / Codex lifecycle hooks."""
 
     SESSION_START = "SessionStart"
     USER_PROMPT_SUBMIT = "UserPromptSubmit"
@@ -31,6 +31,8 @@ class HookEvent(StrEnum):
     PRE_COMPACT = "PreCompact"
     SUBAGENT_START = "SubagentStart"
     SUBAGENT_STOP = "SubagentStop"
+    NOTIFICATION = "Notification"
+    SESSION_END = "SessionEnd"
     STOP = "Stop"
 
 
@@ -121,6 +123,120 @@ class HookEngine:
         for hook in self._hooks:
             hook._fired = False
 
+    def load_from_json(
+        self,
+        hooks_json_path: Path,
+        *,
+        prompt_evaluator: Callable[[str, dict[str, Any]], Awaitable[HookOutcome] | HookOutcome] | None = None,
+        cwd: Path | None = None,
+    ) -> int:
+        """Load `.agents/hooks/hooks.json` supporting BOTH `command` (subprocess stdin JSON + exit 0/2) and `prompt` engines."""
+        import json as _json
+        import shlex as _shlex
+
+        if not hooks_json_path.exists():
+            return 0
+        raw = _json.loads(hooks_json_path.read_text(encoding="utf-8"))
+        entries = raw.get("hooks", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        loaded = 0
+        for idx, item in enumerate(entries):
+            if not isinstance(item, dict):
+                continue
+            ev_name = str(item.get("event", "")).strip()
+            try:
+                ev = HookEvent(ev_name)
+            except ValueError:
+                continue
+            hook_id = str(item.get("id") or f"json_hook_{idx}")
+            engine = str(item.get("type", "command")).strip().lower()
+            timeout_s = float(item.get("timeout_seconds", 5.0))
+            on_fail: Literal["block", "warn"] = "warn" if item.get("on_failure") == "warn" else "block"
+            once = bool(item.get("once", False))
+
+            if engine == "command":
+                cmd_val = item.get("command")
+                argv = (
+                    [str(x) for x in cmd_val]
+                    if isinstance(cmd_val, list)
+                    else _shlex.split(str(cmd_val or ""))
+                )
+                if not argv:
+                    continue
+
+                def _make_cmd_handler(
+                    bound_argv: list[str],
+                    bound_cwd: Path | None,
+                ) -> HookHandlerFn:
+                    async def _cmd_handler(payload: dict[str, Any]) -> HookOutcome:
+                        proc = await asyncio.create_subprocess_exec(
+                            *bound_argv,
+                            cwd=str(bound_cwd) if bound_cwd is not None else None,
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        out_b, err_b = await proc.communicate(
+                            _json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+                        )
+                        stdout_txt = out_b.decode("utf-8", errors="replace").strip()
+                        stderr_txt = err_b.decode("utf-8", errors="replace").strip()
+                        if proc.returncode == 2:
+                            return HookOutcome(exit_code=2, stderr=stderr_txt or "Blocked by command hook (exit 2).")
+                        if proc.returncode != 0:
+                            raise RuntimeError(f"Command hook exited with code {proc.returncode}: {stderr_txt}")
+                        if stdout_txt.startswith("{"):
+                            try:
+                                parsed = _json.loads(stdout_txt)
+                                if isinstance(parsed, dict):
+                                    return HookOutcome(
+                                        exit_code=0,
+                                        additional_context=str(parsed.get("additional_context", "")),
+                                        updated_input=parsed.get("updated_input"),
+                                        defer=bool(parsed.get("defer", False)),
+                                    )
+                            except _json.JSONDecodeError:
+                                pass
+                        return HookOutcome(exit_code=0, additional_context=stdout_txt)
+
+                    return _cmd_handler
+
+                self.register(
+                    hook_id=hook_id,
+                    event=ev,
+                    handler=_make_cmd_handler(argv, cwd),
+                    timeout_seconds=timeout_s,
+                    on_failure=on_fail,
+                    once=once,
+                )
+                loaded += 1
+            elif engine == "prompt":
+                rubric = str(item.get("prompt", "")).strip()
+                if not rubric or prompt_evaluator is None:
+                    continue
+
+                def _make_prompt_handler(
+                    bound_rubric: str,
+                    bound_eval: Callable[[str, dict[str, Any]], Awaitable[HookOutcome] | HookOutcome],
+                ) -> HookHandlerFn:
+                    async def _prompt_handler(payload: dict[str, Any]) -> HookOutcome:
+                        res = bound_eval(bound_rubric, payload)
+                        if isinstance(res, Awaitable):
+                            return await res
+                        return res
+
+                    return _prompt_handler
+
+                self.register(
+                    hook_id=hook_id,
+                    event=ev,
+                    handler=_make_prompt_handler(rubric, prompt_evaluator),
+                    timeout_seconds=timeout_s,
+                    on_failure=on_fail,
+                    once=once,
+                )
+                loaded += 1
+        return loaded
+
     async def dispatch(
         self,
         event: HookEvent,
@@ -207,9 +323,11 @@ class PlanModeController:
         plan_model: str = "plan-reasoner",
         act_model: str = "act-coder",
         in_isolated_sandbox: bool = False,
+        preserve_static_tool_prefix: bool = False,
     ) -> None:
         effective_mode = initial_mode if initial_mode is not None else mode
         self.in_isolated_sandbox = in_isolated_sandbox
+        self.preserve_static_tool_prefix = preserve_static_tool_prefix
         self._mode: PermissionMode = PermissionMode.DEFAULT
         self.mode = effective_mode
         self.plan_model = plan_model
@@ -238,8 +356,8 @@ class PlanModeController:
         return self.plan_model if self.mode == PermissionMode.PLAN else self.act_model
 
     def filter_tools_for_mode(self, tools: Sequence[ToolSpec]) -> tuple[ToolSpec, ...]:
-        """Physically strip ALL mutating/write tools when in PlanMode!"""
-        if self.mode == PermissionMode.PLAN:
+        """Strip mutating tools in PlanMode, or preserve static tool array for Prompt Cache when enabled."""
+        if self.mode == PermissionMode.PLAN and not self.preserve_static_tool_prefix:
             return tuple(
                 t for t in tools if t.permission_tier == PermissionTier.L0_READ and not t.mutates_workspace
             )

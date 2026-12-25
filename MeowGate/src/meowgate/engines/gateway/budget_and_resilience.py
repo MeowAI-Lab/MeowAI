@@ -5,9 +5,19 @@ from __future__ import annotations
 import asyncio
 import copy
 from dataclasses import dataclass, field
-from enum import StrEnum
 from fractions import Fraction
 from typing import Any
+
+from meowcore.adapters import validate_pinned_model_id
+from meowcore.resilience import (
+    BreakerState as BreakerState,
+)
+from meowcore.resilience import (
+    ThreeStateCircuitBreaker as _CoreThreeStateCircuitBreaker,
+)
+from meowcore.resilience import (
+    clean_options_for_fallback as _core_clean_options_for_fallback,
+)
 
 from meowgate.domain.errors import (
     BudgetExceededError,
@@ -40,6 +50,7 @@ class ModelSlotRegistry:
         self._slots: dict[ModelSlot, tuple[ProviderName, str]] = {}
 
     def register(self, slot: ModelSlot, provider: ProviderName, model_id: str) -> None:
+        validate_pinned_model_id(model_id)
         low = model_id.lower()
         if slot == ModelSlot.EMBEDDING and any(k in low for k in self._GENERATIVE_ONLY_KEYWORDS):
             raise PolicyDeniedError(
@@ -152,15 +163,15 @@ DEFAULT_PRICE_CARDS: dict[str, ModelPriceCard] = {
         cache_write_per_1m_usd=Fraction(110, 100),
         output_per_1m_usd=Fraction(440, 100),
     ),
-    "claude-3-5-haiku-latest": ModelPriceCard(
-        model_id="claude-3-5-haiku-latest",
+    "claude-3-5-haiku-20241022": ModelPriceCard(
+        model_id="claude-3-5-haiku-20241022",
         input_per_1m_usd=Fraction(80, 100),
         cache_read_per_1m_usd=Fraction(8, 100),
         cache_write_per_1m_usd=Fraction(1, 1),
         output_per_1m_usd=Fraction(4, 1),
     ),
-    "claude-3-5-sonnet-latest": ModelPriceCard(
-        model_id="claude-3-5-sonnet-latest",
+    "claude-sonnet-4-20250514": ModelPriceCard(
+        model_id="claude-sonnet-4-20250514",
         input_per_1m_usd=Fraction(3, 1),
         cache_read_per_1m_usd=Fraction(30, 100),
         cache_write_per_1m_usd=Fraction(375, 100),
@@ -448,14 +459,8 @@ class DualBucketRateLimiter:
             self._sem.release()
 
 
-class BreakerState(StrEnum):
-    CLOSED = "closed"
-    OPEN = "open"
-    HALF_OPEN = "half_open"
-
-
 class ThreeStateCircuitBreaker:
-    """Per-provider/model 3-state circuit breaker (CLOSED -> OPEN -> HALF_OPEN)."""
+    """Per-provider/model 3-state circuit breaker delegating state machine to `meowcore.resilience`."""
 
     def __init__(
         self,
@@ -467,32 +472,31 @@ class ThreeStateCircuitBreaker:
         self.failure_threshold = max(1, failure_threshold)
         self.cooldown_seconds = cooldown_seconds
         self._clock = clock or SystemClock()
-        self._failures: dict[str, int] = {}
-        self._open_until: dict[str, float] = {}
+        self._breakers: dict[str, _CoreThreeStateCircuitBreaker] = {}
+
+    def _for(self, target: str) -> _CoreThreeStateCircuitBreaker:
+        b = self._breakers.get(target)
+        if b is None:
+            b = _CoreThreeStateCircuitBreaker(
+                failure_threshold=self.failure_threshold,
+                cooldown_seconds=self.cooldown_seconds,
+                clock=self._clock.monotonic_seconds,
+            )
+            self._breakers[target] = b
+        return b
 
     def state(self, target: str) -> BreakerState:
-        until = self._open_until.get(target)
-        if until is None:
-            return BreakerState.CLOSED
-        if self._clock.monotonic_seconds() < until:
-            return BreakerState.OPEN
-        return BreakerState.HALF_OPEN
+        return self._for(target).state
 
     def assert_allowed(self, target: str) -> None:
         if self.state(target) == BreakerState.OPEN:
             raise CircuitOpenError(target)
 
     def record_success(self, target: str) -> None:
-        self._failures[target] = 0
-        self._open_until.pop(target, None)
+        self._for(target).record_success()
 
     def record_failure(self, target: str) -> BreakerState:
-        fails = self._failures.get(target, 0) + 1
-        self._failures[target] = fails
-        if fails >= self.failure_threshold:
-            self._open_until[target] = self._clock.monotonic_seconds() + self.cooldown_seconds
-            return BreakerState.OPEN
-        return BreakerState.CLOSED
+        return self._for(target).record_failure()
 
 
 @dataclass(frozen=True, slots=True)
@@ -526,12 +530,12 @@ _PRIVATE_VENDOR_OPTION_KEYS = frozenset(
 
 
 def clean_options_for_fallback(options: dict[str, Any] | None) -> dict[str, Any]:
-    """Strips vendor-private cache/thinking headers before cross-provider failover to prevent cascading HTTP 400."""
-    cleaned = copy.deepcopy(dict(options or {}))
+    """Strips vendor-private cache/thinking headers via `meowcore.resilience.clean_options_for_fallback`."""
+    cleaned_core, _ = _core_clean_options_for_fallback(copy.deepcopy(dict(options or {})))
     for k in _PRIVATE_VENDOR_OPTION_KEYS:
-        cleaned.pop(k, None)
-    cleaned["sdk_max_retries"] = 0  # Anti-retry-multiplication invariant!
-    return cleaned
+        cleaned_core.pop(k, None)
+    cleaned_core["sdk_max_retries"] = 0  # Anti-retry-multiplication invariant!
+    return cleaned_core
 
 
 @dataclass(slots=True)

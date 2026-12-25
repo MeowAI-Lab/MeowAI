@@ -15,6 +15,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from meowcore.journal import WorkflowJournal as _CoreWorkflowJournal
+from meowcore.security import resolve_contained_path
+
 from meowgate.domain.errors import (
     BudgetExceededError,
     CircuitOpenError,
@@ -94,29 +97,33 @@ class ToonMicroBatchCodec:
 
 
 class WorkflowJournal:
-    """Zero-dependency crash-resumable batch journal with O_CREAT|O_EXCL, flock & cross-process SHA-256 keys."""
+    """Crash-resumable batch journal delegating JSONL storage & semantic keys to `meowcore.journal.WorkflowJournal`."""
 
     def __init__(self, journal_dir: Path, run_id: str) -> None:
         self.journal_dir = journal_dir.resolve()
         self.journal_dir.mkdir(parents=True, exist_ok=True)
         safe_id = _validate_run_id(run_id)
         self.run_id = safe_id
-        self.journal_path = (self.journal_dir / f"{safe_id}.journal.jsonl").resolve()
-        self.manifest_path = (self.journal_dir / f"{safe_id}.manifest.json").resolve()
-        self.lock_path = (self.journal_dir / f"{safe_id}.lock").resolve()
-        for p in (self.journal_path, self.manifest_path, self.lock_path):
-            if not p.is_relative_to(self.journal_dir):
-                raise PolicyDeniedError(
-                    f"Journal path escapes journal_dir for run_id='{run_id}'.",
-                    rule_id="JOURNAL_PATH_TRAVERSAL",
-                )
+        try:
+            self.journal_path = resolve_contained_path(self.journal_dir, f"{safe_id}.journal.jsonl")
+            self.manifest_path = resolve_contained_path(self.journal_dir, f"{safe_id}.manifest.json")
+            self.lock_path = resolve_contained_path(self.journal_dir, f"{safe_id}.lock")
+        except ValueError as exc:
+            raise PolicyDeniedError(
+                f"Journal path escapes journal_dir for run_id='{run_id}'.",
+                rule_id="JOURNAL_PATH_TRAVERSAL",
+            ) from exc
+        self._core = _CoreWorkflowJournal(self.journal_dir, filename=f"{safe_id}.journal.jsonl")
         self._lock_fd: int | None = None
         self._write_lock = threading.Lock()
 
     @staticmethod
     def semantic_key(*, kind: str, item_id: str, payload: dict[str, Any], schema_version: str = "v1") -> str:
-        """Cross-process stable SHA-256 semantic key (NEVER Python salted built-in hash())."""
-        return sha256_hex({"kind": kind, "item_id": item_id, "payload": payload, "v": schema_version})
+        """Cross-process stable SHA-256 semantic key delegated to `meowcore.journal.WorkflowJournal`."""
+        return _CoreWorkflowJournal.semantic_key(
+            f"{kind}:{schema_version}",
+            {"item_id": item_id, "payload": payload},
+        )
 
     def acquire_exclusive_lock(self) -> None:
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
@@ -158,35 +165,30 @@ class WorkflowJournal:
         if not self.journal_path.exists():
             return {}
         done: dict[str, BatchItemResult] = {}
+        # Support both MeowCore `{k, v}` format and legacy `{semantic_key, result}` lines
+        for skey, payload in self._core.load_all().items():
+            done[skey] = BatchItemResult.model_validate(payload).model_copy(update={"from_journal": True})
+        if done:
+            return done
         lines = self.journal_path.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):
             if not line.strip():
                 continue
             try:
                 row = json.loads(line)
-                done[str(row["semantic_key"])] = BatchItemResult.model_validate(row["result"]).model_copy(
-                    update={"from_journal": True}
-                )
+                if "semantic_key" in row and "result" in row:
+                    done[str(row["semantic_key"])] = BatchItemResult.model_validate(row["result"]).model_copy(
+                        update={"from_journal": True}
+                    )
             except (json.JSONDecodeError, KeyError, ValueError):
-                # Tolerate torn trailing line from SIGKILL/power-loss crash
                 if idx == len(lines) - 1:
                     break
                 raise
         return done
 
     def append_result(self, semantic_key: str, result: BatchItemResult) -> None:
-        line = (
-            json.dumps(
-                {"semantic_key": semantic_key, "result": result.model_dump(mode="json")},
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            + "\n"
-        )
-        with self._write_lock, self.journal_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        with self._write_lock:
+            self._core.append(semantic_key, result.model_dump(mode="json"))
 
 
 class IngestCommitCoordinator:

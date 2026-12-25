@@ -12,6 +12,7 @@ from meowcore.tool_validation import ToolArgumentValidator
 
 from meowflow.domain.errors import ErrorClass, MeowFlowError, ToolResultEnvelope
 from meowflow.domain.models import Message, ModelResponse, ToolResult
+from meowflow.graph.hitl import InterruptSignal
 from meowflow.harness.context import (
     ModelRequest,
     RunContext,
@@ -356,7 +357,7 @@ class CapabilityBus:
 
         try:
             result = await chain(ctx, req)
-        except MeowFlowError:
+        except (MeowFlowError, InterruptSignal):
             raise
         except Exception as exc:  # noqa: BLE001
             result = ToolResult(

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import html
 import json
 import re
 import unicodedata
@@ -11,6 +9,9 @@ import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from meowcore.fides import strip_egress_file_metadata
+from meowcore.security import EightEncodingStreamRedactor, strip_invisible_unicode
 
 from meowharness.domain.errors import PolicyDeniedError
 from meowharness.domain.models import (
@@ -41,7 +42,7 @@ _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    cleaned = _CTRL_BIDI_RE.sub("", _ANSI_OSC_RE.sub("", text))
+    cleaned = _CTRL_BIDI_RE.sub("", _ANSI_OSC_RE.sub("", strip_invisible_unicode(text)))
     for tok in _SPECIAL_TOKS:
         if tok in cleaned:
             cleaned = cleaned.replace(tok, tok[:2] + "\u200c" + tok[2:])
@@ -49,67 +50,34 @@ def sanitize_untrusted_text(text: str) -> str:
 
 
 def strip_jpeg_exif(raw: bytes) -> bytes:
-    if not raw.startswith(b"\xff\xd8"):
-        return raw
-    out = bytearray(b"\xff\xd8")
-    i = 2
-    n = len(raw)
-    while i < n:
-        if raw[i] != 0xFF:
-            out.extend(raw[i:])
-            break
-        # Skip consecutive 0xFF fill bytes per JPEG spec
-        while i + 1 < n and raw[i + 1] == 0xFF:
-            i += 1
-        if i + 1 >= n:
-            out.extend(raw[i:])
-            break
-        marker = raw[i + 1]
-        if marker in (0xD8, 0xD9, 0xDA) or i + 4 > n:
-            out.extend(raw[i:])
-            break
-        seg_len = int.from_bytes(raw[i + 2 : i + 4], "big")
-        if seg_len < 2 or i + 2 + seg_len > n:
-            break
-        if marker not in (0xE1, 0xFE):
-            out.extend(raw[i : i + 2 + seg_len])
-        i += 2 + seg_len
-    return bytes(out)
+    """Delegate JPEG EXIF/COM metadata stripping to `meowcore.fides.strip_egress_file_metadata`."""
+    return strip_egress_file_metadata(raw, mime_type="image/jpeg")
 
 
 class SecretScrubber:
-    """8-variant secret redactor (raw, JSON, reversed, std/url Base64, hex, URL, HTML)."""
+    """8-variant streaming & batch secret redactor delegated to `meowcore.security.EightEncodingStreamRedactor`."""
 
     def __init__(self, secrets: Sequence[str] = ()) -> None:
-        self._variants: list[str] = []
+        self._secrets: list[str] = []
+        self._core = EightEncodingStreamRedactor([])
         for s in secrets:
             self.register(s)
 
     def register(self, secret: str) -> None:
-        if len(secret) < 6:
+        if len(secret) < 6 or secret in self._secrets:
             return
-        raw_b = secret.encode("utf-8")
-        forms = (
-            secret,
-            json.dumps(secret)[1:-1],
-            secret[::-1],
-            base64.b64encode(raw_b).decode("ascii").rstrip("="),
-            base64.urlsafe_b64encode(raw_b).decode("ascii").rstrip("="),
-            raw_b.hex(),
-            urllib.parse.quote(secret, safe=""),
-            html.escape(secret, quote=True),
-        )
-        for f in forms:
-            if len(f) >= 6 and f not in self._variants:
-                self._variants.append(f)
-        self._variants.sort(key=len, reverse=True)
+        self._secrets.append(secret)
+        self._core = EightEncodingStreamRedactor(list(self._secrets))
 
     def scrub(self, text: str) -> str:
-        out = text
-        for v in self._variants:
-            if v in out:
-                out = out.replace(v, "[REDACTED_SECRET]")
-        return out
+        cleaned, _ = self._core.redact_text(text)
+        return cleaned
+
+    def feed_chunk(self, chunk: str) -> str:
+        return self._core.feed_chunk(chunk)
+
+    def flush(self) -> str:
+        return self._core.flush()
 
 
 class FailClosedPiiGateway:

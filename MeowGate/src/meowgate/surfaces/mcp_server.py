@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 from meowcore.http_ops import get_mcp_principal
 
 from meowgate.domain.errors import PolicyDeniedError
-from meowgate.domain.models import FailMode, Principal, RiskTier
+from meowgate.domain.models import BatchItemRequest, FailMode, Principal, ProviderName, RiskTier
 from meowgate.surfaces.sidecar_sdk import MeowGateSidecar
 
 # Critical rules strictly self-contained in first 512 chars to survive client truncation!
@@ -151,5 +151,95 @@ def create_stateless_mcp_server(
             "offline_batch_usd": str(rec.offline_batch_usd),
             "reason": rec.reason,
         }
+
+    @mcp.tool(
+        name="meowgate_run_pipeline",
+        description="End-to-end loop-free System-1 pipeline: guard_ingress -> pre_route -> optional extract/decide -> optional judge.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def meowgate_run_pipeline(
+        text: str,
+        mime_type: str = "text/plain",
+        document_text: str | None = None,
+        decision_options: list[str] | None = None,
+        rubric: str | None = None,
+        expected_reference: str | None = None,
+    ) -> dict[str, Any]:
+        out, tp = await sidecar.run_pipeline(
+            text=text,
+            principal=_caller(),
+            mime_type=mime_type,
+            document_text=document_text,
+            decision_options=decision_options,
+            rubric=rubric,
+            expected_reference=expected_reference,
+        )
+        return {"traceparent": tp, **out}
+
+    @mcp.tool(
+        name="meowgate_guard_ingress",
+        description="Atomic ingress guardrail checking untrusted text for injection, invisible unicode & PII.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def meowgate_guard_ingress(text: str) -> dict[str, Any]:
+        verdict, tp = await sidecar.guard_ingress(
+            text=text, principal=_caller(), fail_mode=FailMode.CLOSED
+        )
+        return {"traceparent": tp, "verdict": verdict.model_dump(mode="json")}
+
+    @mcp.tool(
+        name="meowgate_decide",
+        description="Atomic System-1 single-pass First-Token logprobs Verbalizer classification.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def meowgate_decide(
+        text: str,
+        options: list[str],
+        system_rubric: str = "Classify strictly into one option letter.",
+    ) -> dict[str, Any]:
+        verdict, tp = await sidecar.decide_system1(
+            text=text,
+            options=options,
+            principal=_caller(),
+            system_rubric=system_rubric,
+        )
+        return {"traceparent": tp, "verdict": verdict.model_dump(mode="json")}
+
+    @mcp.tool(
+        name="meowgate_submit_batch",
+        description="Submit a 50%-discount offline batch job scoped to the verified caller tenant.",
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+    )
+    async def meowgate_submit_batch(
+        batch_id: str,
+        items: list[dict[str, Any]],
+        provider: str = "openai",
+        model: str = "fast-mini",
+        system_prompt: str = "Classify each item into strict JSON.",
+    ) -> dict[str, Any]:
+        caller = _caller()
+        parsed_items = [BatchItemRequest.model_validate(it) for it in items]
+        rec = await sidecar.submit_offline_batch(
+            provider=ProviderName(provider),
+            batch_id=batch_id,
+            model=model,
+            items=parsed_items,
+            system_prompt=system_prompt,
+            tenant_id=caller.tenant_id,
+        )
+        return rec.model_dump(mode="json")
+
+    @mcp.tool(
+        name="meowgate_get_batch_results",
+        description="Fetch completed offline batch results strictly scoped to the verified caller tenant.",
+        annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False),
+    )
+    async def meowgate_get_batch_results(batch_id: str, provider: str = "openai") -> dict[str, Any]:
+        rows = await sidecar.get_offline_batch_results(
+            provider=ProviderName(provider),
+            batch_id=batch_id,
+            principal=_caller(),
+        )
+        return {"batch_id": batch_id, "provider": provider, "items": rows}
 
     return mcp

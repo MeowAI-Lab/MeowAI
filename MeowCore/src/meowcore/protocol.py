@@ -304,3 +304,88 @@ def mount_standard_ops_routes(
         )
 
     return controller
+
+
+def sse_response_headers() -> dict[str, str]:
+    """Standard anti-buffering headers for SSE / AG-UI / NDJSON streaming responses."""
+    return {
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
+
+def format_sse_heartbeat() -> str:
+    """Standard 15-20s SSE comment keepalive frame."""
+    return ": ping\n\n"
+
+
+class StreamingBodyLimitMiddleware:
+    """Pure-ASGI streaming request-body byte cap defending against Content-Length & chunked-encoding 413 DoS."""
+
+    def __init__(self, app: Any, *, max_body_bytes: int = 2 * 1024 * 1024) -> None:
+        self.app = app
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+
+    @staticmethod
+    async def _send_413(send: Any) -> None:
+        payload = b'{"code":"PAYLOAD_TOO_LARGE","message":"Request body exceeded limit","retryable":false}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload, "more_body": False})
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # 1. Pre-body Content-Length fast-fail
+        for k, v in scope.get("headers") or ():
+            if k.lower() == b"content-length":
+                raw = v.decode("ascii", errors="ignore").strip()
+                if raw.isdigit() and int(raw) > self.max_body_bytes:
+                    await self._send_413(send)
+                    return
+
+        total = 0
+        exceeded = False
+        sent_413 = False
+
+        async def _limited_receive() -> dict[str, Any]:
+            nonlocal total, exceeded
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                body = msg.get("body") or b""
+                total += len(body)
+                if total > self.max_body_bytes:
+                    exceeded = True
+                    raise _BodyTooLargeError()
+            return dict(msg)
+
+        async def _guarded_send(message: dict[str, Any]) -> None:
+            nonlocal sent_413
+            if exceeded:
+                if not sent_413:
+                    sent_413 = True
+                    await self._send_413(send)
+                return
+            await send(message)
+
+        try:
+            await self.app(scope, _limited_receive, _guarded_send)
+        except _BodyTooLargeError:
+            if not sent_413:
+                sent_413 = True
+                await self._send_413(send)
+
+
+class _BodyTooLargeError(Exception):
+    pass

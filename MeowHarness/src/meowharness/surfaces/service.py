@@ -21,11 +21,12 @@ from meowcore.adapters import (
 )
 from meowcore.config_base import is_dev_environment, resolve_strict_environment
 from meowcore.protocol import BearerAuthError, verify_signed_bearer_token
+from meowcore.verifier_kit import ReleaseBundle
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowharness.config import HarnessSettings
 from meowharness.core.loop import LiveTurnControl, PureHarnessLoop
-from meowharness.domain.errors import PolicyDeniedError, ToolResultEnvelope
+from meowharness.domain.errors import ApprovalRequiredError, PolicyDeniedError, ToolResultEnvelope
 from meowharness.domain.models import (
     Message,
     ModelResponse,
@@ -38,13 +39,24 @@ from meowharness.domain.models import (
     UsageMetrics,
 )
 from meowharness.domain.ports import DeterministicEnv
-from meowharness.domain.protocols import LLMProviderProtocol, ToolProtocol, ToolSpec
+from meowharness.domain.protocols import (
+    LLMProviderProtocol,
+    ToolProtocol,
+    ToolSpec,
+    VerifierProtocol,
+)
+from meowharness.vehicles.context.compaction import ContextCompactionEngine
+from meowharness.vehicles.extensibility.scaffolding import run_entropy_doc_gardening_check
+from meowharness.vehicles.extensibility.skills_mcp_rag import SkillCatalog
 from meowharness.vehicles.governance.hooks_and_plan import PlanModeController
 from meowharness.vehicles.governance.policy_and_receipts import (
     GovernancePolicyEngine,
     KillSwitchLevel,
     RuntimeControlPlane,
 )
+from meowharness.vehicles.verifier.harbor_runner import MultiStageStopVerifier
+from meowharness.vehicles.workspace.aci_tools import build_builtin_aci_tools
+from meowharness.vehicles.workspace.fs_and_repomap import RepoMapBuilder, WorkspaceCheckpointer
 
 
 class SessionView(BaseModel):
@@ -405,6 +417,9 @@ class MeowHarnessService:
         tools: Sequence[ToolProtocol] | None = None,
         sqlite_path: str | Path | None = None,
         settings: HarnessSettings | None = None,
+        workspace_root: Path | None = None,
+        skills_root: Path | None = None,
+        verifier: VerifierProtocol | None = None,
     ) -> None:
         self.settings = settings or HarnessSettings()
         effective_env = resolve_strict_environment("MEOWHARNESS", explicit=self.settings.environment)
@@ -412,6 +427,24 @@ class MeowHarnessService:
         self.in_isolated_sandbox = bool(self.settings.in_isolated_sandbox)
         self.env = env or DeterministicEnv()
         self.control_plane = control_plane or RuntimeControlPlane()
+        self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
+        resolved_skills = (
+            skills_root.resolve()
+            if skills_root is not None
+            else ((self._workspace_root / "skills") if self._workspace_root is not None else None)
+        )
+        self._skills_root = resolved_skills
+        self._skill_catalog: SkillCatalog | None = (
+            SkillCatalog(resolved_skills) if resolved_skills is not None else None
+        )
+        self._policy_engine = GovernancePolicyEngine(control_plane=self.control_plane)
+        self._compaction_engine = ContextCompactionEngine()
+        self._checkpointer: WorkspaceCheckpointer | None = (
+            WorkspaceCheckpointer(self._workspace_root) if self._workspace_root is not None else None
+        )
+        self._verifier: VerifierProtocol = verifier or MultiStageStopVerifier(
+            workspace_root=self._workspace_root
+        )
         self._llm: LLMProviderProtocol = (
             llm
             if llm is not None
@@ -421,9 +454,12 @@ class MeowHarnessService:
                 else _DeterministicLocalHarnessLLM()
             )
         )
-        self._tools: tuple[ToolProtocol, ...] = (
-            tuple(tools) if tools is not None else (_WorkspaceProbeTool(),)
-        )
+        if tools is not None:
+            self._tools: tuple[ToolProtocol, ...] = tuple(tools)
+        elif self._workspace_root is not None:
+            self._tools = (_WorkspaceProbeTool(), *build_builtin_aci_tools(self._workspace_root))
+        else:
+            self._tools = (_WorkspaceProbeTool(),)
         dev_tokens: dict[str, dict[str, Any]] = (
             {
                 "dev-eng-token": {
@@ -581,6 +617,7 @@ class MeowHarnessService:
         prompt: str,
         session_id: str | None = None,
         mode: PermissionMode = PermissionMode.PLAN,
+        max_steps: int = 6,
     ) -> RunView:
         self.control_plane.assert_model_allowed()
         sid = session_id or self._next_unique_id("sess", self._sessions)
@@ -600,27 +637,34 @@ class MeowHarnessService:
         plan_ctrl = PlanModeController(
             initial_mode=mode,
             in_isolated_sandbox=self.in_isolated_sandbox,
+            preserve_static_tool_prefix=True,
         )
         loop = PureHarnessLoop(
             llm=self._llm,
             tools=self._tools,
             plan_mode=plan_ctrl,
             policy=GovernancePolicyEngine(control_plane=self.control_plane),
+            verifier=self._verifier,
             env=self.env,
         )
         prior_msgs = list(sess.messages)
         ctrl = LiveTurnControl()
-        loop_res = await loop.arun(
-            user_input=prompt,
-            principal=principal,
-            session_id=sid,
-            max_steps=6,
-            control=ctrl,
-            prior_messages=prior_msgs,
-        )
+        pre_run_id = self._next_unique_id("run", self._runs)
+        self._active_controls[pre_run_id] = ctrl
+        try:
+            loop_res = await loop.arun(
+                user_input=prompt,
+                principal=principal,
+                session_id=sid,
+                max_steps=max_steps,
+                control=ctrl,
+                prior_messages=prior_msgs,
+            )
+        finally:
+            self._active_controls.pop(pre_run_id, None)
         rid = loop_res.run_id
         if rid in self._runs:
-            rid = self._next_unique_id("run", self._runs)
+            rid = pre_run_id
         ans = loop_res.final_answer
         sess.messages.extend(
             [
@@ -703,8 +747,11 @@ class MeowHarnessService:
         prompt: str,
         session_id: str | None = None,
         mode: PermissionMode = PermissionMode.PLAN,
+        max_steps: int = 6,
     ) -> RunView:
-        coro = self.astart_run(principal=principal, prompt=prompt, session_id=session_id, mode=mode)
+        coro = self.astart_run(
+            principal=principal, prompt=prompt, session_id=session_id, mode=mode, max_steps=max_steps
+        )
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -713,6 +760,61 @@ class MeowHarnessService:
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
+
+    def get_run(self, *, principal: Principal, run_id: str) -> RunView:
+        rv = self._runs.get(run_id)
+        if rv is None or rv.tenant_id != principal.tenant_id:
+            raise KeyError(f"Run '{run_id}' not found")
+        return rv.model_copy(deep=True)
+
+    async def arewind_session(
+        self,
+        *,
+        principal: Principal,
+        session_id: str,
+        mode: Literal["both", "conversation_only", "code_only", "summarize_from_here"] = "conversation_only",
+        up_to_message_id: str | None = None,
+        checkpoint_id: str | None = None,
+        summary_text: str | None = None,
+    ) -> dict[str, Any]:
+        """4-mode session/workspace rewind (`both` | `conversation_only` | `code_only` | `summarize_from_here`)."""
+        sess = self._sessions.get(session_id)
+        if sess is None or sess.tenant_id != principal.tenant_id:
+            raise KeyError(f"Session '{session_id}' not found")
+        out: dict[str, Any] = {"mode": mode, "session_id": session_id}
+        if mode in ("both", "conversation_only"):
+            if up_to_message_id:
+                idx = next((i for i, m in enumerate(sess.messages) if m.message_id == up_to_message_id), None)
+                if idx is None:
+                    raise KeyError(f"Message '{up_to_message_id}' not found in session '{session_id}'")
+                sess.messages = list(sess.messages[: idx + 1])
+            elif sess.messages:
+                sess.messages = list(sess.messages[:-1])
+            await asyncio.to_thread(self._save_session, sess)
+            out["messages_remaining"] = len(sess.messages)
+        if mode in ("both", "code_only"):
+            if self._checkpointer is None:
+                raise PolicyDeniedError(
+                    "Code rewind requires workspace_root to be configured.",
+                    rule_id="WORKSPACE_NOT_MOUNTED",
+                )
+            if not checkpoint_id:
+                raise ValueError(f"Rewind mode '{mode}' requires checkpoint_id.")
+            await self._checkpointer.restore(checkpoint_id)
+            out["workspace_restored"] = checkpoint_id
+        if mode == "summarize_from_here":
+            summary = summary_text or "Rewound branch summarized from checkpoint."
+            sess.messages.append(
+                Message(
+                    message_id=f"compact_summary_{self.env.id_gen.next_id('rw')}",
+                    role="developer",
+                    content=f"<compaction_summary>{summary}</compaction_summary>",
+                )
+            )
+            await asyncio.to_thread(self._save_session, sess)
+            out["summary_boundary_written"] = True
+            out["messages_remaining"] = len(sess.messages)
+        return out
 
     def list_sessions(self, *, principal: Principal) -> list[SessionView]:
         return [s.model_copy(deep=True) for s in self._sessions.values() if s.tenant_id == principal.tenant_id]
@@ -918,10 +1020,209 @@ class MeowHarnessService:
         self.control_plane.set_level(level, reason=reason, shed_lanes=shed_lanes)
         return {"level": level.value, "reason": reason, "shed_lanes": sorted(self.control_plane.shed_lanes)}
 
+    def release_bundle(self, *, policy_sha256: str = "") -> ReleaseBundle:
+        return ReleaseBundle(
+            service="MeowHarness",
+            code_version="0.1.0",
+            model_snapshots={"plan": "plan-reasoner", "act": "act-coder"},
+            policy_sha256=policy_sha256,
+        )
+
     def acp_manifest(self) -> dict[str, Any]:
         return {
             "protocol": "acp/1.0",
             "name": "MeowHarness",
             "modes": [m.value for m in PermissionMode],
             "capabilities": {"planMode": True, "steer": True, "forkSession": True, "mandatoryVerifier": True},
+            "tools": [t.spec.name for t in self._tools],
+            "release_bundle": self.release_bundle().model_dump(mode="json"),
         }
+
+    # --- Atomic Vehicle Facade (Shared by SDK, REST /v1/components/*, MCP & CLI) ---
+    def list_components(self) -> dict[str, Any]:
+        return {
+            "service": "MeowHarness",
+            "kill_switch": self.control_plane.level.value,
+            "workspace_mounted": self._workspace_root is not None,
+            "skills_mounted": self._skill_catalog is not None,
+            "mounted_tools": [t.spec.name for t in self._tools],
+            "vehicles": [
+                "workspace_aci_and_repomap",
+                "context_compaction_and_gssc",
+                "governance_hooks_plan_and_policy",
+                "skills_l1_l2_l3_and_scaffolding",
+                "subagents_and_worktree",
+                "mandatory_and_harbor_verifier",
+                "budget_and_resilience",
+                "otel_observability",
+            ],
+        }
+
+    async def component_policy_check(
+        self,
+        *,
+        principal: Principal,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        mode: PermissionMode = PermissionMode.PLAN,
+        permission_tier: PermissionTier = PermissionTier.L0_READ,
+        mutates_workspace: bool = False,
+    ) -> dict[str, Any]:
+        """Dry-run Vehicle 3 governance evaluation (KillSwitch + Trust + PlanMode + ShellAstGuard)."""
+        spec = ToolSpec(
+            name=tool_name,
+            description=f"Dry-run policy check for {tool_name}",
+            input_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            strict=False,
+            permission_tier=permission_tier,
+            mutates_workspace=mutates_workspace,
+        )
+        try:
+            dec = await self._policy_engine.authorize_tool(
+                spec=spec,
+                arguments=dict(arguments or {}),
+                principal=principal,
+                mode=mode,
+            )
+            return {
+                "action": dec.action.value,
+                "rule_id": dec.rule_id,
+                "reason": dec.reason,
+                "tool_name": tool_name,
+                "mode": mode.value,
+            }
+        except PolicyDeniedError as exc:
+            return {
+                "action": "deny",
+                "rule_id": exc.error_code,
+                "reason": str(exc),
+                "tool_name": tool_name,
+                "mode": mode.value,
+            }
+        except ApprovalRequiredError as exc:
+            return {
+                "action": "ask",
+                "rule_id": exc.error_code,
+                "reason": str(exc),
+                "ticket_id": exc.ticket_id,
+                "action_digest": exc.action_digest,
+                "tool_name": tool_name,
+                "mode": mode.value,
+            }
+
+    async def component_verify(
+        self,
+        *,
+        principal: Principal,
+        workspace_mutated: bool = True,
+        messages: Sequence[dict[str, Any]] = (),
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run Vehicle 6 Stop Verifier (`MultiStageStopVerifier`) atomically."""
+        self.control_plane.assert_model_allowed()
+        parsed_msgs = [
+            Message(
+                message_id=str(m.get("message_id") or f"vm_{idx}"),
+                role=m.get("role", "assistant"),
+                content=str(m.get("content", "")),
+            )
+            for idx, m in enumerate(messages)
+        ]
+        reset_fn = getattr(self._verifier, "reset_for_run", None)
+        if callable(reset_fn):
+            reset_fn()
+        res = await self._verifier.verify(
+            workspace_mutated=workspace_mutated,
+            messages=parsed_msgs,
+            context=dict(context or {}),
+        )
+        return {"tenant_id": principal.tenant_id, **res.model_dump(mode="json")}
+
+    def component_compact(
+        self,
+        *,
+        principal: Principal,
+        messages: Sequence[dict[str, Any]],
+        force_summarize: bool = False,
+    ) -> dict[str, Any]:
+        """Run Vehicle 2 context compaction & CJK-aware token estimation atomically."""
+        self.control_plane.assert_model_allowed()
+        parsed_msgs = [
+            Message(
+                message_id=str(m.get("message_id") or f"cm_{idx}"),
+                role=m.get("role", "user"),
+                content=str(m.get("content", "")),
+                pinned=bool(m.get("pinned", False)),
+            )
+            for idx, m in enumerate(messages)
+        ]
+        before_tokens = self._compaction_engine.estimate_tokens(parsed_msgs)
+        if force_summarize and len(parsed_msgs) > 4:
+            compacted = self._compaction_engine.compact_history_sidecar(
+                parsed_msgs, summary_id="atomic"
+            )
+        else:
+            compacted = self._compaction_engine.prepare_messages(
+                messages=parsed_msgs,
+                step=1,
+                sorted_tool_names=tuple(sorted(t.spec.name for t in self._tools)),
+                summary_id="atomic",
+            )
+        after_tokens = self._compaction_engine.estimate_tokens(compacted)
+        return {
+            "tenant_id": principal.tenant_id,
+            "before_count": len(parsed_msgs),
+            "after_count": len(compacted),
+            "before_tokens_est": before_tokens,
+            "after_tokens_est": after_tokens,
+            "messages": [m.model_dump(mode="json") for m in compacted],
+        }
+
+    def component_list_skills(self, *, principal: Principal) -> dict[str, Any]:
+        """Discover Level-1 SKILL.md metadata index."""
+        self.control_plane.assert_model_allowed()
+        if self._skill_catalog is None:
+            return {"tenant_id": principal.tenant_id, "skills_mounted": False, "skills": []}
+        self._skill_catalog.discover()
+        return {
+            "tenant_id": principal.tenant_id,
+            "skills_mounted": True,
+            "skills": self._skill_catalog.level1_index(),
+        }
+
+    def component_activate_skill(self, *, principal: Principal, name: str) -> dict[str, Any]:
+        """Activate Level-2 instructions of a discovered SKILL.md."""
+        self.control_plane.assert_model_allowed()
+        if self._skill_catalog is None:
+            raise KeyError("No skills directory mounted.")
+        self._skill_catalog.discover()
+        data = self._skill_catalog.activate_level2(name)
+        return {"tenant_id": principal.tenant_id, **data}
+
+    async def component_repo_map(
+        self,
+        *,
+        principal: Principal,
+        max_map_tokens: int = 1024,
+        chat_files: Sequence[str] = (),
+        mentioned_identifiers: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Build AST PageRank repository map snapshot for the mounted workspace."""
+        self.control_plane.assert_model_allowed()
+        if self._workspace_root is None:
+            return {"tenant_id": principal.tenant_id, "workspace_mounted": False, "repo_map": ""}
+        builder = RepoMapBuilder(self._workspace_root, max_map_tokens=max(128, max_map_tokens))
+        rendered = await asyncio.to_thread(
+            builder.build_map,
+            chat_files=chat_files,
+            mentioned_identifiers=mentioned_identifiers,
+        )
+        return {"tenant_id": principal.tenant_id, "workspace_mounted": True, "repo_map": rendered}
+
+    def component_doc_gardening(self, *, principal: Principal) -> dict[str, Any]:
+        """Run entropy doc-gardening check on mounted workspace."""
+        self.control_plane.assert_model_allowed()
+        if self._workspace_root is None:
+            return {"tenant_id": principal.tenant_id, "workspace_mounted": False, "healthy": False, "issues": ["WORKSPACE_NOT_MOUNTED"]}
+        res = run_entropy_doc_gardening_check(self._workspace_root)
+        return {"tenant_id": principal.tenant_id, "workspace_mounted": True, **res}

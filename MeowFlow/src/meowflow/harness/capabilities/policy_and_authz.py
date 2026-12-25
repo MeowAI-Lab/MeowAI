@@ -20,6 +20,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from meowcore.governance import StandardKillSwitchController, StandardKillSwitchLevel
+from meowcore.security import resolve_contained_path
+from meowcore.shell_guard import ShellAstGuard as _CoreShellAstGuard
+from meowcore.shell_guard import ShellDecision as _CoreShellDecision
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowflow.domain.errors import (
@@ -48,16 +52,29 @@ class KillSwitchLevel(StrEnum):
 
 
 class RuntimeControlPlane:
-    """Thread/async-safe 3-tier Kill Switch and Tool Capability Shedding controller."""
+    """Thread/async-safe 3-tier Kill Switch backed by `meowcore.governance.StandardKillSwitchController`."""
+
+    _TO_STD: dict[KillSwitchLevel, StandardKillSwitchLevel] = {
+        KillSwitchLevel.NORMAL: StandardKillSwitchLevel.NORMAL,
+        KillSwitchLevel.TOOL_SHEDDING: StandardKillSwitchLevel.TOOL_SHEDDING,
+        KillSwitchLevel.HUMAN_FALLBACK: StandardKillSwitchLevel.DEGRADED_READ_ONLY,
+        KillSwitchLevel.GLOBAL_KILL: StandardKillSwitchLevel.GLOBAL_KILL,
+    }
 
     def __init__(self) -> None:
         self.level: KillSwitchLevel = KillSwitchLevel.NORMAL
         self.shed_tools: set[str] = set()
         self.reason: str = ""
+        self._controller = StandardKillSwitchController()
+
+    @property
+    def standard_level(self) -> StandardKillSwitchLevel:
+        return self._TO_STD[self.level]
 
     def set_level(self, level: KillSwitchLevel, *, reason: str = "") -> None:
         self.level = level
         self.reason = reason
+        self._controller.update(level=self._TO_STD[level], reason=reason)
 
     def shed_tool(self, tool_name: str) -> None:
         self.shed_tools.add(tool_name)
@@ -66,6 +83,7 @@ class RuntimeControlPlane:
         self.level = KillSwitchLevel.NORMAL
         self.shed_tools.clear()
         self.reason = ""
+        self._controller.update(level=StandardKillSwitchLevel.NORMAL, reason="restore_all")
 
     def assert_model_allowed(self) -> None:
         if self.level == KillSwitchLevel.GLOBAL_KILL:
@@ -188,16 +206,14 @@ _READONLY_VERBS: frozenset[str] = frozenset({"ls", "cat", "head", "tail", "wc", 
 
 
 def assert_path_contained(root: Path, candidate: str | Path) -> Path:
-    """Canonical symlink-resolving path containment check (never uses vulnerable str.startswith)."""
-    root_resolved = root.resolve()
-    cand_path = Path(candidate)
-    resolved = (cand_path if cand_path.is_absolute() else root_resolved / cand_path).resolve()
-    if not resolved.is_relative_to(root_resolved):
+    """Canonical symlink-resolving path containment check delegated to `meowcore.security.resolve_contained_path`."""
+    try:
+        return resolve_contained_path(root, str(candidate))
+    except (ValueError, PermissionError) as exc:
         raise PolicyDeniedError(
             f"Path traversal blocked: '{candidate}' escapes workspace root",
             rule_id="PATH_ESCAPE_DENY",
-        )
-    return resolved
+        ) from exc
 
 
 def is_protected_path(path_text: str, extra_globs: tuple[str, ...] = ()) -> bool:
@@ -379,6 +395,19 @@ class ShellAstGuard:
         return False
 
     def inspect_command(self, command: str) -> PolicyDecision:
+        # Delegate shared high-risk git/destructive AST guards to MeowCore (`git reset --hard`, `git checkout --`, etc.)
+        core_res = _CoreShellAstGuard().evaluate(command)
+        if core_res.decision == _CoreShellDecision.DENY and core_res.reason in (
+            "DESTRUCTIVE_GIT_RESET_HARD",
+            "DESTRUCTIVE_GIT_CHECKOUT_DISCARD",
+            "DESTRUCTIVE_GIT_CLEAN_FD",
+        ):
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id=core_res.reason,
+                reason=core_res.reason,
+                bypass_immune=True,
+            )
         for pat in self.denied_command_patterns:
             if pat.search(command) is not None:
                 return PolicyDecision(
@@ -731,7 +760,7 @@ class OpaShadowDiff:
 
 
 class OpaHttpPolicyAdapter:
-    """Standard OPA HTTP/Rego policy adapter supporting both 'shadow' comparison and 'enforce'."""
+    """Standard OPA HTTP/Rego policy adapter supporting callback or real `httpx` HTTP evaluation (shadow/enforce)."""
 
     def __init__(
         self,
@@ -739,11 +768,77 @@ class OpaHttpPolicyAdapter:
         mode: Literal["shadow", "enforce"] = "shadow",
         opa_url: str = "http://127.0.0.1:8181/v1/data/meowflow/authz",
         evaluator: OpaEvaluatorFn | None = None,
+        enable_http: bool = False,
+        http_timeout_seconds: float = 3.0,
+        http_transport: Any | None = None,
     ) -> None:
         self.mode = mode
         self.opa_url = opa_url
         self._evaluator = evaluator
+        self._enable_http = enable_http or (http_transport is not None)
+        self._http_timeout_seconds = max(0.5, float(http_timeout_seconds))
+        self._http_transport = http_transport
         self.shadow_diffs: deque[OpaShadowDiff] = deque(maxlen=512)
+
+    async def _evaluate_via_http(self, opa_input: dict[str, Any]) -> PolicyDecision:
+        import importlib
+
+        try:
+            httpx_mod: Any = importlib.import_module("httpx")
+        except ImportError:
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id="OPA_HTTPX_MISSING",
+                reason="httpx not installed for OPA HTTP evaluation; failing closed.",
+                bypass_immune=True,
+            )
+        try:
+            async with httpx_mod.AsyncClient(
+                timeout=self._http_timeout_seconds,
+                transport=self._http_transport,
+            ) as client:
+                resp = await client.post(self.opa_url, json={"input": opa_input})
+            if resp.status_code != 200:
+                return PolicyDecision(
+                    action=PolicyAction.DENY,
+                    rule_id="OPA_HTTP_STATUS_ERROR",
+                    reason=f"OPA returned HTTP {resp.status_code}; failing closed.",
+                    bypass_immune=True,
+                )
+            body = resp.json()
+            result = body.get("result") if isinstance(body, dict) else None
+            if isinstance(result, bool):
+                return PolicyDecision(
+                    action=PolicyAction.ALLOW if result else PolicyAction.DENY,
+                    rule_id="OPA_HTTP_BOOL",
+                    reason="OPA boolean policy decision.",
+                )
+            if isinstance(result, dict):
+                raw_action = str(result.get("action") or ("allow" if result.get("allow") is True else "deny")).lower()
+                action_map = {
+                    "allow": PolicyAction.ALLOW,
+                    "ask": PolicyAction.ASK,
+                    "require_approval": PolicyAction.ASK,
+                    "deny": PolicyAction.DENY,
+                }
+                return PolicyDecision(
+                    action=action_map.get(raw_action, PolicyAction.DENY),
+                    rule_id=str(result.get("rule_id") or "OPA_HTTP_POLICY"),
+                    reason=str(result.get("reason") or f"OPA HTTP decision={raw_action}"),
+                )
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id="OPA_HTTP_EMPTY_RESULT",
+                reason="OPA response missing decision result; failing closed.",
+                bypass_immune=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return PolicyDecision(
+                action=PolicyAction.DENY,
+                rule_id="OPA_HTTP_FAIL_CLOSED",
+                reason=f"OPA HTTP evaluation failed ({type(exc).__name__}); failing closed.",
+                bypass_immune=True,
+            )
 
     async def evaluate_with_local(
         self,
@@ -752,7 +847,11 @@ class OpaHttpPolicyAdapter:
         local_decision: PolicyDecision,
         opa_input: dict[str, Any],
     ) -> PolicyDecision:
-        if self._evaluator is None:
+        if self._evaluator is not None:
+            opa_decision = await self._evaluator(opa_input)
+        elif self._enable_http:
+            opa_decision = await self._evaluate_via_http(opa_input)
+        else:
             if self.mode == "enforce":
                 return PolicyDecision(
                     action=PolicyAction.DENY,
@@ -761,7 +860,6 @@ class OpaHttpPolicyAdapter:
                     bypass_immune=True,
                 )
             return local_decision
-        opa_decision = await self._evaluator(opa_input)
         if self.mode == "shadow":
             if opa_decision.action != local_decision.action:
                 diff = OpaShadowDiff(
@@ -972,11 +1070,17 @@ class DualAuthorityReceiptVerifier:
 
 
 class PolicyAuthzCapability(BaseCapability):
-    """Slot 4: Unified Kill Switch, Trust Ladder, Local+OPA(Shadow/Enforce), Shell AST & Dual-Authority Gate."""
+    """Slot 6: Unified Kill Switch, Trust Ladder, Local+OPA(Shadow/Enforce), Shell AST & Dual-Authority Gate."""
 
     capability_id = "policy_authz"
-    runs_after = ("security_guardrails",)
-    runs_before = ("context_compaction", "budget_and_loop")
+    runs_after = (
+        "observability",
+        "budget_and_loop",
+        "security_guardrails",
+        "context_compaction",
+        "gateway_resilience",
+    )
+    runs_before = ("verifier_gate",)
 
     def __init__(
         self,

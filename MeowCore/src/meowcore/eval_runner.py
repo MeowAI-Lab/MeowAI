@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,6 +48,7 @@ class EvalTrialOutcome:
     model_id: str = "scripted-offline-v1"
     latency_ms: float = 0.0
     error: str | None = None
+    reward_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class GoldenEvalCaseSummary:
     bernoulli_pass_pow_k: float
     avg_latency_ms: float
     cost_usd_fraction: str
+    valid_trials: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,8 @@ class GoldenEvalReport:
     gate_passed: bool
     gate_failures: tuple[str, ...] = ()
     cases: tuple[GoldenEvalCaseSummary, ...] = field(default_factory=tuple)
+    invalid_trial_count: int = 0
+    cache_accounting_mode: Literal["openai", "anthropic"] = "openai"
 
 
 EvalExecutor = Callable[[GoldenEvalCase, int], Awaitable[EvalTrialOutcome]]
@@ -159,15 +163,18 @@ class GoldenEvalRunner:
         min_pass_at_1: float = 0.8,
         min_pass_hat_k: float = 0.5,
         max_total_cost_usd: Fraction | None = None,
+        cache_accounting_mode: Literal["openai", "anthropic"] = "openai",
     ) -> GoldenEvalReport:
         k = max(1, trials_per_case)
         summaries: list[GoldenEvalCaseSummary] = []
         total_cost = Fraction(0)
         total_prompt_tokens = 0
         total_cached_tokens = 0
+        invalid_trials = 0
 
         for case in cases:
             passed = 0
+            valid = 0
             case_cost = Fraction(0)
             latencies: list[float] = []
             for trial_idx in range(k):
@@ -178,20 +185,26 @@ class GoldenEvalRunner:
                 t_cost = self._compute_trial_cost(outcome)
                 case_cost += t_cost
                 total_cost += t_cost
-                if outcome.error is None and self._grader(case, outcome.output_text):
+                if not outcome.reward_valid or outcome.error is not None:
+                    invalid_trials += 1
+                    continue
+                valid += 1
+                if self._grader(case, outcome.output_text):
                     passed += 1
 
+            denom_k = max(1, valid) if valid > 0 else k
             summaries.append(
                 GoldenEvalCaseSummary(
                     case_id=case.case_id,
                     trials=k,
                     passed_trials=passed,
-                    pass_at_1=exact_pass_at_k(k, passed, 1),
-                    pass_at_k=exact_pass_at_k(k, passed, k),
-                    pass_hat_k=exact_pass_hat_k(k, passed, k),
-                    bernoulli_pass_pow_k=bernoulli_pass_pow_k(k, passed, k),
+                    pass_at_1=exact_pass_at_k(denom_k, passed, 1) if valid > 0 else 0.0,
+                    pass_at_k=exact_pass_at_k(denom_k, passed, denom_k) if valid > 0 else 0.0,
+                    pass_hat_k=exact_pass_hat_k(denom_k, passed, denom_k) if valid > 0 else 0.0,
+                    bernoulli_pass_pow_k=bernoulli_pass_pow_k(denom_k, passed, denom_k) if valid > 0 else 0.0,
                     avg_latency_ms=round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
                     cost_usd_fraction=str(case_cost),
+                    valid_trials=valid,
                 )
             )
 
@@ -199,9 +212,11 @@ class GoldenEvalRunner:
         mean_p1 = round(sum(s.pass_at_1 for s in summaries) / n_cases, 4) if n_cases else 0.0
         mean_pk = round(sum(s.pass_at_k for s in summaries) / n_cases, 4) if n_cases else 0.0
         mean_hat = round(sum(s.pass_hat_k for s in summaries) / n_cases, 4) if n_cases else 0.0
-        cache_ratio = (
-            round(total_cached_tokens / total_prompt_tokens, 4) if total_prompt_tokens > 0 else 0.0
-        )
+        if cache_accounting_mode == "anthropic":
+            cache_denom = total_prompt_tokens + total_cached_tokens
+        else:
+            cache_denom = total_prompt_tokens
+        cache_ratio = round(total_cached_tokens / cache_denom, 4) if cache_denom > 0 else 0.0
 
         failures: list[str] = []
         if n_cases == 0:
@@ -225,4 +240,6 @@ class GoldenEvalRunner:
             gate_passed=len(failures) == 0,
             gate_failures=tuple(failures),
             cases=tuple(summaries),
+            invalid_trial_count=invalid_trials,
+            cache_accounting_mode=cache_accounting_mode,
         )

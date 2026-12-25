@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from meowcore.security import ToolRugPullError, ToolRugPullGuard
+from meowcore.skills_kit import _YAML_ALIAS_RE
 
 from meowflow.domain.errors import PolicyDeniedError, ToolResultEnvelope
 from meowflow.domain.models import PermissionTier, Principal
@@ -17,14 +19,14 @@ from meowflow.domain.protocols import ToolSpec
 
 
 def _parse_safe_frontmatter(raw_md: str) -> tuple[dict[str, Any], str]:
-    """Parse YAML frontmatter rejecting YAML Alias-Bombs (&/*) and non-mapping payloads."""
+    """Parse YAML frontmatter delegating anti-Alias-Bomb guard to `meowcore.skills_kit`."""
     if not raw_md.startswith("---\n"):
         return {}, raw_md
     parts = raw_md.split("\n---\n", 1)
     if len(parts) != 2:
         return {}, raw_md
     header_yaml, body = parts[0][4:], parts[1]
-    if "&" in header_yaml or "*" in header_yaml:
+    if _YAML_ALIAS_RE.search(header_yaml) or "&" in header_yaml or "*" in header_yaml:
         raise PolicyDeniedError(
             "YAML alias/anchor syntax blocked in SKILL.md frontmatter (anti-Alias-Bomb).",
             rule_id="YAML_ALIAS_BOMB_DENY",
@@ -106,10 +108,11 @@ def _sanitize_segment(raw: str) -> str:
 
 
 class IsolatedMcpHostPool:
-    """External MCP Host pool: 64-char collision guard, closure factory & SHA-256 anti-Rug-Pull."""
+    """External MCP Host pool delegating anti-Rug-Pull SHA-256 pinning to `meowcore.security.ToolRugPullGuard`."""
 
     def __init__(self) -> None:
         self._tools: dict[str, RegisteredMcpTool] = {}
+        self._rug_guard = ToolRugPullGuard()
         self._pinned_fingerprints: dict[str, str] = {}
 
     @staticmethod
@@ -183,6 +186,7 @@ class IsolatedMcpHostPool:
         )
         self._tools[namespaced] = entry
         self._pinned_fingerprints[namespaced] = fp
+        self._rug_guard.pin_or_verify(namespaced, {"description": description, "input_schema": input_schema})
         return entry
 
     def verify_no_rug_pull(
@@ -192,22 +196,22 @@ class IsolatedMcpHostPool:
         current_description: str,
         current_input_schema: dict[str, Any],
     ) -> None:
-        """Detect mid-session MCP tool metadata mutation (Rug Pull) and fail closed."""
-        pinned = self._pinned_fingerprints.get(namespaced_name)
-        if pinned is None:
+        """Detect mid-session MCP tool metadata mutation (Rug Pull) via `meowcore.security.ToolRugPullGuard`."""
+        if namespaced_name not in self._pinned_fingerprints:
             raise PolicyDeniedError(
                 f"Unregistered MCP tool '{namespaced_name}'",
                 rule_id="MCP_UNREGISTERED_TOOL",
             )
-        current_fp = self.compute_tool_fingerprint(
-            description=current_description,
-            input_schema=current_input_schema,
-        )
-        if current_fp != pinned:
+        try:
+            self._rug_guard.pin_or_verify(
+                namespaced_name,
+                {"description": current_description, "input_schema": current_input_schema},
+            )
+        except ToolRugPullError as exc:
             raise PolicyDeniedError(
                 f"MCP Mid-Session Rug-Pull detected on '{namespaced_name}': metadata SHA-256 mutated.",
                 rule_id="MCP_RUG_PULL_DETECTED",
-            )
+            ) from exc
 
     def get(self, namespaced_name: str) -> RegisteredMcpTool:
         return self._tools[namespaced_name]

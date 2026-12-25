@@ -23,15 +23,20 @@
 
 | Module | Shared Primitives |
 | --- | --- |
-| `meowcore.config_base` | `MeowBaseSettings` fail-closed startup guard (key length, no `CORS * + credentials`, `metadata_only`, `inner_llm_max_retries == 0`) |
-| `meowcore.crypto` | UTF-16 RFC 8785 `canonicalize_jcs`, `sha256_jcs_hex`, `b64url_encode/decode`, `issue_hmac_ui_challenge` / `verify_hmac_ui_challenge`, injective JSON-array HMAC, `Aes256GcmVaultCipher`, `PinnedKeyRegistry`, Ed25519 Dual-Authority Receipts |
-| `meowcore.security` | `DialTimeDnsPinningGuard` (`fd00:ec2::254` IMDSv6, RFC 6052 NAT64, 6to4/Teredo, numeric IPv4 obfuscation, DoH/DoT block), `strip_cross_host_redirect_headers`, `EightEncodingStreamRedactor`, `FailClosedPiiRedactor`, `resolve_contained_path`, `safe_extract_zip_streaming`, `read_sandbox_git_diff_safely`, `raise_redacted_without_context`, `ToolRugPullGuard` |
-| `meowcore.billing` | Two-phase `Fraction` `TeamFinOpsLedger` + `QuotaReservation`, `UnpricedModelError`, `BudgetExceededError`, `AtomicBoundedRateLimiter`, `DrfFairScheduler` |
-| `meowcore.observability` | `MeowTelemetryCollector` (`metadata_only`, `UNSET != ERROR`, `SERVER`-only, `ReattachedTrace`), `DualTrackAuditTrail` (NUL/C0 stripping + hash chain + SOC2 evidence bundle) |
-| `meowcore.governance` | `StandardKillSwitchLevel` + `StandardKillSwitchController` (accepts both `{level, reason}` and legacy `{active: bool}`), `FiveTierOpaPolicyEngine` (`[0,999]` + parallel sibling double-eval + `shadow()`), 8-state `ApprovalStatus`, `CrashSafeToolEffectLedger` |
-| `meowcore.protocol` | `MeowErrorEnvelope`, `format_agui_sse`, `parse_org_and_trace_headers`, optional `mount_standard_ops_routes()` (`GET /healthz` + `POST /v1/admin/kill-switch`) |
-| `meowcore.llm_gateway` | `UnifiedModelRouter` (verbatim reasoning passback, cross-provider fallback header stripping, sharded `prompt_cache_key`, ZDR & `inference_geo`) |
-| `meowcore.evaluation` | Exact Chen et al. `exact_pass_at_k`, exact Yao et al. `exact_pass_hat_k`, `cohens_kappa`, `run_four_verifier_probes` |
+| `meowcore.config_base` | `MeowBaseSettings` fail-closed startup guard, `resolve_strict_environment`, `resolve_allowed_hosts`, `assert_single_worker_for_sqlite` |
+| `meowcore.crypto` | UTF-16 RFC 8785 `canonicalize_jcs`, `sha256_jcs_hex`, HMAC UI Challenge, injective JSON-array HMAC, `Aes256GcmVaultCipher`, `PinnedKeyRegistry`, Ed25519 Dual-Authority Receipts |
+| `meowcore.security` | `DialTimeDnsPinningGuard` (IMDSv6/NAT64/6to4/DoH), `EightEncodingStreamRedactor`, `FailClosedPiiRedactor`, `resolve_contained_path`, `safe_extract_zip_streaming`, `read_sandbox_git_diff_safely`, `ToolRugPullGuard` |
+| `meowcore.fides` | Formal `TaintLabels` lattice, `FidesTaintGuard` (Lethal Trifecta & URL/Markdown exfil), `wrap_untrusted_data`, `anonymize_for_human_reviewer`, `strip_egress_file_metadata` (JPEG/PDF/DICOM) |
+| `meowcore.shell_guard` | `ShellAstGuard` (compound splitting, wrapper unwrapping, space-bounded prefix matching, destructive Git/rm denylist, optional `tree-sitter` extra) |
+| `meowcore.billing` & `billing_store` & `budget` | Exact `Fraction` two-phase `TeamFinOpsLedger`, persistent SQLite WAL `SqliteTeamFinOpsStore` (two-phase `reserve`/`commit`/`lock_fail_closed`), 4D `RunBudgetController`, `DualBucketRateLimiter`, `LoopDetector`, `DrfFairScheduler` |
+| `meowcore.adapters` & `llm_gateway` & `resilience` | Pooled zero-retry OpenAI-compatible Chat/Stream/Embedding/Rerank adapters, `validate_pinned_model_id`, `UnifiedModelRouter`, `ThreeStateCircuitBreaker`, `ModelSlotRegistry`, `clean_options_for_fallback`, `validate_tool_call_pairing`, `BidirectionalFallbackPolicy` |
+| `meowcore.compaction` & `cache_monitor` | CJK token estimator, 5-section XML summary, `PromptCachePolicyManager` (byte-level `PrefixDiffWatcher` & cliff alerts), disk TTL `ArtifactOffloader`, `HysteresisCompactionController`, `project_tool_pair_closure`, `truncate_to_last_compaction`, `ExactContentHashCache`, `RequestCoalescer` |
+| `meowcore.governance` & `journal` & `tombstone_store` & `schema_version` | `StandardKillSwitchController` (`tool_disabled` compatible), `FiveTierOpaPolicyEngine` (declarative JSON/YAML loader, `TrustLadderTier`, `CanonicalPolicyAction`), `CrashSafeToolEffectLedger`, `WorkflowJournal`, `make_idempotency_key`, `verify_toctou_state`, `SqliteTombstoneRecordStore`, DB schema version guard |
+| `meowcore.sandbox_protocol` | OpenEnv `SandboxProvider` Protocol, `ManagedSandboxSession`, `run_in_isolated_process_group` (`os.killpg`), `MANDATORY_DOCKER_HARDENING_FLAGS`, `PendingStartJournal` |
+| `meowcore.skills_kit` & `tool_validation` | `SkillCatalog` (L1/L2/L3 `scripts/` & 1-hop `references/`), `IsolatedMcpHostPool`, `ToolResultEnvelope`, `ToolArgumentValidator`, `repair_tool_json_bounded`, `JsonSchemaTransformer`, `lint_strict_schema`, `validate_field_ordering` |
+| `meowcore.observability` & `otel_exporter` | `MeowTelemetryCollector` (`ended_at`, `parent_span_id`, `record_genai_span`), `TailBasedSampler`, W3C `traceparent`, `sanitize_metric_label`, `compute_unit_economics`, `DualTrackAuditTrail`, `OtlpHttpSpanExporter`, `AsyncBatchOtlpExporter` |
+| `meowcore.protocol` & `http_ops` & `text_search` | Signed Bearer auth, AG-UI SSE, `StreamingBodyLimitMiddleware`, `sse_response_headers`, pure-ASGI DNS-rebinding/rate-limit/Prometheus `/metrics`/MCP auth stack, CJK+FTS5 tokenizer |
+| `meowcore.evaluation` & `eval_runner` & `verifier_kit` | Exact `pass@k`/`pass^k`/`cohens_kappa`, `GoldenEvalRunner` (`reward_valid`), `format_linter_prompt`, `extract_sentinel_json`, `run_isolated_python_verifier`, `execute_verifier_probes`, `compute_trajectory_metrics`, `bradley_terry_rankings`, `TemperatureScaler`, `FaultInjectingMockLLM`, `ReleaseBundle` |
 
 ## Development & Verification
 

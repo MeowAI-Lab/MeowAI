@@ -16,6 +16,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Literal
 
+from meowcore.security import resolve_contained_path
+
 from meowharness.domain.errors import PolicyDeniedError, TerminalBusinessError
 from meowharness.domain.ports import sha256_hex
 
@@ -40,15 +42,13 @@ def is_protected_path(path_text: str) -> bool:
 
 
 def assert_path_contained(root: Path, candidate: str | Path) -> Path:
-    root_resolved = root.resolve()
-    cand = Path(candidate)
-    resolved = (cand if cand.is_absolute() else root_resolved / cand).resolve()
-    if not resolved.is_relative_to(root_resolved):
+    try:
+        return resolve_contained_path(root, str(candidate))
+    except (ValueError, PermissionError) as exc:
         raise PolicyDeniedError(
             f"Path traversal blocked: '{candidate}' escapes workspace root.",
             rule_id="PATH_ESCAPE_DENY",
-        )
-    return resolved
+        ) from exc
 
 
 @dataclass(slots=True)
@@ -267,6 +267,111 @@ class LocalWorkspaceFS:
         return await asyncio.to_thread(
             self._edit_file_sync, path, old_text, new_text, expected_mtime_ms
         )
+
+    def _apply_patch_sync(
+        self,
+        path: str,
+        unified_diff: str,
+        expected_mtime_ms: int | None,
+    ) -> dict[str, Any]:
+        """Apply a Unified Diff patch to a single workspace file with Read-before-Write mtime check."""
+        target, rel = self._safe_resolve_sync(path)
+        raw, cur_mtime = self._read_nofollow_sync(target)
+        self.read_tracker.assert_read_and_fresh(
+            rel, current_mtime_ms=cur_mtime, expected_mtime_ms=expected_mtime_ms
+        )
+        orig_text = raw.decode("utf-8")
+        lines = orig_text.splitlines()
+        hunk_re = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+        diff_lines = unified_diff.splitlines()
+        hunks: list[tuple[int, list[str]]] = []
+        i = 0
+        while i < len(diff_lines):
+            m = hunk_re.match(diff_lines[i])
+            if m is None:
+                i += 1
+                continue
+            old_start = int(m.group(1))
+            i += 1
+            body: list[str] = []
+            while i < len(diff_lines) and not hunk_re.match(diff_lines[i]) and not diff_lines[i].startswith(("--- ", "+++ ")):
+                body.append(diff_lines[i])
+                i += 1
+            hunks.append((old_start, body))
+        if not hunks:
+            raise TerminalBusinessError(
+                "Unified diff contained no valid @@ hunks.",
+                error_code="INVALID_UNIFIED_DIFF",
+                hint="Provide standard unified diff hunks starting with `@@ -L,N +L,M @@`.",
+            )
+        offset = 0
+        for old_start, body in hunks:
+            old_block = [ln[1:] for ln in body if ln.startswith((" ", "-"))]
+            new_block = [ln[1:] for ln in body if ln.startswith((" ", "+"))]
+            pos = max(0, old_start - 1 + offset)
+            if lines[pos : pos + len(old_block)] != old_block:
+                # Tolerant search by stripped context if line numbers shifted slightly
+                norm_target = [x.rstrip() for x in old_block]
+                found = [
+                    idx
+                    for idx in range(len(lines) - len(old_block) + 1)
+                    if [x.rstrip() for x in lines[idx : idx + len(old_block)]] == norm_target
+                ]
+                if len(found) != 1:
+                    raise TerminalBusinessError(
+                        f"Patch hunk at line {old_start} did not match '{rel}'.",
+                        error_code="PATCH_HUNK_MISMATCH",
+                        hint=f"Re-read '{rel}' and regenerate the unified diff hunk.",
+                    )
+                pos = found[0]
+            lines = lines[:pos] + new_block + lines[pos + len(old_block) :]
+            offset += len(new_block) - len(old_block)
+        suffix = "\n" if orig_text.endswith("\n") else ""
+        return self._write_file_sync(rel, "\n".join(lines) + suffix, expected_mtime_ms=cur_mtime)
+
+    async def apply_patch(
+        self,
+        path: str,
+        unified_diff: str,
+        *,
+        expected_mtime_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self._apply_patch_sync, path, unified_diff, expected_mtime_ms)
+
+    def _parse_rg_output_sync(self, raw_text: str, *, max_hits: int) -> list[dict[str, Any]]:
+        hits: list[dict[str, Any]] = []
+        root_str = str(self._root)
+        for raw_ln in raw_text.splitlines():
+            parts = raw_ln.split(":", 2)
+            if len(parts) == 3 and parts[1].isdigit():
+                rel = (
+                    os.path.relpath(parts[0], root_str).replace("\\", "/")
+                    if os.path.isabs(parts[0])
+                    else parts[0]
+                )
+                if not is_protected_path(rel):
+                    hits.append({"path": rel, "line": int(parts[1]), "snippet": parts[2][:200]})
+                    if len(hits) >= max_hits:
+                        break
+        return hits
+
+    async def rg_search(self, pattern: str, *, path: str = ".", max_hits: int = 50) -> list[dict[str, Any]]:
+        """Fast `rg --json` search with automatic fallback to safe Python grep when `rg` is absent."""
+        import shutil as _shutil
+
+        rg_bin = _shutil.which("rg")
+        if rg_bin is None:
+            return await self.grep(pattern, path=path)
+        target = self._root if path in ("", ".") else self._safe_resolve_sync(path)[0]
+        proc = await asyncio.create_subprocess_exec(
+            rg_bin, "--line-number", "--no-heading", "--color", "never", "--max-count", str(max_hits), "--", pattern, str(target),
+            cwd=str(self._root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        return self._parse_rg_output_sync(out_b.decode("utf-8", errors="replace"), max_hits=max_hits)
 
     def _delete_sync(self, path: str) -> bool:
         target, rel = self._safe_resolve_sync(path)

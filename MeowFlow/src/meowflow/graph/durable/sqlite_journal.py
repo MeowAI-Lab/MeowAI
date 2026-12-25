@@ -12,8 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from meowcore.journal import WorkflowJournal as _CoreWorkflowJournal
+from meowcore.security import resolve_contained_path
+
 from meowflow.domain.errors import WorkflowBlockedError
-from meowflow.domain.ports import ClockPort, SystemClock, canonical_json_bytes, sha256_hex
+from meowflow.domain.ports import ClockPort, SystemClock, canonical_json_bytes
 from meowflow.graph.durable.base import CheckpointRecord, PendingWriteRecord
 
 _SQLITE_SCHEMA = """
@@ -481,12 +484,12 @@ class SQLiteCheckpointer:
 
 
 def journal_entry_key(*, kind: str, label: str, payload: Any) -> str:
-    """Cross-process deterministic SHA-256 journal key (never uses salted Python hash())."""
-    return sha256_hex({"kind": kind, "label": label, "payload": payload})
+    """Cross-process deterministic SHA-256 journal key delegated to `meowcore.journal.WorkflowJournal`."""
+    return _CoreWorkflowJournal.semantic_key(f"{kind}:{label}", payload)
 
 
 class WorkflowJournal:
-    """Cross-process crash-safe append-only journal with exclusive flock and atomic snapshots."""
+    """Cross-process crash-safe append-only journal delegating JSONL storage to `meowcore.journal`."""
 
     def __init__(self, journal_dir: Path, run_id: str) -> None:
         import re as _re
@@ -496,12 +499,10 @@ class WorkflowJournal:
         self._dir = journal_dir.resolve()
         self._run_id = run_id
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._lock_path = (self._dir / f"{run_id}.lock").resolve()
-        self._journal_path = (self._dir / f"{run_id}.journal.jsonl").resolve()
-        self._snapshot_path = (self._dir / f"{run_id}.snapshot.json").resolve()
-        for p in (self._lock_path, self._journal_path, self._snapshot_path):
-            if not p.is_relative_to(self._dir):
-                raise ValueError(f"Journal path escapes journal_dir for run_id='{run_id}'.")
+        self._lock_path = resolve_contained_path(self._dir, f"{run_id}.lock")
+        self._journal_path = resolve_contained_path(self._dir, f"{run_id}.journal.jsonl")
+        self._snapshot_path = resolve_contained_path(self._dir, f"{run_id}.snapshot.json")
+        self._core = _CoreWorkflowJournal(self._dir, filename=f"{run_id}.journal.jsonl")
         self._lock_fd: int | None = None
 
     def acquire_exclusive_lock(self) -> None:
@@ -541,25 +542,25 @@ class WorkflowJournal:
         self.release_exclusive_lock()
 
     def append_result(self, *, key: str, result: Any) -> None:
-        line = canonical_json_bytes({"key": key, "result": result}).decode("utf-8") + "\n"
-        with self._journal_path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        self._core.append(key, {"result": result})
 
     def load_entries(self) -> dict[str, Any]:
         if not self._journal_path.exists():
             return {}
         entries: dict[str, Any] = {}
+        for k, v in self._core.load_all().items():
+            entries[k] = v.get("result") if isinstance(v, dict) and "result" in v else v
+        if entries:
+            return entries
         lines = self._journal_path.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):
             if not line.strip():
                 continue
             try:
                 item = json.loads(line)
-                entries[str(item["key"])] = item["result"]
+                if "key" in item and "result" in item:
+                    entries[str(item["key"])] = item["result"]
             except (json.JSONDecodeError, KeyError, TypeError):
-                # Tolerate torn trailing line from SIGKILL/power-loss crash
                 if idx == len(lines) - 1:
                     break
                 raise

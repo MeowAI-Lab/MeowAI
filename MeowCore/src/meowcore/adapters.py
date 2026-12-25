@@ -24,10 +24,23 @@ NormalizedStopReason = Literal[
     "stop",
     "max_tokens",
     "tool_calls",
+    "pause_turn",
+    "requires_action",
     "refusal",
     "content_filter",
     "unknown",
 ]
+
+
+def validate_pinned_model_id(model_id: str) -> str:
+    """Reject floating `:latest` / `-latest` model aliases in production pinning mode."""
+    cleaned = model_id.strip()
+    lowered = cleaned.lower()
+    if not cleaned:
+        raise ValueError("MODEL_ID_EMPTY")
+    if lowered == "latest" or lowered.endswith(":latest") or lowered.endswith("-latest"):
+        raise ValueError(f"FLOATING_MODEL_ALIAS_FORBIDDEN:{model_id}")
+    return cleaned
 
 
 class ReasoningBlock(BaseModel):
@@ -53,6 +66,10 @@ def normalize_finish_reason(
     norm = (raw or "").strip().lower()
     if norm in ("length", "max_tokens"):
         return "max_tokens"
+    if norm in ("pause_turn", "paused"):
+        return "pause_turn"
+    if norm in ("requires_action", "approval_required"):
+        return "requires_action"
     if norm in ("content_filter", "safety", "recitation"):
         return "content_filter"
     if norm == "refusal":
@@ -91,6 +108,7 @@ class OpenAICompatibleConfig(BaseModel):
     max_keepalive_connections: int = Field(default=20, ge=0)
     keepalive_expiry_seconds: float = Field(default=30.0, gt=0.0)
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    enforce_pinned_model_snapshot: bool = Field(default=False)
 
     def build_httpx_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(
@@ -279,6 +297,8 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
         extra_body: dict[str, Any] | None = None,
     ) -> ChatCompletionResult:
         target_model = model or self.config.model
+        if self.config.enforce_pinned_model_snapshot:
+            validate_pinned_model_id(target_model)
         payload: dict[str, Any] = {
             "model": target_model,
             "messages": list(messages),
@@ -400,6 +420,44 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
         usage = data.get("usage") or {}
         prompt_details = usage.get("prompt_tokens_details") or {}
         comp_details = usage.get("completion_tokens_details") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        cached_tokens = int(
+            prompt_details.get("cached_tokens")
+            or usage.get("cache_read_input_tokens")
+            or 0
+        )
+        reasoning_tokens = int(comp_details.get("reasoning_tokens") or 0)
+        raw_iterations = usage.get("iterations")
+        if isinstance(raw_iterations, list) and raw_iterations:
+            iter_prompt = sum(
+                int(it.get("prompt_tokens") or it.get("input_tokens") or 0)
+                for it in raw_iterations
+                if isinstance(it, dict)
+            )
+            iter_comp = sum(
+                int(it.get("completion_tokens") or it.get("output_tokens") or 0)
+                for it in raw_iterations
+                if isinstance(it, dict)
+            )
+            iter_cached = sum(
+                int(
+                    (it.get("prompt_tokens_details") or {}).get("cached_tokens")
+                    or it.get("cache_read_input_tokens")
+                    or 0
+                )
+                for it in raw_iterations
+                if isinstance(it, dict)
+            )
+            iter_reason = sum(
+                int((it.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+                for it in raw_iterations
+                if isinstance(it, dict)
+            )
+            prompt_tokens = max(prompt_tokens, iter_prompt)
+            completion_tokens = max(completion_tokens, iter_comp)
+            cached_tokens = max(cached_tokens, iter_cached)
+            reasoning_tokens = max(reasoning_tokens, iter_reason)
         return ChatCompletionResult(
             content=text_content,
             tool_calls=parsed_calls,
@@ -408,10 +466,10 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
             finish_reason=raw_finish,
             stop_reason=norm_stop,
             model=str(data.get("model") or payload["model"]),
-            prompt_tokens=int(usage.get("prompt_tokens") or 0),
-            completion_tokens=int(usage.get("completion_tokens") or 0),
-            cached_tokens=int(prompt_details.get("cached_tokens") or 0),
-            reasoning_tokens=int(comp_details.get("reasoning_tokens") or 0),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
             raw_response=data,
         )
 
@@ -425,6 +483,8 @@ class OpenAICompatibleChatAdapter(_PooledHttpAdapter):
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream OpenAI SSE delta chunks (`data: {...}`) cleanly until `[DONE]`."""
         target_model = model or self.config.model
+        if self.config.enforce_pinned_model_snapshot:
+            validate_pinned_model_id(target_model)
         payload: dict[str, Any] = {
             "model": target_model,
             "messages": list(messages),

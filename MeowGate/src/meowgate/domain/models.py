@@ -240,6 +240,7 @@ class JudgeVerdict(BaseModel):
     prompt_injection_detected: bool = False
     contested: bool = False
     stop_block_cap_reached: bool = False
+    reward_valid: bool = True
 
 
 class BatchJobStatus(StrEnum):

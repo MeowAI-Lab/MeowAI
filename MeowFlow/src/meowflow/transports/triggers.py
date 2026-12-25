@@ -114,10 +114,24 @@ class StreamMessage:
 
 
 class DurableStreamQueue:
-    """Kafka / Redis Streams consumer-group queue (XREADGROUP/XACK + DLQ; NEVER Pub/Sub)."""
+    """Kafka / Redis Streams consumer-group queue (XADD/XREADGROUP/XACK/XAUTOCLAIM + DLQ; zero-Docker fallback)."""
 
-    def __init__(self, *, max_delivery_attempts: int = 3) -> None:
+    def __init__(
+        self,
+        *,
+        max_delivery_attempts: int = 3,
+        stream_key: str = "meowflow:events",
+        dlq_stream_key: str = "meowflow:events:dlq",
+        consumer_group: str = "meowflow-workers",
+        consumer_name: str = "worker-1",
+        redis_client: Any | None = None,
+    ) -> None:
         self.max_delivery_attempts = max_delivery_attempts
+        self.stream_key = stream_key
+        self.dlq_stream_key = dlq_stream_key
+        self.consumer_group = consumer_group
+        self.consumer_name = consumer_name
+        self._redis = redis_client
         self._seen_event_ids: set[str] = set()
         self._pending: deque[StreamMessage] = deque()
         self._in_flight: dict[str, StreamMessage] = {}
@@ -154,6 +168,104 @@ class DurableStreamQueue:
             return True  # moved to DLQ
         self._pending.append(msg)
         return False
+
+    # --- Optional live Redis Streams async bridge (`uv sync --extra durable`) ---
+    async def ensure_redis_group(self) -> None:
+        if self._redis is None:
+            return
+        try:
+            await self._redis.xgroup_create(self.stream_key, self.consumer_group, id="0", mkstream=True)
+        except Exception as exc:  # noqa: BLE001
+            if "BUSYGROUP" not in str(exc):
+                raise
+
+    async def apublish(self, *, event_id: str, payload: dict[str, Any]) -> str | None:
+        import json as _json
+
+        if self._redis is None:
+            return event_id if self.publish(event_id=event_id, payload=payload) else None
+        if event_id in self._seen_event_ids:
+            return None
+        self._seen_event_ids.add(event_id)
+        entry_id = await self._redis.xadd(
+            self.stream_key,
+            {"event_id": event_id, "payload": _json.dumps(payload, ensure_ascii=False)},
+        )
+        return str(entry_id)
+
+    async def aread_group(self, *, count: int = 10, block_ms: int = 100) -> list[StreamMessage]:
+        import json as _json
+
+        if self._redis is None:
+            out: list[StreamMessage] = []
+            for _ in range(count):
+                nxt = self.read_next()
+                if nxt is None:
+                    break
+                out.append(nxt)
+            return out
+        raw = await self._redis.xreadgroup(
+            self.consumer_group,
+            self.consumer_name,
+            {self.stream_key: ">"},
+            count=count,
+            block=block_ms,
+        )
+        msgs: list[StreamMessage] = []
+        for _stream, entries in raw or []:
+            for entry_id, fields in entries:
+                eid = str(fields.get("event_id") or entry_id)
+                body = fields.get("payload") or "{}"
+                parsed = _json.loads(body) if isinstance(body, str) else dict(body)
+                msg = StreamMessage(event_id=eid, payload=dict(parsed), attempts=1)
+                self._in_flight[eid] = msg
+                msgs.append(msg)
+        return msgs
+
+    async def aack(self, *, event_id: str, redis_entry_id: str | None = None) -> None:
+        self.ack(event_id)
+        if self._redis is not None:
+            await self._redis.xack(self.stream_key, self.consumer_group, redis_entry_id or event_id)
+
+    async def aclaim_stale(self, *, min_idle_ms: int = 30_000, count: int = 10) -> list[StreamMessage]:
+        """Reclaim stalled PEL entries via Redis Streams XAUTOCLAIM (or return in-flight offline)."""
+        import json as _json
+
+        if self._redis is None:
+            return list(self._in_flight.values())[:count]
+        claimed = await self._redis.xautoclaim(
+            self.stream_key,
+            self.consumer_group,
+            self.consumer_name,
+            min_idle_time=min_idle_ms,
+            start_id="0-0",
+            count=count,
+        )
+        entries = claimed[1] if isinstance(claimed, (list, tuple)) and len(claimed) >= 2 else []
+        out: list[StreamMessage] = []
+        for entry_id, fields in entries:
+            eid = str(fields.get("event_id") or entry_id)
+            body = fields.get("payload") or "{}"
+            parsed = _json.loads(body) if isinstance(body, str) else dict(body)
+            out.append(StreamMessage(event_id=eid, payload=dict(parsed), attempts=2))
+        return out
+
+    async def anack_to_dlq(self, *, event_id: str, reason: str = "max_attempts_exceeded") -> bool:
+        import json as _json
+
+        msg = self._in_flight.get(event_id)
+        moved = self.nack(event_id)
+        if moved and self._redis is not None and msg is not None:
+            await self._redis.xadd(
+                self.dlq_stream_key,
+                {
+                    "event_id": msg.event_id,
+                    "reason": reason,
+                    "payload": _json.dumps(msg.payload, ensure_ascii=False),
+                },
+            )
+            await self._redis.xack(self.stream_key, self.consumer_group, event_id)
+        return moved
 
 
 @dataclass(slots=True)

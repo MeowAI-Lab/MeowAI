@@ -8,11 +8,11 @@ import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from meowflow.domain.errors import MeowFlowError, WorkflowBlockedError
+from meowflow.domain.errors import MeowFlowError, TransientInfraError, WorkflowBlockedError
 from meowflow.domain.models import RunEvent
 from meowflow.domain.ports import DeterministicEnv, sha256_hex
 from meowflow.graph.durable.base import (
@@ -83,6 +83,20 @@ NodeFn = Callable[
 RouterFn = Callable[[dict[str, Any]], str | Sequence[str | Send]]
 
 
+ContextT = TypeVar("ContextT")
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeContext(Generic[ContextT]):
+    """Read-only static outer runtime context (Option B `Runtime[ContextT]`), isolated from mutable State."""
+
+    tenant_id: str = "tenant_default"
+    principal: Any = None
+    store: Any = None
+    stream_writer: Callable[[str, dict[str, Any]], None] | None = None
+    deps: ContextT | None = None
+
+
 @dataclass(slots=True)
 class NodeContext:
     """Per-node deterministic execution context injected by the Pregel superstep engine."""
@@ -98,8 +112,15 @@ class NodeContext:
     effect_ledger: EffectLedger
     resume_command: ResumeCommand | None = None
     send_payload: dict[str, Any] | None = None
+    runtime_context: RuntimeContext[Any] | None = None
     _events: list[RunEvent] = field(default_factory=list)
     _side_effects_in_node: int = 0
+    _heartbeats: list[str] = field(default_factory=list)
+
+    def heartbeat(self, cursor: str) -> None:
+        """Record activity/node heartbeat cursor for long-running supersteps."""
+        self._heartbeats.append(cursor)
+        self.emit_event("node_heartbeat", {"cursor": cursor})
 
     def emit_event(self, event_type: str, payload: dict[str, Any] | None = None) -> RunEvent:
         evt = RunEvent(
@@ -114,6 +135,8 @@ class NodeContext:
             },
         )
         self._events.append(evt)
+        if self.runtime_context is not None and self.runtime_context.stream_writer is not None:
+            self.runtime_context.stream_writer(event_type, dict(evt.payload))
         return evt
 
     def record_side_effect(
@@ -168,6 +191,28 @@ class _ActiveThreadRun:
     rollback_checkpoint_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class NodeRetryPolicy:
+    """Node-level transient retry policy (Option B hardening): retries transient errors only."""
+
+    max_attempts: int = 1
+    backoff_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class NodeTimeoutPolicy:
+    """Node-level wall-clock execution timeout."""
+
+    timeout_seconds: float = 60.0
+
+
+@dataclass(frozen=True, slots=True)
+class NodeCachePolicy:
+    """Node-level deterministic output cache (for pure/static analysis nodes only)."""
+
+    enabled: bool = True
+
+
 class StateGraph:
     """Declarative deterministic state graph builder compiling to Pregel superstep execution."""
 
@@ -176,13 +221,60 @@ class StateGraph:
         self._nodes: dict[str, NodeFn] = {}
         self._edges: dict[str, list[str]] = {}
         self._conditional_edges: dict[str, RouterFn] = {}
+        self._node_caches: dict[str, dict[str, Any]] = {}
+        self._deferred_nodes: set[str] = set()
 
-    def add_node(self, name: str, fn: NodeFn) -> StateGraph:
+    def add_node(
+        self,
+        name: str,
+        fn: NodeFn,
+        *,
+        retry_policy: NodeRetryPolicy | None = None,
+        timeout_policy: NodeTimeoutPolicy | None = None,
+        cache_policy: NodeCachePolicy | None = None,
+        defer: bool = False,
+    ) -> StateGraph:
         if name in (START, END):
             raise ValueError(f"Reserved node name '{name}'")
         if name in self._nodes:
             raise ValueError(f"Node '{name}' already registered")
-        self._nodes[name] = fn
+        if defer:
+            self._deferred_nodes.add(name)
+        if retry_policy is None and timeout_policy is None and cache_policy is None:
+            self._nodes[name] = fn
+            return self
+
+        node_cache = self._node_caches.setdefault(name, {})
+
+        async def _governed_node(state: dict[str, Any], ctx: NodeContext) -> Any:
+            cache_key: str | None = None
+            if cache_policy is not None and cache_policy.enabled:
+                cache_key = sha256_hex(state)
+                if cache_key in node_cache:
+                    return copy.deepcopy(node_cache[cache_key])
+
+            attempts = max(1, retry_policy.max_attempts) if retry_policy is not None else 1
+            for attempt in range(1, attempts + 1):
+                try:
+                    raw = fn(state, ctx)
+                    if inspect.isawaitable(raw):
+                        if timeout_policy is not None:
+                            out = await asyncio.wait_for(raw, timeout=timeout_policy.timeout_seconds)
+                        else:
+                            out = await raw
+                    else:
+                        out = raw
+                    if cache_key is not None:
+                        node_cache[cache_key] = copy.deepcopy(out)
+                    return out
+                except TransientInfraError:
+                    if attempt >= attempts:
+                        raise
+                    if retry_policy is not None and retry_policy.backoff_seconds > 0:
+                        await asyncio.sleep(retry_policy.backoff_seconds * attempt)
+            return {}
+
+        self._nodes[name] = _governed_node
         return self
 
     def add_edge(self, source: str, target: str) -> StateGraph:
@@ -252,6 +344,7 @@ class StateGraph:
             durability=durability,
             effect_ledger=effect_ledger or EffectLedger(clock=resolved_env.clock),
             generation_fence=generation_fence or GenerationFence(clock=resolved_env.clock),
+            deferred_nodes=frozenset(self._deferred_nodes),
         )
 
 
@@ -277,6 +370,7 @@ class CompiledGraph:
         durability: DurabilityMode,
         effect_ledger: EffectLedger,
         generation_fence: GenerationFence,
+        deferred_nodes: frozenset[str] = frozenset(),
     ) -> None:
         self._schema = schema
         self._nodes = nodes
@@ -287,6 +381,7 @@ class CompiledGraph:
         self._durability = durability
         self._effect_ledger = effect_ledger
         self._generation_fence = generation_fence
+        self._deferred_nodes = deferred_nodes
         self._active_runs: dict[str, _ActiveThreadRun] = {}
         self._thread_locks: dict[str, asyncio.Lock] = {}
         self._admission_locks: dict[str, asyncio.Lock] = {}
@@ -534,6 +629,7 @@ class CompiledGraph:
         owner_id: str = "worker_1",
         recursion_limit: int = 25,
         double_texting: DoubleTextingStrategy = DoubleTextingStrategy.REJECT,
+        runtime_context: RuntimeContext[Any] | None = None,
     ) -> GraphRunResult:
         # FLOW-05: Atomic Double-Texting admission check + reservation under per-thread admission lock!
         rollback_target: str | None = None
@@ -602,6 +698,7 @@ class CompiledGraph:
                         resume_command=None,
                         recover_checkpoint_id=latest.checkpoint_id,
                         pre_reserved_active=reserved_active,
+                        runtime_context=runtime_context,
                     )
 
                 base_state = (
@@ -632,6 +729,7 @@ class CompiledGraph:
                     resume_command=None,
                     recover_checkpoint_id=None,
                     pre_reserved_active=reserved_active,
+                    runtime_context=runtime_context,
                 )
         except BaseException:
             reserved_active.done_event.set()
@@ -646,6 +744,7 @@ class CompiledGraph:
         thread_id: str,
         owner_id: str = "worker_1",
         recursion_limit: int = 25,
+        runtime_context: RuntimeContext[Any] | None = None,
     ) -> GraphRunResult:
         async with self._get_lock(thread_id):
             blocked, reason = await self._runtime.is_lineage_blocked(thread_id=thread_id)
@@ -685,6 +784,7 @@ class CompiledGraph:
                 recover_checkpoint_id=None,
                 carried_completed_nodes=sibling_completed,
                 carried_gotos=sibling_gotos,
+                runtime_context=runtime_context,
             )
 
     async def atime_travel(
@@ -772,6 +872,7 @@ class CompiledGraph:
         pre_reserved_active: _ActiveThreadRun | None = None,
         carried_completed_nodes: list[str] | None = None,
         carried_gotos: list[str | Send] | None = None,
+        runtime_context: RuntimeContext[Any] | None = None,
     ) -> GraphRunResult:
         if pre_reserved_active is not None:
             active = pre_reserved_active
@@ -800,6 +901,7 @@ class CompiledGraph:
         pending_resume = resume_command
         pending_carried_nodes = list(carried_completed_nodes or [])
         pending_carried_gotos = list(carried_gotos or [])
+        deferred_queue: list[_ScheduledTask] = []
         steps_executed = 0
 
         try:
@@ -878,6 +980,7 @@ class CompiledGraph:
                         effect_ledger=self._effect_ledger,
                         resume_command=res_cmd,
                         send_payload=task.send_payload,
+                        runtime_context=runtime_context,
                         _events=events,
                     )
                     ctx.emit_event("node_started", {"step": step_num})
@@ -1016,12 +1119,26 @@ class CompiledGraph:
                     pending_carried_gotos = []
                 step += 1
                 steps_executed += 1
-                next_tasks = self._resolve_next_tasks(
+                raw_next_tasks = self._resolve_next_tasks(
                     completed_nodes=completed_nodes,
                     explicit_gotos=explicit_gotos,
                     state=state,
                     step=step,
                 )
+                immediate_tasks: list[_ScheduledTask] = []
+                for nt in raw_next_tasks:
+                    if nt.node_name in self._deferred_nodes:
+                        if not any(dt.node_name == nt.node_name for dt in deferred_queue):
+                            deferred_queue.append(nt)
+                    else:
+                        immediate_tasks.append(nt)
+                if immediate_tasks:
+                    next_tasks = immediate_tasks
+                elif deferred_queue:
+                    next_tasks = list(deferred_queue)
+                    deferred_queue.clear()
+                else:
+                    next_tasks = []
                 state = self._schema.finalize_superstep(state)
 
                 next_cp_id = self._env.id_gen.next_id("cp")
@@ -1068,6 +1185,18 @@ class CompiledGraph:
             active.done_event.set()
             if self._active_runs.get(thread_id) is active:
                 self._active_runs.pop(thread_id, None)
+
+    def bind_temporal_bridge(self, bridge: Any) -> dict[str, Any]:
+        """Bind this compiled graph to a `TemporalLiveRuntimeBridge` for live worker dispatch."""
+        timeout_kwargs = bridge.build_activity_timeout_kwargs()
+        return {
+            "topology_hash": self.topology_hash,
+            "task_queue": bridge.config.task_queue,
+            "namespace": bridge.config.namespace,
+            "activity_timeouts": timeout_kwargs,
+            "runner": self.ainvoke,
+            "resumer": self.aresume,
+        }
 
 
 _STEP_REGISTRY: dict[int, str] = {}

@@ -60,8 +60,8 @@ class UnifiedModelRouter:
         frozen_tool_names: list[str],
         rpm_shard_bucket: int = 0,
     ) -> str:
-        """Compute deterministic sharded `prompt_cache_key` (respects ~15 RPM affinity cap)."""
-        canonical = f"{org_id}|{system_prefix}|{','.join(sorted(frozen_tool_names))}"
+        """Compute deterministic sharded `prompt_cache_key` preserving exact static tool order."""
+        canonical = f"{org_id}|{system_prefix}|{','.join(frozen_tool_names)}"
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
         return f"pck_{digest}_s{rpm_shard_bucket % 4}"
 

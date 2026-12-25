@@ -2,34 +2,30 @@
 
 from __future__ import annotations
 
-import re
 from collections import deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
 
+from meowcore.observability import (
+    MeowSpanRecord,
+    compute_unit_economics,
+    format_w3c_traceparent,
+    parse_w3c_traceparent,
+    sanitize_metric_label,
+)
+from meowcore.otel_exporter import OtlpHttpSpanExporter
+
 from meowgate.domain.ports import DeterministicEnv, sha256_hex
 
-_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
-
-
-def parse_w3c_traceparent(header: str | None) -> tuple[str, str] | None:
-    if not header:
-        return None
-    m = _TRACEPARENT_RE.match(header.strip().lower())
-    if m is None:
-        return None
-    return m.group(1), m.group(2)
-
-
-def format_w3c_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> str:
-    flags = "01" if sampled else "00"
-    return f"00-{trace_id}-{span_id}-{flags}"
-
-
-def sanitize_metric_label(value: str, *, allowlist: frozenset[str], fallback: str = "other") -> str:
-    """Prevents MaybeHallucinated high-cardinality label explosion in Prometheus/OTel metrics."""
-    return value if value in allowlist else fallback
+__all__ = [
+    "GenAISpanRecord",
+    "MeowGateTelemetry",
+    "TailBasedSampler",
+    "format_w3c_traceparent",
+    "parse_w3c_traceparent",
+    "sanitize_metric_label",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,14 +171,28 @@ class MeowGateTelemetry:
             self.flushed_batches += 1
         return count
 
+    async def export_to_otlp(self, exporter: OtlpHttpSpanExporter) -> dict[str, Any]:
+        """Bridge buffered spans to `meowcore.otel_exporter.OtlpHttpSpanExporter`."""
+        self.flush()
+        core_spans = [
+            MeowSpanRecord(
+                span_id=sp.span_id,
+                trace_id=sp.trace_id,
+                name=sp.operation_name,
+                kind=sp.span_kind,
+                status=sp.status,
+                attributes={**sp.attributes, "meowgate.cost_usd": sp.cost_usd, "meowgate.duration_ms": sp.duration_ms},
+                parent_span_id=sp.parent_span_id,
+            )
+            for sp in self.exported_spans
+        ]
+        return await exporter.export_spans(core_spans)
+
     def unit_economics_snapshot(self) -> dict[str, Any]:
-        n = max(1, self.completed_items)
-        usd_per_1k = (self.total_server_cost_usd / Fraction(n)) * Fraction(1000)
-        return {
-            "total_requests": self.total_requests,
-            "completed_items": self.completed_items,
-            "zero_llm_offload_rate": round(self.zero_llm_requests / max(1, self.total_requests), 4),
-            "total_server_cost_usd": str(self.total_server_cost_usd),
-            "usd_per_1000_items": f"{float(usd_per_1k):.6f}",
-            "error_rate": round(self.error_count / max(1, self.total_requests), 4),
-        }
+        return compute_unit_economics(
+            total_requests=self.total_requests,
+            completed_items=self.completed_items,
+            zero_llm_requests=self.zero_llm_requests,
+            error_count=self.error_count,
+            total_server_cost_usd=self.total_server_cost_usd,
+        )

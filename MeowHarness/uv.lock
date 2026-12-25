@@ -1010,15 +1010,18 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.4.0,<3.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
+    { name = "redis", marker = "extra == 'redis'", specifier = ">=5.2.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.7.0" },
+    { name = "tree-sitter", marker = "extra == 'ast-policy'", specifier = ">=0.23.0" },
 ]
-provides-extras = ["fastapi", "otel", "dev"]
+provides-extras = ["fastapi", "otel", "redis", "ast-policy", "dev"]
 
 [[package]]
 name = "meowharness"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "meowcore" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1048,6 +1051,7 @@ server = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=43.0.0" },
     { name = "cryptography", marker = "extra == 'security'", specifier = ">=43.0.0" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115.0" },
     { name = "fastmcp", marker = "extra == 'server'", specifier = ">=2.0.0" },

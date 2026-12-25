@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -15,6 +14,7 @@ from meowcore.http_ops import (
     MCPBearerAuthMiddleware,
     install_standard_http_governance,
 )
+from meowcore.protocol import StreamingBodyLimitMiddleware
 
 from meowflow.domain.errors import (
     BudgetExceededError,
@@ -30,62 +30,7 @@ from meowflow.transports.service import MeowFlowService
 __all__ = ["DnsRebindingGuardMiddleware", "create_app"]
 
 
-class _BodyLimitExceeded(Exception):
-    pass
-
-
-class _StreamingBodyLimitMiddleware:
-    """Pure ASGI body size limiter enforcing max_body_bytes even for Transfer-Encoding: chunked."""
-
-    def __init__(self, app: Any, *, max_body_bytes: int = 2_000_000) -> None:
-        self.app = app
-        self._max_bytes = max(1, max_body_bytes)
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
-            return
-
-        for k, v in scope.get("headers") or ():
-            if isinstance(k, bytes) and isinstance(v, bytes) and k.lower() == b"content-length":
-                raw_len = v.decode("latin1").strip()
-                if raw_len.isdigit() and int(raw_len) > self._max_bytes:
-                    await self._send_413(send)
-                    return
-
-        received = 0
-        exceeded = False
-
-        async def _guarded_receive() -> dict[str, Any]:
-            nonlocal received, exceeded
-            msg = await receive()
-            if msg.get("type") == "http.request":
-                chunk = msg.get("body") or b""
-                received += len(chunk)
-                if received > self._max_bytes:
-                    exceeded = True
-                    raise _BodyLimitExceeded()
-            return dict(msg)
-
-        try:
-            await self.app(scope, _guarded_receive, send)
-        except _BodyLimitExceeded:
-            if exceeded:
-                await self._send_413(send)
-
-    async def _send_413(self, send: Any) -> None:
-        body = json.dumps({"detail": f"Payload exceeds max body limit ({self._max_bytes} bytes)."}).encode("utf-8")
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 413,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ],
-            }
-        )
-        await send({"type": "http.response.body", "body": body})
+_StreamingBodyLimitMiddleware = StreamingBodyLimitMiddleware
 
 
 def create_app(
@@ -144,6 +89,7 @@ def create_app(
         app,
         service_name="MeowFlow",
         max_requests_per_minute=rate_limit_rpm,
+        redis_url=os.environ.get("MEOWFLOW_REDIS_URL") or os.environ.get("REDIS_URL"),
         environment=resolved_env,
         allowed_hosts=effective_hosts,
         kill_switch_provider=lambda: svc.control_plane.level.value,

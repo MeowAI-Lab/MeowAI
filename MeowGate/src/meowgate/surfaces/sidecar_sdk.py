@@ -16,11 +16,14 @@ from meowcore.adapters import (
     OpenAICompatibleConfig,
     resolve_llm_provider_mode,
 )
+from meowcore.governance import StandardKillSwitchController, StandardKillSwitchLevel
+from meowcore.verifier_kit import ReleaseBundle
 
 from meowgate.domain.errors import PolicyDeniedError
 from meowgate.domain.models import (
     BatchItemRequest,
     BatchJobRecord,
+    DecisionVerdict,
     FailMode,
     GuardrailVerdict,
     JudgeVerdict,
@@ -74,11 +77,55 @@ def _default_private_journal_dir(subdir: str) -> Path:
 
 @dataclass(slots=True)
 class ThreeTierKillSwitch:
-    """Zero-redeploy emergency control plane: Global Kill, Per-Lane Shedding, Force Human Fallback."""
+    """Zero-redeploy emergency control plane backed by `meowcore.governance.StandardKillSwitchController`."""
 
     global_kill: bool = False
     shed_lanes: set[str] = field(default_factory=set)
     force_human_fallback: bool = False
+    _controller: StandardKillSwitchController = field(default_factory=StandardKillSwitchController, repr=False)
+
+    @property
+    def standard_level(self) -> StandardKillSwitchLevel:
+        if self.global_kill:
+            return StandardKillSwitchLevel.GLOBAL_KILL
+        if self.force_human_fallback:
+            return StandardKillSwitchLevel.DEGRADED_READ_ONLY
+        if self.shed_lanes:
+            return StandardKillSwitchLevel.TOOL_SHEDDING
+        return StandardKillSwitchLevel.NORMAL
+
+    def apply_standard(
+        self,
+        *,
+        level: str | StandardKillSwitchLevel | None = None,
+        active: bool | None = None,
+        reason: str = "",
+        shed_lanes: list[str] | tuple[str, ...] | None = None,
+    ) -> StandardKillSwitchLevel:
+        state = self._controller.update(
+            level=level,
+            active=active,
+            reason=reason,
+            shed_lanes=shed_lanes,
+        )
+        resolved = state.level
+        if resolved == StandardKillSwitchLevel.NORMAL:
+            self.global_kill = False
+            self.shed_lanes.clear()
+            self.force_human_fallback = False
+        elif resolved == StandardKillSwitchLevel.GLOBAL_KILL:
+            self.global_kill = True
+            self.shed_lanes.clear()
+            self.force_human_fallback = False
+        elif resolved == StandardKillSwitchLevel.TOOL_SHEDDING:
+            self.global_kill = False
+            self.force_human_fallback = False
+            self.shed_lanes = set(shed_lanes or state.shed_lanes or ("batch", "extraction"))
+        elif resolved == StandardKillSwitchLevel.DEGRADED_READ_ONLY:
+            self.global_kill = False
+            self.shed_lanes.clear()
+            self.force_human_fallback = True
+        return resolved
 
     def assert_allowed(self, lane: str) -> None:
         if self.global_kill:
@@ -346,6 +393,148 @@ class MeowGateSidecar:
         )
         return verdict, child_tp
 
+    async def decide_system1(
+        self,
+        *,
+        text: str,
+        options: Sequence[str],
+        principal: Principal,
+        system_rubric: str = "Classify strictly into one option letter.",
+        abstain_label: str = "insufficient_evidence",
+        traceparent: str | None = None,
+    ) -> tuple[DecisionVerdict, str]:
+        """Atomic System-1 First-Token logprobs Verbalizer decision primitive."""
+        self.kill_switch.assert_allowed("route")
+        verdict = await self.decision_client.decide_choice_via_logprobs(
+            state_text=text,
+            options=options,
+            system_rubric=system_rubric,
+            abstain_label=abstain_label,
+            tenant_id=principal.tenant_id,
+        )
+        _, child_tp = self.telemetry.record_span(
+            operation_name="meowgate.decide_system1",
+            incoming_traceparent=traceparent,
+            tenant_id=principal.tenant_id,
+            model_label=self.decision_client.model,
+            extra_attributes={
+                "meowgate.decision.selected": verdict.label,
+                "meowgate.decision.abstained": verdict.abstained,
+            },
+        )
+        return verdict, child_tp
+
+    async def get_offline_batch_results(
+        self,
+        *,
+        provider: ProviderName,
+        batch_id: str,
+        principal: Principal,
+    ) -> list[dict[str, Any]]:
+        """Retrieve completed offline batch items scoped strictly to verified principal.tenant_id."""
+        self.kill_switch.assert_allowed("batch")
+        results = await self.batch_engine.get_offline_batch_results(
+            provider=provider,
+            batch_id=batch_id,
+            tenant_id=principal.tenant_id,
+        )
+        return [item.model_dump(mode="json") for item in results]
+
+    async def run_pipeline(
+        self,
+        *,
+        text: str,
+        principal: Principal,
+        mime_type: str = "text/plain",
+        document_text: str | None = None,
+        decision_options: Sequence[str] | None = None,
+        rubric: str | None = None,
+        expected_reference: str | None = None,
+        fail_mode: FailMode = FailMode.CLOSED,
+        traceparent: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """End-to-end loop-free System-1 pipeline: guard_ingress -> pre_route -> [compliance/decide] -> [judge]."""
+        stages: list[str] = []
+        ingress, cur_tp = await self.guard_ingress(
+            text=text, principal=principal, fail_mode=fail_mode, traceparent=traceparent
+        )
+        stages.append("guard_ingress")
+        if ingress.action != "allow":
+            return (
+                {
+                    "status": "blocked_by_ingress",
+                    "stages_executed": stages,
+                    "ingress": ingress.model_dump(mode="json"),
+                    "route": None,
+                    "compliance": None,
+                    "decision": None,
+                    "judge": None,
+                },
+                cur_tp,
+            )
+
+        route_dec, cur_tp = await self.pre_route(
+            text=text, principal=principal, mime_type=mime_type, traceparent=cur_tp
+        )
+        stages.append("pre_route")
+
+        comp_out: dict[str, Any] | None = None
+        if document_text is not None:
+            comp_out, cur_tp = await self.extract_and_check_compliance(
+                document_text=document_text,
+                principal=principal,
+                mime_type=mime_type,
+                traceparent=cur_tp,
+            )
+            stages.append("extract_and_check_compliance")
+
+        dec_out: dict[str, Any] | None = None
+        if decision_options:
+            dec_verdict, cur_tp = await self.decide_system1(
+                text=text,
+                options=decision_options,
+                principal=principal,
+                traceparent=cur_tp,
+            )
+            dec_out = dec_verdict.model_dump(mode="json")
+            stages.append("decide_system1")
+
+        judge_out: dict[str, Any] | None = None
+        if rubric is not None:
+            candidate = (
+                json.dumps(comp_out, ensure_ascii=False)
+                if comp_out is not None
+                else (str(dec_out["label"]) if dec_out is not None else route_dec.reason)
+            )
+            j_verdict, cur_tp = await self.judge_output(
+                rubric=rubric,
+                candidate_output=candidate,
+                principal=principal,
+                expected_reference=expected_reference,
+                traceparent=cur_tp,
+            )
+            judge_out = j_verdict.model_dump(mode="json")
+            stages.append("judge_output")
+
+        final_status = "completed"
+        if comp_out is not None and comp_out.get("verdict") == "reject":
+            final_status = "rejected_by_compliance"
+        elif judge_out is not None and not judge_out.get("passed", True):
+            final_status = "rejected_by_judge"
+
+        return (
+            {
+                "status": final_status,
+                "stages_executed": stages,
+                "ingress": ingress.model_dump(mode="json"),
+                "route": route_dec.model_dump(mode="json"),
+                "compliance": comp_out,
+                "decision": dec_out,
+                "judge": judge_out,
+            },
+            cur_tp,
+        )
+
     async def run_online_batch(
         self,
         *,
@@ -374,6 +563,18 @@ class MeowGateSidecar:
             items=items,
             system_prompt=system_prompt,
             tenant_id=tenant_id,
+        )
+
+    def release_bundle(self, *, policy_sha256: str = "") -> ReleaseBundle:
+        """Return immutable deployment manifest binding code, price snapshots, and policy digest."""
+        return ReleaseBundle(
+            service="MeowGate",
+            code_version="0.1.0",
+            model_snapshots={
+                "judge": self.judge.judge_model,
+                "gatekeeper": "deterministic_blind_v1",
+            },
+            policy_sha256=policy_sha256,
         )
 
     async def aclose(self) -> None:

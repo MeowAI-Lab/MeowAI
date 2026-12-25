@@ -7,9 +7,11 @@ optional native `opentelemetry-sdk` bridge via `uv sync --extra otel`).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
 import os
+from collections import deque
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -108,18 +110,22 @@ class OtlpHttpSpanExporter:
         for sp in spans:
             safe_attrs = redact_byok_telemetry_copy(dict(sp.attributes))
             start_ns = _iso_to_unix_nanos(sp.started_at)
-            encoded_spans.append(
-                {
-                    "traceId": _hex_id(sp.trace_id, 32),
-                    "spanId": _hex_id(sp.span_id, 16),
-                    "name": sp.name,
-                    "kind": _SPAN_KIND_TO_OTLP.get(sp.kind, 1),
-                    "startTimeUnixNano": start_ns,
-                    "endTimeUnixNano": start_ns,
-                    "attributes": [_encode_otlp_attr(k, v) for k, v in sorted(safe_attrs.items())],
-                    "status": {"code": _STATUS_TO_OTLP.get(sp.status, 0)},
-                }
-            )
+            end_ns = _iso_to_unix_nanos(sp.ended_at) if sp.ended_at else start_ns
+            if int(end_ns) < int(start_ns):
+                end_ns = start_ns
+            encoded: dict[str, Any] = {
+                "traceId": _hex_id(sp.trace_id, 32),
+                "spanId": _hex_id(sp.span_id, 16),
+                "name": sp.name,
+                "kind": _SPAN_KIND_TO_OTLP.get(sp.kind, 1),
+                "startTimeUnixNano": start_ns,
+                "endTimeUnixNano": end_ns,
+                "attributes": [_encode_otlp_attr(k, v) for k, v in sorted(safe_attrs.items())],
+                "status": {"code": _STATUS_TO_OTLP.get(sp.status, 0)},
+            }
+            if sp.parent_span_id:
+                encoded["parentSpanId"] = _hex_id(sp.parent_span_id, 16)
+            encoded_spans.append(encoded)
         return {
             "resourceSpans": [
                 {
@@ -158,6 +164,49 @@ class OtlpHttpSpanExporter:
         if not (200 <= resp.status_code < 300):
             raise RuntimeError(f"OTLP_EXPORT_FAILED: HTTP {resp.status_code} ({resp.text[:200]})")
         return {"exported": len(spans), "status_code": resp.status_code, "endpoint": url}
+
+
+class AsyncBatchOtlpExporter:
+    """Non-blocking bounded background OTLP span exporter that never stalls the hot request path."""
+
+    def __init__(
+        self,
+        exporter: OtlpHttpSpanExporter,
+        *,
+        max_queue_size: int = 2048,
+        batch_size: int = 64,
+    ) -> None:
+        self._exporter = exporter
+        self._queue: deque[MeowSpanRecord] = deque(maxlen=max(16, int(max_queue_size)))
+        self._batch_size = max(1, int(batch_size))
+        self._dropped: int = 0
+        self._lock = asyncio.Lock()
+
+    def enqueue(self, span: MeowSpanRecord) -> None:
+        if len(self._queue) == self._queue.maxlen:
+            self._dropped += 1
+        self._queue.append(span)
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped
+
+    async def flush(self) -> dict[str, Any]:
+        async with self._lock:
+            if not self._queue:
+                return {"exported": 0, "dropped": self._dropped}
+            total_exported = 0
+            while self._queue:
+                batch: list[MeowSpanRecord] = []
+                while self._queue and len(batch) < self._batch_size:
+                    batch.append(self._queue.popleft())
+                res = await self._exporter.export_spans(batch)
+                total_exported += int(res.get("exported", 0))
+            return {"exported": total_exported, "dropped": self._dropped}
 
 
 def build_native_otel_tracer_provider(

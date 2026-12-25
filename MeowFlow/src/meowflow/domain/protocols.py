@@ -227,6 +227,37 @@ class SandboxRuntimeProtocol(Protocol):
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]: ...
 
+    async def export_artifact(self, path: str) -> bytes: ...
+
+
+class OptimisticVersionedRecord(BaseModel):
+    """Domain-neutral entity contract supporting optimistic concurrency (`expected_version`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str
+    version: int = Field(default=1, ge=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+def check_optimistic_version(
+    *,
+    record: OptimisticVersionedRecord,
+    expected_version: int,
+) -> ToolResultEnvelope | None:
+    """Return structured `CONFLICT` ToolResultEnvelope if entity version drifted; None if safe."""
+    if record.version != expected_version:
+        return ToolResultEnvelope.failure(
+            error_code="CONFLICT",
+            hint=(
+                f"Optimistic lock mismatch on entity '{record.entity_id}': "
+                f"expected_version={expected_version}, current_version={record.version}. "
+                "Re-read latest entity state before retrying mutation."
+            ),
+            data={"entity_id": record.entity_id, "current_version": record.version},
+        )
+    return None
+
 
 @runtime_checkable
 class ApprovalBrokerProtocol(Protocol):

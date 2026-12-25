@@ -11,6 +11,9 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
+from meowcore.cache_monitor import ExactContentHashCache as _CoreExactContentHashCache
+from meowcore.text_search import build_cjk_search_tokens
+
 from meowgate.domain.models import NormalizedUsage, ProviderName
 from meowgate.domain.ports import ClockPort, SystemClock, sha256_hex
 
@@ -22,12 +25,12 @@ class _L1Entry:
 
 
 class ExactContentHashCache:
-    """L1 bounded LRU cache keyed by SHA-256(tenant, model, prompt_ver, schema, input, params) with deep-copy isolation."""
+    """L1 bounded LRU cache backed by `meowcore.cache_monitor.ExactContentHashCache` with TTL & hit/miss counters."""
 
     def __init__(self, *, max_entries: int = 4096, clock: ClockPort | None = None) -> None:
         self._max = max(1, max_entries)
         self._clock = clock or SystemClock()
-        self._store: OrderedDict[str, _L1Entry] = OrderedDict()
+        self._core = _CoreExactContentHashCache(max_entries=self._max)
         self.hits = 0
         self.misses = 0
 
@@ -54,30 +57,25 @@ class ExactContentHashCache:
 
     def get(self, key: str) -> Any | None:
         now = self._clock.monotonic_seconds()
-        entry = self._store.get(key)
-        if entry is None:
+        entry = self._core.get(key)
+        if not isinstance(entry, _L1Entry):
             self.misses += 1
             return None
         if now > entry.expires_mono:
-            self._store.pop(key, None)
             self.misses += 1
             return None
-        self._store.move_to_end(key)
         self.hits += 1
-        return copy.deepcopy(entry.value)
+        return entry.value
 
     def set(self, key: str, value: Any, *, ttl_seconds: float = 300.0) -> None:
         if value is None:
             return
         now = self._clock.monotonic_seconds()
-        self._store[key] = _L1Entry(value=copy.deepcopy(value), expires_mono=now + max(1.0, ttl_seconds))
-        self._store.move_to_end(key)
-        while len(self._store) > self._max:
-            self._store.popitem(last=False)
+        self._core.set(key, _L1Entry(value=value, expires_mono=now + max(1.0, ttl_seconds)))
 
     def invalidate_all(self) -> int:
-        n = len(self._store)
-        self._store.clear()
+        n = len(self._core._store)
+        self._core._store.clear()
         return n
 
 
@@ -213,16 +211,8 @@ _NEGATION_WORDS = (
     "never",
 )
 _VOLATILE_WORDS = ("价格", "报价", "库存", "余额", "状态", "发货", "物流", "price", "stock", "balance", "status")
-_TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]", re.IGNORECASE)
-
-
 def _tokenize_cjk_and_word(text: str) -> set[str]:
-    raw = _TOKEN_RE.findall(text.lower())
-    out = set(raw)
-    cjk_only = [t for t in raw if len(t) == 1 and "\u4e00" <= t <= "\u9fff"]
-    for i in range(len(cjk_only) - 1):
-        out.add(cjk_only[i] + cjk_only[i + 1])
-    return out
+    return set(build_cjk_search_tokens(text, include_unigrams=True).split())
 
 
 @dataclass(slots=True)

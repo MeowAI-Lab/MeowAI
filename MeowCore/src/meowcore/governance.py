@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import importlib
+import json
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
@@ -54,6 +56,7 @@ def normalize_kill_switch_level(
             "read_only_inbound": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "human_fallback": StandardKillSwitchLevel.DEGRADED_READ_ONLY,
             "tool_shedding": StandardKillSwitchLevel.TOOL_SHEDDING,
+            "tool_disabled": StandardKillSwitchLevel.TOOL_SHEDDING,
             "shed_tools": StandardKillSwitchLevel.TOOL_SHEDDING,
             "shed_writes_and_new_sandbox": StandardKillSwitchLevel.TOOL_SHEDDING,
             "global_kill": StandardKillSwitchLevel.GLOBAL_KILL,
@@ -140,6 +143,23 @@ class StandardKillSwitchController:
 # ---------------------------------------------------------------------------
 
 PolicyDecisionKind = Literal["approved", "not_applicable", "user_approval", "denied"]
+CanonicalPolicyAction = Literal["ALLOW", "DENY", "REQUIRE_APPROVAL"]
+
+
+class TrustLadderTier(StrEnum):
+    L0_READ = "L0_READ"
+    L1_REVERSIBLE_WRITE = "L1_REVERSIBLE_WRITE"
+    L2_HIGH_RISK_WRITE = "L2_HIGH_RISK_WRITE"
+    L3_FORBIDDEN = "L3_FORBIDDEN"
+
+
+def to_canonical_policy_action(decision: PolicyDecisionKind) -> CanonicalPolicyAction:
+    """Map internal 4-state `PolicyDecisionKind` onto canonical `ALLOW / DENY / REQUIRE_APPROVAL`."""
+    if decision == "approved":
+        return "ALLOW"
+    if decision == "denied":
+        return "DENY"
+    return "REQUIRE_APPROVAL"
 
 _DECISION_SEVERITY: dict[PolicyDecisionKind, int] = {
     "approved": 0,
@@ -239,9 +259,9 @@ class FiveTierOpaPolicyEngine:
                 rule_id="org_require_prod_release_approval",
                 tier=PolicyTier.ORG,
                 priority=800,
-                tool_pattern="deploy_firmware_prod",
+                tool_pattern="deploy_release_prod",
                 decision="user_approval",
-                reason="ORG_HITL: production firmware release requires cryptographic approval",
+                reason="ORG_HITL: production release requires cryptographic approval",
             ),
             PolicyRule(
                 rule_id="default_allow_reads",
@@ -255,6 +275,72 @@ class FiveTierOpaPolicyEngine:
 
     def add_rule(self, rule: PolicyRule) -> None:
         self._rules.append(rule)
+
+    @classmethod
+    def from_declarative_rules(
+        cls,
+        raw_rules: list[dict[str, Any]] | str,
+        *,
+        shadow_mode: bool = False,
+    ) -> FiveTierOpaPolicyEngine:
+        """Load policy rules from a JSON/YAML string or list of rule dicts (Fail-Closed on invalid input)."""
+        if isinstance(raw_rules, str):
+            text = raw_rules.strip()
+            try:
+                loaded: Any = json.loads(text)
+            except json.JSONDecodeError:
+                try:
+                    yaml_mod: Any = importlib.import_module("yaml")
+                    loaded = yaml_mod.safe_load(text)
+                except Exception as exc:
+                    raise ValueError(f"INVALID_DECLARATIVE_POLICY_SYNTAX:{exc}") from exc
+            if isinstance(loaded, dict) and isinstance(loaded.get("rules"), list):
+                items: list[dict[str, Any]] = loaded["rules"]
+            elif isinstance(loaded, list):
+                items = loaded
+            else:
+                raise ValueError("DECLARATIVE_POLICY_MUST_BE_RULE_LIST")
+        else:
+            items = list(raw_rules)
+
+        action_map: dict[str, PolicyDecisionKind] = {
+            "allow": "approved",
+            "approved": "approved",
+            "deny": "denied",
+            "denied": "denied",
+            "require_approval": "user_approval",
+            "user_approval": "user_approval",
+            "ask": "user_approval",
+            "not_applicable": "not_applicable",
+        }
+        parsed: list[PolicyRule] = []
+        for item in items:
+            raw_dec = str(item.get("decision", "deny")).strip().lower()
+            if raw_dec not in action_map:
+                raise ValueError(f"UNSUPPORTED_POLICY_DECISION:{raw_dec}")
+            tier_val = item.get("tier", PolicyTier.ORG)
+            tier = PolicyTier[tier_val.upper()] if isinstance(tier_val, str) else PolicyTier(int(tier_val))
+            parsed.append(
+                PolicyRule(
+                    rule_id=str(item["rule_id"]),
+                    tier=tier,
+                    priority=int(item.get("priority", 500)),
+                    tool_pattern=str(item["tool_pattern"]),
+                    decision=action_map[raw_dec],
+                    reason=str(item.get("reason", "declarative_rule")),
+                    max_writes_per_turn=(
+                        int(item["max_writes_per_turn"])
+                        if item.get("max_writes_per_turn") is not None
+                        else None
+                    ),
+                    arg_substring_match=(
+                        str(item["arg_substring_match"])
+                        if item.get("arg_substring_match") is not None
+                        else None
+                    ),
+                )
+            )
+        return cls(rules=parsed, shadow_mode=shadow_mode)
 
     def filter_visible_tools(self, tool_names: list[str]) -> list[str]:
         allowed: list[str] = []

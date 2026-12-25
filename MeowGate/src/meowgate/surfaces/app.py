@@ -2,80 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from meowcore.config_base import resolve_allowed_hosts, resolve_strict_environment
 from meowcore.http_ops import MCPBearerAuthMiddleware, install_standard_http_governance
-from meowcore.protocol import verify_signed_bearer_token
+from meowcore.protocol import StreamingBodyLimitMiddleware, verify_signed_bearer_token
 
 from meowgate.domain.errors import MeowGateError
 from meowgate.surfaces.mcp_server import create_stateless_mcp_server
 from meowgate.surfaces.rest_and_a2a import DEFAULT_DEV_GATE_HMAC_SECRET, build_rest_router
 from meowgate.surfaces.sidecar_sdk import MeowGateSidecar, build_default_sidecar
 
-
-class _StreamingBodyLimitMiddleware:
-    """Pure ASGI body size limiter enforcing max_body_bytes even for Transfer-Encoding: chunked."""
-
-    def __init__(self, app: Any, *, max_body_bytes: int = 2_000_000) -> None:
-        self.app = app
-        self._max_bytes = max(1, max_body_bytes)
-
-    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
-            return
-
-        for k, v in scope.get("headers") or ():
-            if isinstance(k, bytes) and isinstance(v, bytes) and k.lower() == b"content-length":
-                raw_len = v.decode("latin1").strip()
-                if raw_len.isdigit() and int(raw_len) > self._max_bytes:
-                    await self._send_413(send)
-                    return
-
-        received = 0
-        exceeded = False
-
-        async def _guarded_receive() -> dict[str, Any]:
-            nonlocal received, exceeded
-            msg = await receive()
-            if msg.get("type") == "http.request":
-                chunk = msg.get("body") or b""
-                received += len(chunk)
-                if received > self._max_bytes:
-                    exceeded = True
-                    raise _BodyLimitExceeded()
-            return dict(msg)
-
-        try:
-            await self.app(scope, _guarded_receive, send)
-        except _BodyLimitExceeded:
-            if exceeded:
-                await self._send_413(send)
-
-    async def _send_413(self, send: Any) -> None:
-        body = json.dumps({"detail": f"Payload exceeds max body limit ({self._max_bytes} bytes)."}).encode("utf-8")
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 413,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ],
-            }
-        )
-        await send({"type": "http.response.body", "body": body})
-
-
-class _BodyLimitExceeded(Exception):
-    pass
+_StreamingBodyLimitMiddleware = StreamingBodyLimitMiddleware
 
 
 def create_app(
@@ -157,6 +99,7 @@ def create_app(
         app,
         service_name="MeowGate",
         max_requests_per_minute=rate_limit_rpm,
+        redis_url=os.environ.get("MEOWGATE_REDIS_URL") or os.environ.get("REDIS_URL"),
         environment=resolved_env,
         allowed_hosts=effective_hosts,
         kill_switch_provider=lambda: (

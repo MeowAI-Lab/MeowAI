@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
+from meowcore.sandbox_protocol import run_in_isolated_process_group
+from meowcore.security import ToolRugPullError, ToolRugPullGuard, resolve_contained_path
 from meowcore.tombstone_store import (
     SqliteTombstoneRecordStore,
     StoredRecordRow,
@@ -50,10 +52,16 @@ class SkillEntry:
     body: str
     has_anti_hijack_bounds: bool
     include_tools: tuple[str, ...] = ()
+    allowed_tools: tuple[str, ...] = ()
+    model: str | None = None
+    context_fork: bool = False
+    disable_model_invocation: bool = False
+    hooks_once: bool = False
+    skill_dir: Path | None = None
 
 
 class SkillCatalog:
-    """L1->L2->L3 progressive skill loader with anti-Alias-Bomb YAML & cache-safe tool_addition."""
+    """L1->L2->L3 progressive skill loader with anti-Alias-Bomb YAML, L2 keys & L3 scripts/references."""
 
     def __init__(self, skills_root: Path) -> None:
         self._root = skills_root.resolve()
@@ -71,32 +79,135 @@ class SkillCatalog:
             name = str(meta.get("name") or md.parent.name)
             desc = str(meta.get("description") or "").strip()
             raw_tools = meta.get("include_tools") or []
+            raw_allowed = meta.get("allowed-tools") or meta.get("allowed_tools") or []
+            if isinstance(raw_allowed, str):
+                raw_allowed = [x.strip() for x in raw_allowed.split(",") if x.strip()]
             self._skills[name] = SkillEntry(
                 name=name,
                 description=desc,
                 body=body,
                 has_anti_hijack_bounds=("USE FOR:" in desc and "DO NOT USE FOR:" in desc),
                 include_tools=tuple(str(t) for t in raw_tools),
+                allowed_tools=tuple(str(t) for t in raw_allowed),
+                model=str(meta["model"]) if meta.get("model") else None,
+                context_fork=str(meta.get("context", "")).strip().lower() == "fork",
+                disable_model_invocation=bool(meta.get("disable-model-invocation", False)),
+                hooks_once=bool(meta.get("hooks-once", False) or meta.get("hooks_once", False)),
+                skill_dir=md.parent.resolve(),
             )
         return list(self._skills.values())
 
     def level1_index(self) -> list[dict[str, Any]]:
         return [
-            {"name": s.name, "description": s.description[:200], "anti_hijack_ok": s.has_anti_hijack_bounds}
+            {
+                "name": s.name,
+                "description": s.description[:200],
+                "anti_hijack_ok": s.has_anti_hijack_bounds,
+                "context_fork": s.context_fork,
+                "disable_model_invocation": s.disable_model_invocation,
+            }
             for s in self._skills.values()
         ]
 
     def activate_level2(self, name: str) -> dict[str, Any]:
         entry = self._skills[name]
+        if entry.disable_model_invocation:
+            raise PolicyDeniedError(
+                f"Skill '{name}' has disable-model-invocation=true (human-only trigger).",
+                rule_id="SKILL_MODEL_INVOCATION_DISABLED",
+            )
         self.loaded_skills.add(name)
         return {
             "name": entry.name,
             "body": entry.body,
-            "tool_addition": list(entry.include_tools),  # cache-safe insertion point!
+            "tool_addition": list(entry.include_tools),
+            "allowed_tools": list(entry.allowed_tools),
+            "model": entry.model,
+            "context_fork": entry.context_fork,
+            "hooks_once": entry.hooks_once,
+        }
+
+    def read_level3_reference(self, skill_name: str, rel_ref_path: str) -> str:
+        """Read a <=1-hop file under `<skill_dir>/references/` (zero symlink/traversal escape)."""
+        entry = self._skills[skill_name]
+        if entry.skill_dir is None:
+            raise KeyError(f"Skill '{skill_name}' has no directory")
+        if "/" in rel_ref_path or "\\" in rel_ref_path or ".." in rel_ref_path:
+            raise PolicyDeniedError(
+                f"Skill reference '{rel_ref_path}' exceeds 1-hop depth limit under references/.",
+                rule_id="SKILL_REF_DEPTH_EXCEEDED",
+            )
+        refs_dir = entry.skill_dir / "references"
+        try:
+            target = resolve_contained_path(refs_dir, rel_ref_path)
+        except (ValueError, PermissionError) as exc:
+            raise PolicyDeniedError(str(exc), rule_id="SKILL_REF_ESCAPE") from exc
+        return target.read_text(encoding="utf-8")
+
+    async def run_level3_script(
+        self,
+        skill_name: str,
+        script_name: str,
+        *,
+        args: Sequence[str] = (),
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        """Execute a zero-context deterministic Python script inside `<skill_dir>/scripts/`."""
+        import sys as _sys
+
+        entry = self._skills[skill_name]
+        if entry.skill_dir is None:
+            raise KeyError(f"Skill '{skill_name}' has no directory")
+        scripts_dir = entry.skill_dir / "scripts"
+        try:
+            script_path = resolve_contained_path(scripts_dir, script_name)
+        except (ValueError, PermissionError) as exc:
+            raise PolicyDeniedError(str(exc), rule_id="SKILL_SCRIPT_ESCAPE") from exc
+        res = await run_in_isolated_process_group(
+            [_sys.executable, "-I", str(script_path), *[str(a) for a in args]],
+            cwd=entry.skill_dir,
+            timeout_seconds=timeout_seconds,
+        )
+        return {
+            "exit_code": res.exit_code,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "timed_out": res.timed_out,
         }
 
     def unload_skill(self, name: str) -> None:
         self.loaded_skills.discard(name)
+
+
+class SkillActivateTool:
+    """Standard ToolProtocol exposing progressive L2 skill activation to PureHarnessLoop."""
+
+    def __init__(self, catalog: SkillCatalog) -> None:
+        self._catalog = catalog
+        self.spec = ToolSpec(
+            name="activate_skill",
+            description="Activate a discovered SKILL.md by name to load its Level-2 workflow instructions.",
+            input_schema={
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+                "additionalProperties": False,
+            },
+            strict=True,
+            permission_tier=PermissionTier.L0_READ,
+            mutates_workspace=False,
+        )
+
+    async def execute(
+        self,
+        *,
+        arguments: dict[str, Any],
+        principal: Principal,
+        idempotency_key: str | None = None,
+    ) -> ToolResultEnvelope:
+        del principal
+        data = self._catalog.activate_level2(str(arguments["name"]))
+        return ToolResultEnvelope.success(data, idempotency_key=idempotency_key)
 
 
 class RulesMatcher:
@@ -139,11 +250,12 @@ class RegisteredMcpTool:
 
 
 class IsolatedMcpHostPool:
-    """64-char collision guard, closure factory (no lambda hijack), Fail-Closed L2 & Anti-Rug-Pull."""
+    """64-char collision guard, closure factory (no lambda hijack), Fail-Closed L2 & `ToolRugPullGuard`."""
 
     def __init__(self) -> None:
         self._tools: dict[str, RegisteredMcpTool] = {}
         self._fingerprints: dict[str, str] = {}
+        self._rug_guard = ToolRugPullGuard()
 
     @staticmethod
     def namespace(server_id: str, raw_name: str) -> str:
@@ -184,12 +296,22 @@ class IsolatedMcpHostPool:
         entry = RegisteredMcpTool(ns, spec, fp, _bind(raw_tool_name, remote_invoke))
         self._tools[ns] = entry
         self._fingerprints[ns] = fp
+        self._rug_guard.pin_or_verify(ns, {"description": description, "input_schema": input_schema})
         return entry
 
     def verify_no_rug_pull(self, *, namespaced_name: str, description: str, input_schema: dict[str, Any]) -> None:
-        pinned = self._fingerprints.get(namespaced_name)
-        if pinned is None or sha256_hex({"description": description, "input_schema": input_schema}) != pinned:
+        if namespaced_name not in self._fingerprints:
             raise PolicyDeniedError(f"MCP Mid-Session Rug-Pull detected on '{namespaced_name}'.", rule_id="MCP_RUG_PULL")
+        try:
+            self._rug_guard.pin_or_verify(
+                namespaced_name,
+                {"description": description, "input_schema": input_schema},
+            )
+        except ToolRugPullError as exc:
+            raise PolicyDeniedError(
+                f"MCP Mid-Session Rug-Pull detected on '{namespaced_name}'.",
+                rule_id="MCP_RUG_PULL",
+            ) from exc
 
 
 class EvidenceItem(BaseModel):

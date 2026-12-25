@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
+from meowcore.adapters import validate_pinned_model_id
+from meowcore.budget import LoopDetector as _CoreLoopDetector
+
 from meowflow.domain.errors import (
     ApprovalRequiredError,
     BudgetExceededError,
@@ -68,6 +71,7 @@ class ModelPricingRegistry:
         self._prices: dict[str, ModelPrice] = dict(prices or {})
 
     def register(self, model: str, price: ModelPrice) -> None:
+        validate_pinned_model_id(model)
         self._prices[model] = price
 
     def get(self, model: str) -> ModelPrice:
@@ -344,7 +348,7 @@ class PerRunBudgetController:
 
 @dataclass(slots=True)
 class DoomLoopDetector:
-    """Detects repetitive identical tool calls, mistake streaks, and talk-only stalls."""
+    """Detects identical & A-B-A-B alternating tool loops (via `meowcore.budget`), mistake streaks & stalls."""
 
     soft_repeat_threshold: int = 3
     hard_repeat_threshold: int = 5
@@ -353,7 +357,15 @@ class DoomLoopDetector:
     _repeat_count: int = 0
     _consecutive_errors: int = 0
     _stalled_text_turns: int = 0
+    _core: _CoreLoopDetector = field(init=False, repr=False)
     soft_warnings: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self._core = _CoreLoopDetector(
+            soft_repeat=self.soft_repeat_threshold,
+            hard_repeat=self.hard_repeat_threshold,
+            max_error_streak=self.mistake_hitl_threshold + 100,
+        )
 
     def observe_tool_call(self, *, tool_name: str, arguments: dict[str, Any], is_error: bool) -> str | None:
         signature = sha256_hex({"tool": tool_name, "arguments": arguments})
@@ -368,10 +380,11 @@ class DoomLoopDetector:
         else:
             self._consecutive_errors = 0
 
-        if self._repeat_count >= self.hard_repeat_threshold:
+        core_outcome = self._core.record(tool_name, arguments, failed=is_error)
+        if core_outcome.loop_detected or self._repeat_count >= self.hard_repeat_threshold:
             raise LoopDetectedError(
-                f"Doom-loop breaker tripped: tool '{tool_name}' called {self._repeat_count} "
-                "consecutive times with identical arguments."
+                f"Doom-loop breaker tripped ({core_outcome.reason or 'identical_repeat'}): "
+                f"tool '{tool_name}' repeated without progress."
             )
         if self._consecutive_errors >= self.mistake_hitl_threshold:
             raise ApprovalRequiredError(
@@ -379,8 +392,8 @@ class DoomLoopDetector:
                 ticket_id=f"mistake_streak_{tool_name}",
                 action_digest=signature,
             )
-        if self._repeat_count >= self.soft_repeat_threshold:
-            warning = (
+        if core_outcome.soft_warning is not None or self._repeat_count >= self.soft_repeat_threshold:
+            warning = core_outcome.soft_warning or (
                 f"Warning: tool '{tool_name}' repeated {self._repeat_count} times with identical "
                 "arguments. Change strategy or summarize findings."
             )
@@ -407,8 +420,14 @@ class ExactBudgetAndLoopGuardCapability(BaseCapability):
     """Slot 2: Pre-call Fraction reservation, Fail-Closed hold lock, WrapUp & Doom-Loop Guard."""
 
     capability_id = "budget_and_loop"
-    runs_after = ("context_compaction",)
-    runs_before = ("gateway_resilience",)
+    runs_after = ("observability",)
+    runs_before = (
+        "security_guardrails",
+        "context_compaction",
+        "gateway_resilience",
+        "policy_authz",
+        "verifier_gate",
+    )
 
     def __init__(
         self,
@@ -462,6 +481,7 @@ class ExactBudgetAndLoopGuardCapability(BaseCapability):
                 is_batch=bool(request.metadata.get("is_batch", False)),
                 billed_model=response.model or request.model,
             )
+            ctx.metadata["last_model_cost_usd"] = str(actual)
         except BaseException as exc:
             await self.controller.block_fail_closed(
                 reservation=reservation,

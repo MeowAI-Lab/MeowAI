@@ -11,6 +11,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from meowcore.text_search import build_cjk_search_tokens
+
 from meowgate.domain.errors import TerminalBusinessError
 from meowgate.domain.models import (
     EscalationPayload,
@@ -21,16 +23,9 @@ from meowgate.domain.models import (
 from meowgate.engines.routing.wiki_probe_adapter import RemoteMeowWikiProbeAdapter
 from meowgate.engines.structured.system1_primitives import System1DecisionClient
 
-_WORD_OR_CJK_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]", re.IGNORECASE)
-
 
 def _fts_tokenize(text: str) -> str:
-    raw = _WORD_OR_CJK_RE.findall(text.lower())
-    out = list(raw)
-    cjk = [t for t in raw if len(t) == 1 and "\u4e00" <= t <= "\u9fff"]
-    for i in range(len(cjk) - 1):
-        out.append(cjk[i] + cjk[i + 1])
-    return " ".join(out)
+    return build_cjk_search_tokens(text)
 
 
 class Fts5StrongSignalIndex:

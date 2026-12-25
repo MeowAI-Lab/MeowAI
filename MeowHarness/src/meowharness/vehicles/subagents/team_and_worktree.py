@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
+import os
 import re
-from collections.abc import Sequence
+import subprocess
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from meowcore.journal import WorkflowJournal
 from pydantic import BaseModel, ConfigDict
 
 from meowharness.domain.errors import PolicyDeniedError
-from meowharness.domain.models import Message, Principal
+from meowharness.domain.models import Message, PermissionMode, Principal
 from meowharness.domain.ports import ClockPort, SystemClock
 from meowharness.domain.protocols import ToolSpec
 
@@ -135,13 +140,15 @@ class WorktreeBinding:
     branch: str
     path: Path
     active: bool = True
+    is_git_worktree: bool = False
 
 
 class WorktreeManager:
     """Parallel branch isolator (explicitly NOT a security sandbox; host-only remove; Fail-Closed on broken binding)."""
 
-    def __init__(self, base_dir: Path) -> None:
+    def __init__(self, base_dir: Path, *, repo_root: Path | None = None) -> None:
         self._base = base_dir.resolve()
+        self._repo_root = repo_root.resolve() if repo_root is not None else None
         self._bindings: dict[str, WorktreeBinding] = {}
 
     def create_binding(self, *, thread_id: str, branch: str) -> WorktreeBinding:
@@ -150,8 +157,32 @@ class WorktreeManager:
         wt_path = (self._base / f"wt_{thread_id}").resolve()
         if not wt_path.is_relative_to(self._base):
             raise PolicyDeniedError(f"Worktree path escapes base_dir for '{thread_id}'.", rule_id="WORKTREE_INVALID_ID")
-        wt_path.mkdir(parents=True, exist_ok=True)
-        binding = WorktreeBinding(thread_id=thread_id, branch=branch, path=wt_path, active=True)
+        used_git = False
+        if self._repo_root is not None and (self._repo_root / ".git").exists():
+            self._base.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                ["git", "-C", str(self._repo_root), "worktree", "add", "-b", branch, str(wt_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise PolicyDeniedError(
+                    f"git worktree add failed for '{thread_id}' (fail-closed): {proc.stderr.strip()[:200]}",
+                    rule_id="WORKTREE_GIT_ADD_FAILED",
+                )
+            used_git = True
+        else:
+            wt_path.mkdir(parents=True, exist_ok=True)
+        binding = WorktreeBinding(
+            thread_id=thread_id,
+            branch=branch,
+            path=wt_path,
+            active=True,
+            is_git_worktree=used_git,
+        )
         self._bindings[thread_id] = binding
         return binding
 
@@ -170,6 +201,15 @@ class WorktreeManager:
         binding = self._bindings.pop(thread_id, None)
         if binding is None:
             return False
+        if binding.is_git_worktree and self._repo_root is not None:
+            subprocess.run(
+                ["git", "-C", str(self._repo_root), "worktree", "remove", "--force", str(binding.path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
         binding.active = False
         return True
 
@@ -211,3 +251,144 @@ def adjudicate_blind_panel(positions: Sequence[BlindReviewPosition]) -> dict[str
         "status": "CONTESTED",
         "disputes": [f"{p.reviewer}({p.verdict}): {p.rationale}" for p in positions],
     }
+
+
+@dataclass(frozen=True, slots=True)
+class FourPartSubagentBrief:
+    """Enforces 4-part structured subagent brief: objective, scope, constraints, expected_output."""
+
+    objective: str
+    scope: str
+    constraints: str
+    expected_output: str
+
+    def render(self) -> str:
+        for fname, val in (
+            ("objective", self.objective),
+            ("scope", self.scope),
+            ("constraints", self.constraints),
+            ("expected_output", self.expected_output),
+        ):
+            if not val.strip():
+                raise ValueError(f"Subagent 4-part brief missing non-empty '{fname}'.")
+        return (
+            f"Objective: {self.objective.strip()}\n"
+            f"Scope: {self.scope.strip()}\n"
+            f"Constraints: {self.constraints.strip()}\n"
+            f"Expected Output: {self.expected_output.strip()}"
+        )
+
+
+class SubagentRunner:
+    """Executable depth=1 isolated subagent runner (never inherits bypassPermissions; supports background=True)."""
+
+    def __init__(
+        self,
+        *,
+        executor_fn: Callable[[SubagentLaunchContext, PermissionMode], Awaitable[str]],
+        hooks: Any | None = None,
+    ) -> None:
+        self._executor_fn = executor_fn
+        self._hooks = hooks
+        self._bg_tasks: dict[str, asyncio.Task[str]] = {}
+
+    async def run(
+        self,
+        *,
+        parent_principal: Principal,
+        parent_mode: PermissionMode,
+        available_tools: Sequence[ToolSpec],
+        brief: FourPartSubagentBrief,
+        allowed_scopes: tuple[str, ...] = ("read",),
+        background: bool = False,
+        task_id: str = "sub_1",
+    ) -> str | asyncio.Task[str]:
+        # Depth=1 non-recursive cap & NEVER inherit bypassPermissions!
+        ctx = SubagentIsolator.spawn_isolated(
+            parent_principal=parent_principal,
+            available_tools=available_tools,
+            brief=brief.render(),
+            disallowed_tools=frozenset({"spawn_subagent", "remove_worktree", "check_inbox"}),
+            allowed_scopes=allowed_scopes,
+            max_depth=1,
+        )
+        # Contract: child NEVER inherits bypassPermissions from parent!
+        child_mode = (
+            PermissionMode.DEFAULT
+            if parent_mode == PermissionMode.BYPASS_PERMISSIONS
+            else parent_mode
+        )
+
+        async def _exec() -> str:
+            if self._hooks is not None:
+                from meowharness.vehicles.governance.hooks_and_plan import HookEvent
+
+                await self._hooks.dispatch(
+                    HookEvent.SUBAGENT_START,
+                    {"task_id": task_id, "mode": child_mode.value, "depth": ctx.child_principal.delegation_depth},
+                )
+            try:
+                return await self._executor_fn(ctx, child_mode)
+            finally:
+                if self._hooks is not None:
+                    from meowharness.vehicles.governance.hooks_and_plan import HookEvent
+
+                    await self._hooks.dispatch(HookEvent.SUBAGENT_STOP, {"task_id": task_id})
+
+        if background:
+            t: asyncio.Task[str] = asyncio.create_task(_exec())
+            self._bg_tasks[task_id] = t
+            return t
+        return await _exec()
+
+
+class DynamicWorkflowRunner:
+    """Lightweight parallel workflow runner backed by `meowcore.journal.WorkflowJournal`."""
+
+    def __init__(self, journal_dir: Path, run_id: str = "workflow") -> None:
+        self._journal = WorkflowJournal(journal_dir, filename=f"{run_id}.journal.jsonl")
+
+    async def run_parallel(
+        self,
+        tasks: Sequence[tuple[str, Callable[[], Awaitable[dict[str, Any]]]]],
+    ) -> dict[str, dict[str, Any]]:
+        completed = self._journal.load_all()
+        results: dict[str, dict[str, Any]] = {}
+
+        async def _one(name: str, fn: Callable[[], Awaitable[dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
+            skey = WorkflowJournal.semantic_key("dynamic_workflow", {"task": name})
+            if skey in completed:
+                return name, dict(completed[skey])
+            out = await fn()
+            self._journal.append(skey, dict(out))
+            return name, dict(out)
+
+        pairs = await asyncio.gather(*[_one(n, f) for n, f in tasks])
+        for n, out in pairs:
+            results[n] = out
+        return results
+
+
+class DispatcherStateController:
+    """Optional single-writer `state.json` control plane for multi-worker harness teams."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path.resolve()
+        self._lock = asyncio.Lock()
+
+    async def update_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        async with self._lock:
+            current: dict[str, Any] = {}
+            if self._path.exists():
+                current = dict(json.loads(self._path.read_text(encoding="utf-8")))
+            current.update(patch)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._path)
+            return current
+
+    def read_state(self) -> dict[str, Any]:
+        if not self._path.exists():
+            return {}
+        return dict(json.loads(self._path.read_text(encoding="utf-8")))

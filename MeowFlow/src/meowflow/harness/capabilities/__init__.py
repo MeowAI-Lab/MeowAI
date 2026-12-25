@@ -82,6 +82,10 @@ from meowflow.harness.capabilities.security_guardrails import (
     sanitize_untrusted_text,
     strip_binary_metadata,
 )
+from meowflow.harness.capabilities.verifier_gate import (
+    ReadAfterWriteVerifierFn,
+    StructuredVerifierCapability,
+)
 
 __all__ = [
     "AuditFinding",
@@ -115,6 +119,7 @@ __all__ = [
     "PolicyAction",
     "PolicyAuthzCapability",
     "PolicyDecision",
+    "ReadAfterWriteVerifierFn",
     "RecoveryState",
     "ResilienceAndGatewayCapability",
     "RouteDecision",
@@ -126,6 +131,7 @@ __all__ = [
     "ShellAstGuard",
     "SignedReceipt",
     "SpillStore",
+    "StructuredVerifierCapability",
     "TailSampler",
     "ToolCircuitBreaker",
     "TrustBand",

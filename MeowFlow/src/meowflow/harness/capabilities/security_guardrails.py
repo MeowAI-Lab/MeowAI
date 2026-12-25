@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import base64
-import html
 import json
 import re
 import unicodedata
-import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from meowcore.fides import check_egress_markdown_images as _core_extract_md_images
+from meowcore.security import EightEncodingStreamRedactor, strip_invisible_unicode
 
 from meowflow.domain.errors import PolicyDeniedError, ToolResultEnvelope
 from meowflow.domain.models import (
@@ -47,16 +47,20 @@ _CN_ID_RE = re.compile(r"(?<!\d)([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1
 
 
 def _has_external_markdown_image(text: str) -> bool:
-    for m in _MARKDOWN_IMAGE_URL_RE.finditer(text):
-        url = (m.group(1) or m.group(2) or "").strip().lower()
-        if url.startswith(("http://", "https://", "//")):
+    for raw_target in _core_extract_md_images(text):
+        cleaned = raw_target.strip()
+        if cleaned.startswith("<") and ">" in cleaned:
+            cleaned = cleaned[1 : cleaned.index(">")].strip()
+        else:
+            cleaned = cleaned.split(None, 1)[0].strip()
+        if cleaned.lower().startswith(("http://", "https://", "//")):
             return True
     return False
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Apply NFKC homoglyph folding, strip ANSI/OSC-52 & BiDi controls, and break chat-template tokens."""
-    cleaned = unicodedata.normalize("NFKC", text)
+    """Apply NFKC homoglyph folding, `meowcore.security.strip_invisible_unicode`, ANSI/BiDi & template break."""
+    cleaned = unicodedata.normalize("NFKC", strip_invisible_unicode(text))
     cleaned = _ANSI_OSC_RE.sub("", cleaned)
     cleaned = _CONTROL_AND_BIDI_RE.sub("", cleaned)
     for tok in _SPECIAL_TEMPLATE_TOKENS:
@@ -111,40 +115,31 @@ def strip_binary_metadata(raw_bytes: bytes) -> bytes:
 
 
 class SecretScrubber:
-    """8-variant secret redactor neutralizing raw, JSON, reversed, Base64, hex, URL & HTML exfil."""
+    """8-variant streaming & batch secret redactor delegated to `meowcore.security.EightEncodingStreamRedactor`."""
 
     def __init__(self, secrets: Sequence[str] = ()) -> None:
-        self._variants: list[str] = []
+        self._secrets: list[str] = []
+        self._core = EightEncodingStreamRedactor([])
         for secret in secrets:
             self.register_secret(secret)
 
     def register_secret(self, secret: str) -> None:
-        if len(secret) < 6:
+        if len(secret) < 6 or secret in self._secrets:
             return
-        raw_bytes = secret.encode("utf-8")
-        std_b64 = base64.b64encode(raw_bytes).decode("ascii").rstrip("=")
-        url_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
-        candidates = (
-            secret,
-            json.dumps(secret)[1:-1],
-            secret[::-1],
-            std_b64,
-            url_b64,
-            raw_bytes.hex(),
-            urllib.parse.quote(secret, safe=""),
-            html.escape(secret, quote=True),
-        )
-        for c in candidates:
-            if len(c) >= 6 and c not in self._variants:
-                self._variants.append(c)
-        self._variants.sort(key=len, reverse=True)
+        self._secrets.append(secret)
+        self._core = EightEncodingStreamRedactor(list(self._secrets))
 
     def scrub(self, text: str) -> str:
-        redacted = text
-        for variant in self._variants:
-            if variant in redacted:
-                redacted = redacted.replace(variant, "[REDACTED_SECRET]")
-        return redacted
+        cleaned, _ = self._core.redact_text(text)
+        return cleaned
+
+    def feed_chunk(self, chunk: str) -> str:
+        """Streaming chunk-boundary secret redaction with rolling overlap window."""
+        return self._core.feed_chunk(chunk)
+
+    def flush(self) -> str:
+        """Flush buffered overlap window at end of stream."""
+        return self._core.flush()
 
 
 class FailClosedPiiGateway:
@@ -267,10 +262,11 @@ class FidesTaintTracker:
 
 
 class SecurityGuardrailCapability(BaseCapability):
-    """Slot 5: 4-Layer Guardrails (Input/Tool/Output blocked_output) + FIDES + Dual-Side PII + Scrubber."""
+    """Slot 3: 4-Layer Guardrails (Input/Tool/Output blocked_output) + FIDES + Dual-Side PII + Scrubber."""
 
     capability_id = "security_guardrails"
-    runs_before = ("policy_authz", "context_compaction")
+    runs_after = ("observability", "budget_and_loop")
+    runs_before = ("context_compaction", "gateway_resilience", "policy_authz", "verifier_gate")
 
     def __init__(
         self,

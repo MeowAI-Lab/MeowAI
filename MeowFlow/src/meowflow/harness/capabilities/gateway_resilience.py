@@ -11,6 +11,16 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from meowcore.resilience import (
+    ThreeStateCircuitBreaker as _CoreThreeStateCircuitBreaker,
+)
+from meowcore.resilience import (
+    clean_options_for_fallback as _core_clean_options_for_fallback,
+)
+from meowcore.tool_validation import (
+    has_unterminated_json_string as _core_has_unterminated_json_string,
+)
+
 from meowflow.domain.errors import (
     CircuitOpenError,
     ErrorClass,
@@ -61,19 +71,8 @@ class ModelSlotRegistry:
 
 
 def has_unterminated_string(text: str) -> bool:
-    """Detect unterminated JSON string literals so truncated tool args are NEVER silently closed."""
-    in_string = False
-    escaped = False
-    for ch in text:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_string:
-            escaped = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-    return in_string
+    """Detect unterminated JSON string literals via `meowcore.tool_validation`."""
+    return _core_has_unterminated_json_string(text)
 
 
 def safe_json_repair(text: str) -> dict[str, Any]:
@@ -114,9 +113,10 @@ def strip_provider_specific_state_for_fallback(
     target_model: str,
 ) -> ModelRequest:
     """Return a clean copy with incompatible cache headers & foreign encrypted reasoning blocks stripped."""
+    core_opts, _ = _core_clean_options_for_fallback(copy.deepcopy(request.provider_options))
     cleaned_opts = {
-        k: copy.deepcopy(v)
-        for k, v in request.provider_options.items()
+        k: v
+        for k, v in core_opts.items()
         if k not in _PROVIDER_SPECIFIC_OPT_KEYS
     }
     cleaned_messages: list[Message] = []
@@ -305,14 +305,8 @@ class DualBucketRateLimiter:
         self._used_tokens = max(0, self._used_tokens + delta)
 
 
-@dataclass(slots=True)
-class _BreakerState:
-    consecutive_failures: int = 0
-    open_until_monotonic: float = 0.0
-
-
 class ToolCircuitBreaker:
-    """3-state per-tool circuit breaker (>=3 consecutive runtime errors -> 300s cooldown)."""
+    """3-state per-tool circuit breaker delegating to `meowcore.resilience.ThreeStateCircuitBreaker`."""
 
     def __init__(
         self,
@@ -324,24 +318,33 @@ class ToolCircuitBreaker:
         self.failure_threshold = failure_threshold
         self.cooldown_seconds = cooldown_seconds
         self._clock = clock or SystemClock()
-        self._states: dict[str, _BreakerState] = {}
+        self._breakers: dict[str, _CoreThreeStateCircuitBreaker] = {}
+        self._open_until: dict[str, float] = {}
+
+    def _for(self, tool_name: str) -> _CoreThreeStateCircuitBreaker:
+        b = self._breakers.get(tool_name)
+        if b is None:
+            b = _CoreThreeStateCircuitBreaker(
+                failure_threshold=self.failure_threshold,
+                cooldown_seconds=self.cooldown_seconds,
+                clock=self._clock.monotonic_seconds,
+            )
+            self._breakers[tool_name] = b
+        return b
 
     def assert_closed(self, tool_name: str) -> None:
-        st = self._states.get(tool_name)
-        if st is None:
-            return
-        now = self._clock.monotonic_seconds()
-        if st.open_until_monotonic > now:
-            raise CircuitOpenError(tool_name, st.open_until_monotonic - now)
+        if not self._for(tool_name).allow_request():
+            remaining = max(0.0, self._open_until.get(tool_name, 0.0) - self._clock.monotonic_seconds())
+            raise CircuitOpenError(tool_name, remaining)
 
     def record_success(self, tool_name: str) -> None:
-        self._states[tool_name] = _BreakerState()
+        self._for(tool_name).record_success()
+        self._open_until.pop(tool_name, None)
 
     def record_failure(self, tool_name: str) -> bool:
-        st = self._states.setdefault(tool_name, _BreakerState())
-        st.consecutive_failures += 1
-        if st.consecutive_failures >= self.failure_threshold:
-            st.open_until_monotonic = self._clock.monotonic_seconds() + self.cooldown_seconds
+        st = self._for(tool_name).record_failure()
+        if st.value == "open":
+            self._open_until[tool_name] = self._clock.monotonic_seconds() + self.cooldown_seconds
             return True
         return False
 
@@ -357,10 +360,11 @@ class RecoveryState:
 
 
 class ResilienceAndGatewayCapability(BaseCapability):
-    """Slot 3: 3-way error triage, full-jitter backoff, cross-provider failover & tool circuit breaker."""
+    """Slot 5: 3-way error triage, full-jitter backoff, cross-provider failover & tool circuit breaker."""
 
     capability_id = "gateway_resilience"
-    runs_after = ("budget_and_loop",)
+    runs_after = ("observability", "budget_and_loop", "security_guardrails", "context_compaction")
+    runs_before = ("policy_authz", "verifier_gate")
 
     def __init__(
         self,
@@ -463,8 +467,25 @@ class ResilienceAndGatewayCapability(BaseCapability):
                     raise
                 raise
 
-            # Never retry HTTP 200 content refusal
+            # Bidirectional failover on HTTP 200 content refusal (false-positive safety classifier)
             if response.stop_reason == StopReason.REFUSAL:
+                if self.fallback_target is not None and not recovery.used_fallback:
+                    target_provider, target_model = self.fallback_target
+                    active_req = strip_provider_specific_state_for_fallback(
+                        pristine,
+                        target_provider=target_provider,
+                        target_model=target_model,
+                    )
+                    recovery.used_fallback = True
+                    ctx.emit_event(
+                        "refusal_failover_triggered",
+                        {
+                            "from_model": pristine.model,
+                            "to_provider": target_provider,
+                            "to_model": target_model,
+                        },
+                    )
+                    continue
                 return response
 
             # 2-stage max_tokens escalation (1x ceiling bump)
@@ -476,6 +497,28 @@ class ResilienceAndGatewayCapability(BaseCapability):
 
             return response
 
+    async def on_before_model_request(
+        self,
+        ctx: RunContext[Any],
+        request: ModelRequest,
+    ) -> ModelRequest:
+        if ctx.metadata.get("enable_auto_route") and request.messages:
+            last_user = next(
+                (m.content for m in reversed(request.messages) if m.role == "user"),
+                "",
+            )
+            decision = self.router.route(
+                query=last_user,
+                degradation_level=self.degradation_level,
+            )
+            ctx.metadata["route_decision"] = {
+                "tier": decision.tier,
+                "target_provider": decision.target_provider,
+                "target_model": decision.target_model,
+                "reason": decision.reason,
+            }
+        return request
+
     async def wrap_tool_execute(
         self,
         ctx: RunContext[Any],
@@ -484,7 +527,20 @@ class ResilienceAndGatewayCapability(BaseCapability):
     ) -> ToolResult:
         tool_name = tool_req.call.name
         self.circuit_breaker.assert_closed(tool_name)
-        result = await call_next(ctx, tool_req)
+        max_tool_retries = int(tool_req.metadata.get("max_transient_retries", 0))
+        attempt = 0
+        while True:
+            try:
+                result = await call_next(ctx, tool_req)
+                break
+            except TransientInfraError as exc:
+                if attempt >= max_tool_retries:
+                    self.circuit_breaker.record_failure(tool_name)
+                    raise
+                attempt += 1
+                delay = self._compute_backoff(attempt - 1, exc.retry_after_seconds)
+                if delay > 0:
+                    await asyncio.sleep(delay)
         if result.is_error or not result.envelope.ok:
             tripped = self.circuit_breaker.record_failure(tool_name)
             if tripped:

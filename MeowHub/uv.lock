@@ -1014,9 +1014,11 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.4.0,<3.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
+    { name = "redis", marker = "extra == 'redis'", specifier = ">=5.2.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.7.0" },
+    { name = "tree-sitter", marker = "extra == 'ast-policy'", specifier = ">=0.23.0" },
 ]
-provides-extras = ["fastapi", "otel", "dev"]
+provides-extras = ["fastapi", "otel", "redis", "ast-policy", "dev"]
 
 [[package]]
 name = "meowhub"

@@ -38,7 +38,7 @@ class BillingAttribution(BaseModel):
     cost_center: str = "cc-engineering"
     team_id: str = "team-platform"
     project_id: str = "proj-core"
-    user_id: str = "user-alice"
+    user_id: str = "user-default"
     harness_id: str = "meow-service"
     model_id: str = "claude-sonnet-4-6"
 

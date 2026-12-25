@@ -10,6 +10,15 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Literal
 
+from meowcore.observability import (
+    MeowSpanRecord,
+    format_w3c_traceparent,
+    parse_w3c_traceparent,
+)
+from meowcore.observability import (
+    sanitize_metric_label as _core_sanitize_metric_label,
+)
+from meowcore.otel_exporter import OtlpHttpSpanExporter
 from pydantic import BaseModel, ConfigDict, Field
 
 from meowflow.domain.errors import scrub_text_secrets
@@ -32,20 +41,20 @@ def sanitize_metric_label(
     allowlist: frozenset[str],
     fallback: str = "unknown_hallucinated",
 ) -> str:
-    """MaybeHallucinated guard preventing Prometheus cardinality explosion from LLM-invented names."""
-    return raw_value if raw_value in allowlist else fallback
+    """MaybeHallucinated guard delegated to `meowcore.observability.sanitize_metric_label`."""
+    return _core_sanitize_metric_label(raw_value, allowlist=allowlist, fallback=fallback)
 
 
 def parse_or_mint_traceparent(traceparent: str | None, *, seed_key: str) -> tuple[str, str, str]:
-    """Parse W3C traceparent or deterministically derive (trace_id, span_id, header) for replay."""
-    if traceparent:
-        match = _TRACEPARENT_RE.match(traceparent.strip())
-        if match:
-            return match.group(1), match.group(2), traceparent.strip()
+    """Parse W3C traceparent via `meowcore.observability` or deterministically derive for replay."""
+    parsed = parse_w3c_traceparent(traceparent)
+    if parsed is not None:
+        trace_id, span_id = parsed
+        return trace_id, span_id, format_w3c_traceparent(trace_id, span_id)
     digest = sha256_hex(seed_key)
     trace_id = digest[:32]
     span_id = digest[32:48]
-    return trace_id, span_id, f"00-{trace_id}-{span_id}-01"
+    return trace_id, span_id, format_w3c_traceparent(trace_id, span_id)
 
 
 def redact_telemetry_value(value: Any, *, content_mode: Literal["metadata_only", "full"]) -> Any:
@@ -141,10 +150,17 @@ class UnitEconomicsSnapshot:
 
 
 class ObservabilityCapability(BaseCapability):
-    """Slot 6: OTel GenAI recorder enforcing all 7 production observability invariants."""
+    """Slot 1 (Outermost): OTel GenAI recorder enforcing all 7 production observability invariants."""
 
     capability_id = "observability"
-    runs_before = ("gateway_resilience",)
+    runs_before = (
+        "budget_and_loop",
+        "security_guardrails",
+        "context_compaction",
+        "gateway_resilience",
+        "policy_authz",
+        "verifier_gate",
+    )
 
     def __init__(
         self,
@@ -285,6 +301,7 @@ class ObservabilityCapability(BaseCapability):
                 is_streaming=is_streaming,
                 billing_side=self.billing_side,
                 duration_ms=duration_ms,
+                cost_usd=str(ctx.metadata.get("last_model_cost_usd", "0")),
                 attributes=attrs,
             ),
             replay_key=replay_key,
@@ -327,3 +344,21 @@ class ObservabilityCapability(BaseCapability):
             )
         )
         return result
+
+    async def export_to_otlp(self, exporter: OtlpHttpSpanExporter) -> dict[str, Any]:
+        """Bridge buffered/flushed spans to `meowcore.otel_exporter.OtlpHttpSpanExporter`."""
+        kept = self.force_flush()
+        source = kept if kept else list(self.flushed_spans)
+        core_spans = [
+            MeowSpanRecord(
+                span_id=sp.span_id,
+                trace_id=sp.trace_id,
+                name=sp.operation_name,
+                kind=sp.billing_side,
+                status=sp.status,
+                attributes={**sp.attributes, "meowflow.cost_usd": sp.cost_usd, "meowflow.duration_ms": sp.duration_ms},
+                parent_span_id=sp.parent_span_id,
+            )
+            for sp in source
+        ]
+        return await exporter.export_spans(core_spans)

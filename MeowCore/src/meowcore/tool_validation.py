@@ -311,3 +311,111 @@ class ToolArgumentValidator:
                 violations=tuple(violations),
             )
         return ToolArgValidationResult(ok=True, arguments=args, repaired=repaired)
+
+
+# ---------------------------------------------------------------------------
+# Strict JSON Schema Linting, Causal Field Ordering & Cross-Provider Compiler
+# ---------------------------------------------------------------------------
+
+_EVIDENCE_KEYS = frozenset({"evidence", "reason", "rationale", "reasoning", "analysis", "citations"})
+_VERDICT_KEYS = frozenset({"verdict", "label", "decision", "score", "passed", "target", "action", "winner"})
+
+
+def validate_field_ordering(schema: dict[str, Any]) -> list[str]:
+    """Enforce causal evidence-before-verdict ordering in structured decision/judge schemas."""
+    props = schema.get("properties")
+    if not isinstance(props, dict):
+        return []
+    keys = [str(k).lower() for k in props]
+    first_verdict = next((i for i, k in enumerate(keys) if k in _VERDICT_KEYS), None)
+    last_evidence = max((i for i, k in enumerate(keys) if k in _EVIDENCE_KEYS), default=None)
+    if first_verdict is not None and last_evidence is not None and last_evidence > first_verdict:
+        return [f"CAUSAL_ORDER_VIOLATION: evidence field at idx {last_evidence} appears after verdict at idx {first_verdict}"]
+    return []
+
+
+def lint_strict_schema(
+    schema: dict[str, Any],
+    *,
+    max_depth: int = 5,
+    max_nodes: int = 256,
+    enforce_evidence_first: bool = False,
+) -> list[str]:
+    """Lint a JSON Schema for strict structured-output portability across OpenAI/Anthropic/Gemini."""
+    errors: list[str] = []
+    node_count = 0
+
+    def _walk(node: Any, path: str, depth: int) -> None:
+        nonlocal node_count
+        if not isinstance(node, dict):
+            return
+        node_count += 1
+        if node_count > max_nodes:
+            errors.append(f"{path}: schema exceeds max_nodes={max_nodes}")
+            return
+        if depth > max_depth:
+            errors.append(f"{path}: schema exceeds max_depth={max_depth}")
+            return
+        if node.get("type") == "object" or "properties" in node:
+            if node.get("additionalProperties") is not False:
+                errors.append(f"{path}: object must declare additionalProperties=False")
+            props = node.get("properties")
+            if isinstance(props, dict):
+                req = set(node.get("required") or [])
+                for k, sub in props.items():
+                    if k not in req:
+                        errors.append(f"{path}.{k}: missing from required list")
+                    _walk(sub, f"{path}.{k}", depth + 1)
+        if isinstance(node.get("items"), dict):
+            _walk(node["items"], f"{path}[]", depth + 1)
+        for comb in ("anyOf", "oneOf", "allOf"):
+            if isinstance(node.get(comb), list):
+                for idx, branch in enumerate(node[comb]):
+                    _walk(branch, f"{path}.{comb}[{idx}]", depth + 1)
+
+    _walk(schema, "$", 0)
+    if enforce_evidence_first:
+        errors.extend(validate_field_ordering(schema))
+    return errors
+
+
+class JsonSchemaTransformer:
+    """Normalizes Pydantic JSON Schemas for strict cross-provider structured output compatibility."""
+
+    @classmethod
+    def transform(cls, schema: dict[str, Any], *, provider: str = "openai", max_depth: int = 5) -> dict[str, Any]:
+        defs = dict(schema.get("$defs") or schema.get("definitions") or {})
+        prov = provider.strip().lower()
+
+        def _visit(node: Any, depth: int, seen_refs: frozenset[str]) -> Any:
+            if not isinstance(node, dict):
+                return node
+            if depth > max_depth:
+                return {"type": "string"}
+            if "$ref" in node and isinstance(node["$ref"], str):
+                ref_name = node["$ref"].rsplit("/", 1)[-1]
+                if ref_name in seen_refs or ref_name not in defs:
+                    return {"type": "string"}
+                return _visit(defs[ref_name], depth + 1, seen_refs | {ref_name})
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("$defs", "definitions", "$schema", "title"):
+                    continue
+                if prov == "gemini" and k in ("additionalProperties", "default"):
+                    continue
+                if k == "properties" and isinstance(v, dict):
+                    out["properties"] = {pk: _visit(pv, depth + 1, seen_refs) for pk, pv in v.items()}
+                elif k == "items" and isinstance(v, dict):
+                    out["items"] = _visit(v, depth + 1, seen_refs)
+                elif k in ("anyOf", "oneOf", "allOf") and isinstance(v, list):
+                    out[k] = [_visit(b, depth + 1, seen_refs) for b in v]
+                else:
+                    out[k] = v
+            if (out.get("type") == "object" or "properties" in out) and prov != "gemini":
+                out["additionalProperties"] = False
+                if isinstance(out.get("properties"), dict):
+                    out["required"] = list(out["properties"].keys())
+            return out
+
+        result = _visit(schema, 0, frozenset())
+        return result if isinstance(result, dict) else {"type": "object", "properties": {}, "required": []}
